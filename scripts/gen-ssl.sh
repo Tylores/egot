@@ -18,7 +18,7 @@ CA_DAYS=3650
 
 # Server identity
 SERVER_CN="egot.internal.com"
-SERVER_SAN="DNS:egot.internal.com"
+SERVER_SAN="DNS:egot.internal.com,DNS:localhost,IP:127.0.0.1"
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'

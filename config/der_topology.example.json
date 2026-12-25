@@ -1,0 +1,67 @@
+{
+  "_notes": "Feeder-agnostic DER topology mapping. default_kv is 0.24 kV (secondary). On primary-only circuits such as IEEE13Nodeckt (4.16 kV L-L / 2.4 kV L-N at bus 671), either attach DERs to secondary buses behind a service transformer (as in OEDISI / SMART-DS feeders) or explicitly override kv per DER. Regenerate after rotating client certs via: python3 scripts/gen_topology.py --ssl-dir ssl --output config/der_topology.json",
+  "feeder": "IEEE13Nodeckt",
+  "default_kv": 0.24,
+  "node_capacities": {
+    "671": 50.0,
+    "632": 50.0,
+    "680": 50.0
+  },
+  "ders": {
+    "der_0001": {
+      "bus": "671",
+      "kv": 0.24,
+      "phases": 1,
+      "rated_kw": 10.0,
+      "rated_kvar": 5.0,
+      "cert": "ssl/client-0001.crt",
+      "key": "ssl/client-0001.key",
+      "lfdi": "D583AA504D818C849AFBFEC38D6B17CFCA5AB25A",
+      "sfdi": "573148131881"
+    },
+    "der_0002": {
+      "bus": "632",
+      "kv": 0.24,
+      "phases": 1,
+      "rated_kw": 10.0,
+      "rated_kvar": 5.0,
+      "cert": "ssl/client-0002.crt",
+      "key": "ssl/client-0002.key",
+      "lfdi": "9319E21AC3E350B15B705662D7C0536F8E329E91",
+      "sfdi": "394871525565"
+    },
+    "der_0003": {
+      "bus": "680",
+      "kv": 0.24,
+      "phases": 1,
+      "rated_kw": 10.0,
+      "rated_kvar": 5.0,
+      "cert": "ssl/client-0003.crt",
+      "key": "ssl/client-0003.key",
+      "lfdi": "C56DE89AAA955A5BDF7CBA6F932E8645220EAE10",
+      "sfdi": "529970323622"
+    },
+    "der_0004": {
+      "bus": "671",
+      "kv": 0.24,
+      "phases": 1,
+      "rated_kw": 10.0,
+      "rated_kvar": 5.0,
+      "cert": "ssl/client-0004.crt",
+      "key": "ssl/client-0004.key",
+      "lfdi": "08DA4C4B9D3AB69D3AC0D67DF9B59E3A113D6812",
+      "sfdi": "023763857216"
+    },
+    "der_0005": {
+      "bus": "632",
+      "kv": 0.24,
+      "phases": 1,
+      "rated_kw": 10.0,
+      "rated_kvar": 5.0,
+      "cert": "ssl/client-0005.crt",
+      "key": "ssl/client-0005.key",
+      "lfdi": "F9EAEDE6349A6FB8B6F7E745F821A05CA8C77573",
+      "sfdi": "670867697635"
+    }
+  }
+}
