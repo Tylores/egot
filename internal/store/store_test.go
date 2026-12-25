@@ -158,10 +158,81 @@ func TestConcurrentAccess(t *testing.T) {
 		go func(n int) {
 			defer wg.Done()
 			key := "k"
-			s.Set(key, n)
+			_ = s.Set(key, n)
 			s.Get(key)
 			s.Keys()
 		}(i)
 	}
 	wg.Wait()
+	_ = s.Close()
 }
+
+type unregisteredType struct {
+	Secret string
+}
+
+func TestSetAndSetWithOwnerErrorPropagation(t *testing.T) {
+	// 1. Unloaded store must return an error.
+	unloaded := store.New(filepath.Join(t.TempDir(), "unloaded.db"))
+	if err := unloaded.Set("k", 1); err == nil {
+		t.Fatal("expected error from Set on unloaded store")
+	}
+	if err := unloaded.SetWithOwner("k", 1, "owner1"); err == nil {
+		t.Fatal("expected error from SetWithOwner on unloaded store")
+	}
+
+	// 2. Unregistered concrete gob type must propagate gob encode error.
+	s := store.New(filepath.Join(t.TempDir(), "err.db"))
+	if err := s.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if err := s.Set("bad", unregisteredType{Secret: "nope"}); err == nil {
+		t.Fatal("expected gob encode error for unregistered type from Set")
+	}
+	if err := s.SetWithOwner("bad", unregisteredType{Secret: "nope"}, "owner1"); err == nil {
+		t.Fatal("expected gob encode error for unregistered type from SetWithOwner")
+	}
+
+	// 3. Closed DB must propagate SQLite execute error.
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := s.Set("k", item{Name: "after-close", Value: 1}); err == nil {
+		t.Fatal("expected SQLite error after Close from Set")
+	}
+	if err := s.SetWithOwner("k", item{Name: "after-close", Value: 1}, "owner1"); err == nil {
+		t.Fatal("expected SQLite error after Close from SetWithOwner")
+	}
+}
+
+func TestGetByPrefixAndAllEntries(t *testing.T) {
+	s := store.New(filepath.Join(t.TempDir(), "prefix.db"))
+	if err := s.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	defer s.Close()
+
+	if err := s.SetWithOwner("mup:1:a", item{Name: "mup-a", Value: 1}, "1"); err != nil {
+		t.Fatalf("SetWithOwner: %v", err)
+	}
+	if err := s.SetWithOwner("mup:2:b", item{Name: "mup-b", Value: 2}, "2"); err != nil {
+		t.Fatalf("SetWithOwner: %v", err)
+	}
+	if err := s.SetWithOwner("frq:1:c", item{Name: "frq-c", Value: 3}, "1"); err != nil {
+		t.Fatalf("SetWithOwner: %v", err)
+	}
+
+	mupEntries := s.GetByPrefix("mup:")
+	if len(mupEntries) != 2 {
+		t.Fatalf("expected 2 mup entries, got %d", len(mupEntries))
+	}
+	owner1Mup := s.GetByOwnerAndPrefix("1", "mup:")
+	if len(owner1Mup) != 1 || owner1Mup[0].Key != "mup:1:a" {
+		t.Fatalf("unexpected owner1 mup entries: %+v", owner1Mup)
+	}
+	all := s.GetAllEntries()
+	if len(all) != 3 {
+		t.Fatalf("expected 3 total entries, got %d", len(all))
+	}
+}
+

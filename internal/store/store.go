@@ -12,10 +12,18 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
+
+// Entry represents a stored key/value record along with its owner metadata.
+type Entry struct {
+	Key     string
+	OwnerID string
+	Value   any
+}
 
 // Store is a thread-safe key/value store backed by SQLite.
 type Store struct {
@@ -30,15 +38,39 @@ func New(path string) *Store {
 	}
 }
 
+// DB returns the underlying *sql.DB connection pool so other components
+// (such as the device registry) can share a single unified SQLite database.
+func (s *Store) DB() *sql.DB {
+	return s.db
+}
+
 // Load opens the SQLite database and ensures the schema exists.
 func (s *Store) Load() error {
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
-		return fmt.Errorf("store: mkdir: %w", err)
+	dsn := s.path
+	if s.path != ":memory:" && !strings.HasPrefix(s.path, "file:") {
+		if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+			return fmt.Errorf("store: mkdir: %w", err)
+		}
+		dsn = fmt.Sprintf(
+			"file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-64000)&_pragma=busy_timeout(5000)",
+			s.path,
+		)
 	}
 
-	db, err := sql.Open("sqlite", s.path)
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return fmt.Errorf("store: open: %w", err)
+	}
+
+	// Configure connection pooling before running pragmas/schema.
+	// SQLite in-memory databases are per-connection unless limited to 1 open conn.
+	if s.path == ":memory:" {
+		db.SetMaxOpenConns(1)
+		db.SetMaxIdleConns(1)
+	} else {
+		db.SetMaxOpenConns(25)
+		db.SetMaxIdleConns(5)
+		db.SetConnMaxLifetime(time.Hour)
 	}
 
 	// Enable WAL mode and other performance pragmas
@@ -54,11 +86,6 @@ func (s *Store) Load() error {
 			return fmt.Errorf("store: pragma %s: %w", p, err)
 		}
 	}
-
-	// Configure connection pooling
-	db.SetMaxOpenConns(25)
-	db.SetMaxIdleConns(5)
-	db.SetConnMaxLifetime(time.Hour)
 
 	schema := `CREATE TABLE IF NOT EXISTS kv (
 		key TEXT PRIMARY KEY,
@@ -163,6 +190,108 @@ func (s *Store) GetByOwner(ownerID string) []any {
 		return nil
 	}
 	return results
+}
+
+// GetAllEntries returns all decoded entries (key, owner_id, value) currently in the store.
+func (s *Store) GetAllEntries() []Entry {
+	if s.db == nil {
+		return nil
+	}
+
+	rows, err := s.db.Query("SELECT key, owner_id, val FROM kv ORDER BY key")
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var entries []Entry
+	for rows.Next() {
+		var key, ownerID string
+		var buf []byte
+		if err := rows.Scan(&key, &ownerID, &buf); err != nil {
+			continue
+		}
+		var val any
+		if err := gob.NewDecoder(bytes.NewReader(buf)).Decode(&val); err == nil {
+			entries = append(entries, Entry{
+				Key:     key,
+				OwnerID: ownerID,
+				Value:   val,
+			})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil
+	}
+	return entries
+}
+
+// GetByPrefix returns all decoded entries whose key starts with prefix.
+func (s *Store) GetByPrefix(prefix string) []Entry {
+	if s.db == nil {
+		return nil
+	}
+
+	rows, err := s.db.Query("SELECT key, owner_id, val FROM kv WHERE key LIKE ? ORDER BY key", prefix+"%")
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var entries []Entry
+	for rows.Next() {
+		var key, ownerID string
+		var buf []byte
+		if err := rows.Scan(&key, &ownerID, &buf); err != nil {
+			continue
+		}
+		var val any
+		if err := gob.NewDecoder(bytes.NewReader(buf)).Decode(&val); err == nil {
+			entries = append(entries, Entry{
+				Key:     key,
+				OwnerID: ownerID,
+				Value:   val,
+			})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil
+	}
+	return entries
+}
+
+// GetByOwnerAndPrefix returns all decoded entries matching ownerID and key prefix.
+func (s *Store) GetByOwnerAndPrefix(ownerID, prefix string) []Entry {
+	if s.db == nil {
+		return nil
+	}
+
+	rows, err := s.db.Query("SELECT key, owner_id, val FROM kv WHERE owner_id = ? AND key LIKE ? ORDER BY key", ownerID, prefix+"%")
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+
+	var entries []Entry
+	for rows.Next() {
+		var key, owner string
+		var buf []byte
+		if err := rows.Scan(&key, &owner, &buf); err != nil {
+			continue
+		}
+		var val any
+		if err := gob.NewDecoder(bytes.NewReader(buf)).Decode(&val); err == nil {
+			entries = append(entries, Entry{
+				Key:     key,
+				OwnerID: owner,
+				Value:   val,
+			})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil
+	}
+	return entries
 }
 
 // Delete removes key from the store.
