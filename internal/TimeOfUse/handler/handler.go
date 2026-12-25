@@ -5,20 +5,28 @@ import (
 	"encoding/xml"
 	"fmt"
 	"net/http"
-	"time"
 
-	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/internal/registry"
+	"github.com/Tylores/egot/internal/simclock"
+	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
 )
 
 type Handler struct {
-	repo *store.Store
-	reg  *registry.Registry
+	repo  *store.Store
+	reg   *registry.Registry
+	clock *simclock.Clock
 }
 
 func NewHandler(repo *store.Store, reg *registry.Registry) *Handler {
-	return &Handler{repo, reg}
+	return &Handler{repo: repo, reg: reg, clock: simclock.New()}
+}
+
+// SetClock attaches a shared simulated clock to the TimeOfUse handler.
+func (h *Handler) SetClock(c *simclock.Clock) {
+	if c != nil {
+		h.clock = c
+	}
 }
 
 // getLFDI extracts and validates LFDI from certificate against the registry
@@ -28,11 +36,11 @@ func (h *Handler) getLFDI(req *http.Request) (string, error) {
 	}
 	cert := req.TLS.PeerCertificates[0]
 	lfdi := fmt.Sprintf("%X", sha256.Sum256(cert.Raw))[0:40]
-	
+
 	if !h.reg.IsAuthorized(lfdi) {
 		return "", fmt.Errorf("device %s not authorized", lfdi)
 	}
-	
+
 	return lfdi, nil
 }
 
@@ -65,10 +73,10 @@ func (h *Handler) GETTime(w http.ResponseWriter, req *http.Request) {
 	}
 	_ = h.buildStoreKey(sfdi)
 
-	now := time.Now().Unix()
+	now := h.clock.Unix()
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.Time{
+	_ = xml.NewEncoder(w).Encode(&sep.Time{
 		Resource:    &sep.Resource{HrefAttr: "/tm"},
 		CurrentTime: sep.TimeType(now),
 		LocalTime:   sep.TimeType(now),

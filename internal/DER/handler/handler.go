@@ -683,22 +683,32 @@ func (h *Handler) GETDERCurveList(w http.ResponseWriter, req *http.Request) {
 	}
 
 	results := h.repo.GetByOwner(fmt.Sprintf("%d", sfdi))
-	list := &sep.DERCurveList{
-		List: &sep.List{
-			AllAttr:     uint32(len(results)),
-			ResultsAttr: uint32(len(results)),
-		},
-	}
-
+	var curves []*sep.DERCurve
 	for _, res := range results {
 		if curve, ok := res.(*sep.DERCurve); ok {
-			list.DERCurve = append(list.DERCurve, curve)
+			curves = append(curves, curve)
 		}
+	}
+	if len(curves) == 0 {
+		for _, entry := range h.repo.GetByPrefix("global:dc:") {
+			if curve, ok := entry.Value.(*sep.DERCurve); ok {
+				curves = append(curves, curve)
+			}
+		}
+	}
+
+	list := &sep.DERCurveList{
+		List: &sep.List{
+			Resource:    &sep.Resource{HrefAttr: "/derp/" + req.PathValue("id1") + "/dc"},
+			AllAttr:     uint32(len(curves)),
+			ResultsAttr: uint32(len(curves)),
+		},
+		DERCurve: curves,
 	}
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(list)
+	_ = xml.NewEncoder(w).Encode(list)
 }
 
 func (h *Handler) HEADDERCurveList(w http.ResponseWriter, req *http.Request) {
@@ -919,9 +929,39 @@ func (h *Handler) GETDERList(w http.ResponseWriter, req *http.Request) {
 	}
 	_ = h.buildStoreKey(sfdi)
 
+	der := &sep.DER{
+		SubscribableResource: &sep.SubscribableResource{
+			Resource: &sep.Resource{HrefAttr: "/der/1"},
+		},
+		AssociatedDERProgramListLink: &sep.AssociatedDERProgramListLink{
+			ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/derp"}},
+		},
+		CurrentDERProgramLink: &sep.CurrentDERProgramLink{
+			Link: &sep.Link{HrefAttr: "/derp/1"},
+		},
+		DERCapabilityLink: &sep.DERCapabilityLink{
+			Link: &sep.Link{HrefAttr: "/der/1/dercap"},
+		},
+		DERSettingsLink: &sep.DERSettingsLink{
+			Link: &sep.Link{HrefAttr: "/der/1/derg"},
+		},
+		DERStatusLink: &sep.DERStatusLink{
+			Link: &sep.Link{HrefAttr: "/der/1/ders"},
+		},
+	}
+	list := &sep.DERList{
+		List: &sep.List{
+			Resource:    &sep.Resource{HrefAttr: "/der"},
+			AllAttr:     1,
+			ResultsAttr: 1,
+		},
+		PollRateAttr: sep.PollRate,
+		DER:          []*sep.DER{der},
+	}
+
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERList{})
+	_ = xml.NewEncoder(w).Encode(list)
 }
 
 func (h *Handler) HEADDERList(w http.ResponseWriter, req *http.Request) {

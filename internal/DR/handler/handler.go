@@ -273,15 +273,34 @@ func (h *Handler) GETActiveEndDeviceControlList(w http.ResponseWriter, req *http
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	progID := req.PathValue("id1")
+	if progID == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 
+	results := h.repo.GetByOwner(fmt.Sprintf("%d", sfdi))
+	var controls []*sep.EndDeviceControl
+	for _, res := range results {
+		if edc, ok := res.(*sep.EndDeviceControl); ok {
+			controls = append(controls, edc)
+		}
+	}
+
+	list := &sep.EndDeviceControlList{
+		SubscribableList: &sep.SubscribableList{
+			SubscribableResource: &sep.SubscribableResource{
+				Resource: &sep.Resource{HrefAttr: "/dr/" + progID + "/actedc"},
+			},
+			AllAttr:     uint32(len(controls)),
+			ResultsAttr: uint32(len(controls)),
+		},
+		EndDeviceControl: controls,
+	}
+
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.EndDeviceControlList{})
+	_ = xml.NewEncoder(w).Encode(list)
 }
 
 func (h *Handler) HEADActiveEndDeviceControlList(w http.ResponseWriter, req *http.Request) {

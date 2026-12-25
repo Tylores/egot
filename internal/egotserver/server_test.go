@@ -564,3 +564,154 @@ func TestEndToEndMTLSClosedLoopSmoke(t *testing.T) {
 		t.Fatalf("MUP reading did not persist across restart: %+v", mrList.MirrorMeterReading)
 	}
 }
+
+func TestSimClockAndOperatorDREndpoints(t *testing.T) {
+	pki := generateTestPKI(t)
+	dbPath := filepath.Join(t.TempDir(), "egot_clock_dr.db")
+
+	repo := store.New(dbPath)
+	if err := repo.Load(); err != nil {
+		t.Fatalf("repo.Load: %v", err)
+	}
+	defer repo.Close()
+
+	reg := registry.NewWithDB(repo.DB())
+	if err := reg.Load(); err != nil {
+		t.Fatalf("reg.Load: %v", err)
+	}
+	if err := reg.PopulateFromCertDir(pki.sslDir); err != nil {
+		t.Fatalf("PopulateFromCertDir: %v", err)
+	}
+
+	mux, opSvc := egotserver.NewMux(repo, reg)
+	if err := opSvc.SeedDefaultTariff(); err != nil {
+		t.Fatalf("SeedDefaultTariff: %v", err)
+	}
+
+	tlsState := &tls.ConnectionState{PeerCertificates: []*x509.Certificate{pki.clientX509}}
+	lfdi := sep.ComputeLFDI(pki.clientX509.Raw)
+	sfdiVal, _ := sep.ToSFDI(lfdi)
+	sfdiID := fmt.Sprintf("%d", sfdiVal)
+
+	// 1. Default /operator/clock is wall-clock (simulated=false).
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/operator/clock", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /operator/clock status = %d", w.Code)
+	}
+	var clk operator.ClockResponse
+	if err := json.NewDecoder(w.Body).Decode(&clk); err != nil {
+		t.Fatalf("decode clock: %v", err)
+	}
+	if clk.Simulated {
+		t.Fatalf("expected wall-clock default (simulated=false), got true")
+	}
+
+	// 2. Pin simulated clock to 1700000000 and advance by 300s, verify /tm reflects 1700000300.
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/operator/clock", strings.NewReader(`{"epoch_seconds":1700000000,"advance_seconds":300}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /operator/clock status = %d", w.Code)
+	}
+
+	reqTm := httptest.NewRequest(http.MethodGet, "/tm", nil)
+	reqTm.TLS = tlsState
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, reqTm)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /tm status = %d", w.Code)
+	}
+	var tm sep.Time
+	if err := xml.NewDecoder(w.Body).Decode(&tm); err != nil {
+		t.Fatalf("decode /tm: %v", err)
+	}
+	if int64(tm.CurrentTime) != 1700000300 {
+		t.Fatalf("/tm CurrentTime = %d, want 1700000300", tm.CurrentTime)
+	}
+
+	// 3. Reset clock back to wall clock.
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/operator/clock", strings.NewReader(`{"reset":true}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /operator/clock reset status = %d", w.Code)
+	}
+	_ = json.NewDecoder(w.Body).Decode(&clk)
+	if clk.Simulated {
+		t.Fatalf("expected simulated=false after reset")
+	}
+
+	// 4. Register LoadShedAvailability via POST /edev/{id}/lsl, trigger POST /operator/dr with topology,
+	//    and read back EndDeviceControl on GET /dr/1/actedc.
+	lsaBody, _ := xml.Marshal(&sep.LoadShedAvailability{
+		SheddablePower:       &sep.ActivePower{Value: 8000}, // 8 kW
+		AvailabilityDuration: 3600,
+	})
+	reqLSA := httptest.NewRequest(http.MethodPost, "/edev/"+sfdiID+"/lsl", bytes.NewReader(lsaBody))
+	reqLSA.TLS = tlsState
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, reqLSA)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("POST /edev/%s/lsl status = %d, want 201", sfdiID, w.Code)
+	}
+
+	drReqBytes, _ := json.Marshal(operator.DRRequest{
+		DurationSeconds: 900,
+		PowerKW:         6.0,
+		Topology: &operator.FeederTopology{
+			Capacities: []operator.NodeCapacity{{NodeID: "671", CapacityKW: 50.0}},
+			Mappings:   []operator.DeviceMapping{{DeviceLFDI: lfdi, NodeID: "671"}},
+		},
+	})
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/operator/dr", bytes.NewReader(drReqBytes)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /operator/dr status = %d body=%s", w.Code, w.Body.String())
+	}
+	var drResp operator.DRResponse
+	if err := json.NewDecoder(w.Body).Decode(&drResp); err != nil {
+		t.Fatalf("decode /operator/dr: %v", err)
+	}
+	if drResp.ScheduledCount != 1 {
+		t.Fatalf("DR ScheduledCount = %d, want 1 (warning=%q)", drResp.ScheduledCount, drResp.Warning)
+	}
+
+	reqActEDC := httptest.NewRequest(http.MethodGet, "/dr/1/actedc", nil)
+	reqActEDC.TLS = tlsState
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, reqActEDC)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /dr/1/actedc status = %d", w.Code)
+	}
+	var edcList sep.EndDeviceControlList
+	if err := xml.NewDecoder(w.Body).Decode(&edcList); err != nil {
+		t.Fatalf("decode /dr/1/actedc: %v", err)
+	}
+	if len(edcList.EndDeviceControl) != 1 {
+		t.Fatalf("expected 1 active EndDeviceControl, got %d", len(edcList.EndDeviceControl))
+	}
+
+	// 5. Verify seeded Volt-Var DERCurve (CurveType=11) on GET /derp/1/dc and nested GET /edev/{id}/der.
+	reqDC := httptest.NewRequest(http.MethodGet, "/derp/1/dc", nil)
+	reqDC.TLS = tlsState
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, reqDC)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /derp/1/dc status = %d", w.Code)
+	}
+	var dcList sep.DERCurveList
+	if err := xml.NewDecoder(w.Body).Decode(&dcList); err != nil {
+		t.Fatalf("decode /derp/1/dc: %v", err)
+	}
+	if len(dcList.DERCurve) == 0 || dcList.DERCurve[0].CurveType == nil || *dcList.DERCurve[0].CurveType != 11 {
+		t.Fatalf("expected seeded Volt-Var CurveType=11, got %+v", dcList.DERCurve)
+	}
+
+	reqDER := httptest.NewRequest(http.MethodGet, "/edev/"+sfdiID+"/der", nil)
+	reqDER.TLS = tlsState
+	w = httptest.NewRecorder()
+	mux.ServeHTTP(w, reqDER)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /edev/%s/der status = %d, want 200", sfdiID, w.Code)
+	}
+}
+

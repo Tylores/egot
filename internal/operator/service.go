@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Tylores/egot/internal/registry"
+	"github.com/Tylores/egot/internal/simclock"
 	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
 )
@@ -21,6 +22,9 @@ func init() {
 	gob.Register(&sep.FlowReservationRequest{})
 	gob.Register(&sep.FlowReservationResponse{})
 	gob.Register(&sep.DERControl{})
+	gob.Register(&sep.DERCurve{})
+	gob.Register(&sep.LoadShedAvailability{})
+	gob.Register(&sep.EndDeviceControl{})
 	gob.Register(&sep.MirrorUsagePoint{})
 	gob.Register(&sep.TariffProfile{})
 	gob.Register(&sep.ConsumptionTariffInterval{})
@@ -39,6 +43,21 @@ const (
 	DefaultTariffRateUSDPerKWh = 0.15
 )
 
+// ClockRequest is the JSON payload accepted by POST /operator/clock.
+type ClockRequest struct {
+	EpochSeconds   *int64 `json:"epoch_seconds,omitempty"`
+	Unix           *int64 `json:"unix,omitempty"`
+	AdvanceSeconds int64  `json:"advance_seconds,omitempty"`
+	Reset          bool   `json:"reset,omitempty"`
+}
+
+// ClockResponse is returned by GET /operator/clock and POST /operator/clock.
+type ClockResponse struct {
+	Unix      int64  `json:"unix"`
+	ISO8601   string `json:"iso8601"`
+	Simulated bool   `json:"simulated"`
+}
+
 // ScheduleRequest is the JSON payload accepted by POST /operator/schedule.
 type ScheduleRequest struct {
 	StartTime       time.Time       `json:"start_time"`
@@ -54,6 +73,22 @@ type ScheduleResponse struct {
 	ScheduledCount int              `json:"scheduled_count"`
 	Events         []ScheduledEvent `json:"events"`
 	Warning        string           `json:"warning,omitempty"`
+}
+
+// DRRequest is the JSON payload accepted by POST /operator/dr.
+type DRRequest struct {
+	StartTime       time.Time       `json:"start_time"`
+	Duration        time.Duration   `json:"duration"`
+	DurationSeconds int64           `json:"duration_seconds,omitempty"`
+	PowerKW         float64         `json:"power_kw"` // Magnitude of load shed in kW (positive or negative)
+	Topology        *FeederTopology `json:"topology,omitempty"`
+}
+
+// DRResponse is returned by POST /operator/dr.
+type DRResponse struct {
+	ScheduledCount int                `json:"scheduled_count"`
+	Events         []ScheduledDREvent `json:"events"`
+	Warning        string             `json:"warning,omitempty"`
 }
 
 // SettlementRequest is the optional JSON payload accepted by POST /operator/settlement.
@@ -80,32 +115,88 @@ type SettlementResponse struct {
 	Records       []SettlementRecord `json:"records"`
 }
 
-// Service wires the operator scheduler and settlement engine directly onto the
-// unified SQLite store and device registry.
+// Service wires the operator scheduler, DR dispatcher, simulated clock, and
+// settlement engine directly onto the unified SQLite store and device registry.
 type Service struct {
 	repo       *store.Store
 	reg        *registry.Registry
 	settlement *SettlementEngine
+	clock      *simclock.Clock
 }
 
-// NewService constructs a live operator Service backed by repo and reg.
+// NewService constructs a live operator Service backed by repo and reg,
+// defaulting to real wall-clock time via simclock.New().
 func NewService(repo *store.Store, reg *registry.Registry) *Service {
 	return &Service{
 		repo:       repo,
 		reg:        reg,
 		settlement: &SettlementEngine{},
+		clock:      simclock.New(),
 	}
+}
+
+// SetClock attaches a shared simulated clock (typically shared with /tm TimeOfUse).
+func (s *Service) SetClock(c *simclock.Clock) {
+	if c != nil {
+		s.clock = c
+	}
+}
+
+// Clock returns the Service's active clock.
+func (s *Service) Clock() *simclock.Clock {
+	return s.clock
 }
 
 // RegisterRoutes attaches the operator orchestration endpoints onto mux.
 func (s *Service) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /operator/clock", s.HandleClock)
+	mux.HandleFunc("POST /operator/clock", s.HandleClock)
 	mux.HandleFunc("POST /operator/schedule", s.HandleSchedule)
+	mux.HandleFunc("POST /operator/dr", s.HandleDR)
 	mux.HandleFunc("POST /operator/settlement", s.HandleSettlement)
 	mux.HandleFunc("GET /operator/settlement", s.HandleSettlement)
 }
 
-// SeedDefaultTariff ensures a default TariffProfile (/tp/1) and
-// ConsumptionTariffInterval (/tp/1/rc/1/tti/1/cti/1) exist in the store.
+// HandleClock reads or mutates the simulated server clock.
+//   - GET /operator/clock returns the current time and simulated flag.
+//   - POST /operator/clock accepts {"epoch_seconds": N}, {"advance_seconds": N},
+//     or {"reset": true}.
+func (s *Service) HandleClock(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodPost {
+		var req ClockRequest
+		if r.Body != nil {
+			body, err := io.ReadAll(r.Body)
+			if err == nil && len(body) > 0 {
+				if decErr := json.Unmarshal(body, &req); decErr != nil {
+					http.Error(w, fmt.Sprintf("invalid clock request: %v", decErr), http.StatusBadRequest)
+					return
+				}
+			}
+		}
+		switch {
+		case req.Reset:
+			s.clock.Reset()
+		case req.EpochSeconds != nil:
+			s.clock.SetUnix(*req.EpochSeconds)
+		case req.Unix != nil:
+			s.clock.SetUnix(*req.Unix)
+		}
+		if req.AdvanceSeconds != 0 {
+			s.clock.Advance(time.Duration(req.AdvanceSeconds) * time.Second)
+		}
+	}
+
+	now := s.clock.Now()
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(ClockResponse{
+		Unix:      now.Unix(),
+		ISO8601:   now.UTC().Format(time.RFC3339),
+		Simulated: s.clock.IsSimulated(),
+	})
+}
+
+// SeedDefaultTariff ensures a default TariffProfile (/tp/1), ConsumptionTariffInterval,
+// and standard IEEE 1547 Category B Volt-Var DERCurve (CurveType=11) exist in the store.
 func (s *Service) SeedDefaultTariff() error {
 	if _, ok := s.repo.Get("tp:1"); !ok {
 		mrid := "tp-1"
@@ -142,6 +233,38 @@ func (s *Service) SeedDefaultTariff() error {
 			return err
 		}
 	}
+	if _, ok := s.repo.Get("global:dc:volt-var-1"); !ok {
+		curveMRID := "volt-var-1"
+		curveType := sep.DERCurveType(11) // Volt-Var
+		xMult := sep.PowerOfTenMultiplierType(0)
+		yMult := sep.PowerOfTenMultiplierType(0)
+		now := sep.TimeType(s.clock.Unix())
+		// Standard IEEE 1547 Category B Volt-Var curve (% Vnom -> % Qmax):
+		//   92% V -> +44% Qmax (inject vars to boost voltage)
+		//   98% V ->   0% Qmax (deadband lower edge)
+		//  102% V ->   0% Qmax (deadband upper edge)
+		//  108% V -> -44% Qmax (absorb vars to reduce voltage)
+		vvCurve := &sep.DERCurve{
+			IdentifiedObject: &sep.IdentifiedObject{
+				Resource:    &sep.Resource{HrefAttr: "/derp/1/dc/volt-var-1"},
+				MRID:        &sep.MRIDType{HexBinary128: &curveMRID},
+				Description: "IEEE 1547 Category B Volt-Var Curve",
+			},
+			CreationTime: &now,
+			CurveType:    &curveType,
+			XMultiplier:  &xMult,
+			YMultiplier:  &yMult,
+			CurveData: []*sep.CurveData{
+				{Xvalue: 92, Yvalue: 44},
+				{Xvalue: 98, Yvalue: 0},
+				{Xvalue: 102, Yvalue: 0},
+				{Xvalue: 108, Yvalue: -44},
+			},
+		}
+		if err := s.repo.SetWithOwner("global:dc:volt-var-1", vvCurve, "global"); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -163,6 +286,43 @@ func (s *Service) ResolveTariffRateUSDPerKWh() float64 {
 	return DefaultTariffRateUSDPerKWh
 }
 
+// expandTopologyForMRIDs copies topology and ensures FRQ mRIDs inherit the node mapping
+// of their owning device's LFDI or SFDI (so FeederAwareDispatcher.Schedule enforces limits
+// whether callers map by LFDI, SFDI, or FRQ mRID).
+func (s *Service) expandTopologyForMRIDs(topology FeederTopology, mridToOwner map[string]string) FeederTopology {
+	nodeByID := make(map[string]string, len(topology.Mappings))
+	for _, m := range topology.Mappings {
+		nodeByID[m.DeviceLFDI] = m.NodeID
+	}
+
+	expanded := FeederTopology{
+		Capacities: append([]NodeCapacity(nil), topology.Capacities...),
+		Mappings:   append([]DeviceMapping(nil), topology.Mappings...),
+	}
+	for mrid, ownerSFDI := range mridToOwner {
+		if _, exists := nodeByID[mrid]; exists {
+			continue
+		}
+		if node, ok := nodeByID[ownerSFDI]; ok {
+			expanded.Mappings = append(expanded.Mappings, DeviceMapping{DeviceLFDI: mrid, NodeID: node})
+			continue
+		}
+		if sfdiVal, err := strconv.ParseUint(ownerSFDI, 10, 64); err == nil {
+			padded := sep.FormatSFDIValue(sfdiVal)
+			if node, ok := nodeByID[padded]; ok {
+				expanded.Mappings = append(expanded.Mappings, DeviceMapping{DeviceLFDI: mrid, NodeID: node})
+				continue
+			}
+		}
+		if lfdi, ok := s.reg.LookupLFDIBySFDI(ownerSFDI); ok {
+			if node, ok := nodeByID[lfdi]; ok {
+				expanded.Mappings = append(expanded.Mappings, DeviceMapping{DeviceLFDI: mrid, NodeID: node})
+			}
+		}
+	}
+	return expanded
+}
+
 // HandleSchedule runs scheduling over live FlowReservationRequests in the unified store,
 // persists FlowReservationResponses (/frp/{id}) and DERControls (/derp/1/derc/{id}),
 // and returns the scheduled events as JSON.
@@ -177,7 +337,7 @@ func (s *Service) HandleSchedule(w http.ResponseWriter, r *http.Request) {
 		req.Duration = time.Duration(req.DurationSeconds) * time.Second
 	}
 	if req.StartTime.IsZero() {
-		req.StartTime = time.Now().Truncate(time.Minute)
+		req.StartTime = s.clock.Now().Truncate(time.Minute)
 	}
 	if req.Duration <= 0 {
 		if req.Window == "day_ahead" {
@@ -217,13 +377,16 @@ func (s *Service) HandleSchedule(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case req.Topology != nil:
-		dispatcher := NewFeederAwareDispatcher(scheduler, nil, *req.Topology)
+		expanded := s.expandTopologyForMRIDs(*req.Topology, mridToOwner)
+		dispatcher := NewFeederAwareDispatcher(scheduler, nil, expanded)
 		events, schedErr = dispatcher.Schedule(gridReq)
 	case req.Window == "day_ahead":
 		events, schedErr = scheduler.ScheduleDayAhead(req.StartTime)
 	default:
 		events, schedErr = scheduler.Schedule(gridReq)
 	}
+
+	now := sep.TimeType(s.clock.Unix())
 
 	// Persist corresponding FlowReservationResponse and DERControl records for each scheduled event.
 	for i := range events {
@@ -249,6 +412,10 @@ func (s *Service) HandleSchedule(w http.ResponseWriter, r *http.Request) {
 			}
 			rsio.RespondableResource.Resource.HrefAttr = "/derp/1/derc/" + mrid
 			rsio.RespondableResource.ResponseRequiredAttr = "03"
+			ev.Control.RandomizableEvent.Event.CreationTime = &now
+			if ev.Control.RandomizableEvent.Event.EventStatus != nil {
+				ev.Control.RandomizableEvent.Event.EventStatus.DateTime = &now
+			}
 		}
 
 		dercKey := fmt.Sprintf("derc:%s:%s", ownerSFDI, mrid)
@@ -275,7 +442,6 @@ func (s *Service) HandleSchedule(w http.ResponseWriter, r *http.Request) {
 			}
 			energyAvail = frq.EnergyRequested
 		}
-		now := sep.TimeType(time.Now().Unix())
 		frp := &sep.FlowReservationResponse{
 			Event: &sep.Event{
 				RespondableSubscribableIdentifiedObject: &sep.RespondableSubscribableIdentifiedObject{
@@ -311,6 +477,132 @@ func (s *Service) HandleSchedule(w http.ResponseWriter, r *http.Request) {
 	if schedErr != nil {
 		resp.Warning = schedErr.Error()
 		log.Printf("operator: scheduling warning: %v", schedErr)
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// HandleDR reads live LoadShedAvailability (/edev/{id}/lsl) records from the unified store,
+// invokes DRScheduler.ScheduleDR (or FeederAwareDispatcher.ScheduleDR when Topology is provided),
+// persists scheduled EndDeviceControl records for Blackstart cold-load pickup / Reserve dispatch,
+// and returns the scheduled DR events as JSON.
+func (s *Service) HandleDR(w http.ResponseWriter, r *http.Request) {
+	var req DRRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, fmt.Sprintf("invalid DR request: %v", err), http.StatusBadRequest)
+		return
+	}
+
+	if req.Duration == 0 && req.DurationSeconds > 0 {
+		req.Duration = time.Duration(req.DurationSeconds) * time.Second
+	}
+	if req.StartTime.IsZero() {
+		req.StartTime = s.clock.Now().Truncate(time.Minute)
+	}
+	if req.Duration <= 0 {
+		req.Duration = 15 * time.Minute
+	}
+
+	// Collect live LoadShedAvailability records from the unified store.
+	availability := make(map[string]*sep.LoadShedAvailability)
+	lfdiToOwner := make(map[string]string)
+
+	for _, entry := range s.repo.GetAllEntries() {
+		lsa, ok := entry.Value.(*sep.LoadShedAvailability)
+		if !ok || lsa == nil || entry.OwnerID == "" {
+			continue
+		}
+		devID := entry.OwnerID
+		if lfdi, ok := s.reg.LookupLFDIBySFDI(entry.OwnerID); ok && lfdi != "" {
+			devID = lfdi
+		}
+		availability[devID] = lsa
+		lfdiToOwner[devID] = entry.OwnerID
+	}
+
+	drSched := NewDRScheduler(availability)
+	gridReq := GridServiceRequest{
+		StartTime: req.StartTime,
+		Duration:  req.Duration,
+		PowerKW:   req.PowerKW,
+	}
+
+	var events []ScheduledDREvent
+	var drErr error
+	if req.Topology != nil {
+		// Normalize topology mappings so SFDI-keyed entries also resolve by LFDI.
+		expanded := FeederTopology{
+			Capacities: append([]NodeCapacity(nil), req.Topology.Capacities...),
+			Mappings:   append([]DeviceMapping(nil), req.Topology.Mappings...),
+		}
+		nodeByKey := make(map[string]string, len(req.Topology.Mappings))
+		for _, m := range req.Topology.Mappings {
+			nodeByKey[m.DeviceLFDI] = m.NodeID
+		}
+		for lfdi, ownerSFDI := range lfdiToOwner {
+			if _, exists := nodeByKey[lfdi]; exists {
+				continue
+			}
+			if node, ok := nodeByKey[ownerSFDI]; ok {
+				expanded.Mappings = append(expanded.Mappings, DeviceMapping{DeviceLFDI: lfdi, NodeID: node})
+			} else if sfdiVal, err := strconv.ParseUint(ownerSFDI, 10, 64); err == nil {
+				if node, ok := nodeByKey[sep.FormatSFDIValue(sfdiVal)]; ok {
+					expanded.Mappings = append(expanded.Mappings, DeviceMapping{DeviceLFDI: lfdi, NodeID: node})
+				}
+			}
+		}
+		dispatcher := NewFeederAwareDispatcher(nil, drSched, expanded)
+		events, drErr = dispatcher.ScheduleDR(gridReq)
+	} else {
+		events, drErr = drSched.ScheduleDR(gridReq)
+	}
+
+	now := sep.TimeType(s.clock.Unix())
+	for i := range events {
+		ev := &events[i]
+		ownerSFDI := lfdiToOwner[ev.DeviceLFDI]
+		if ownerSFDI == "" {
+			continue
+		}
+		mrid := fmt.Sprintf("dr-%s-%d", ownerSFDI, now)
+		if ev.Control != nil && ev.Control.RandomizableEvent != nil && ev.Control.RandomizableEvent.Event != nil &&
+			ev.Control.RandomizableEvent.Event.RespondableSubscribableIdentifiedObject != nil {
+			rsio := ev.Control.RandomizableEvent.Event.RespondableSubscribableIdentifiedObject
+			if rsio.MRID != nil && rsio.MRID.HexBinary128 != nil && *rsio.MRID.HexBinary128 != "" {
+				mrid = *rsio.MRID.HexBinary128
+			}
+			if rsio.RespondableResource == nil {
+				rsio.RespondableResource = &sep.RespondableResource{}
+			}
+			if rsio.RespondableResource.Resource == nil {
+				rsio.RespondableResource.Resource = &sep.Resource{}
+			}
+			rsio.RespondableResource.Resource.HrefAttr = "/dr/1/edc/" + mrid
+			rsio.RespondableResource.ResponseRequiredAttr = "03"
+			ev.Control.RandomizableEvent.Event.CreationTime = &now
+			ev.Control.RandomizableEvent.Event.EventStatus = &sep.EventStatus{
+				CurrentStatus: 0, // Scheduled
+				DateTime:      &now,
+			}
+		}
+
+		// Persist EndDeviceControl so GET /dr/1/edc and GET /dr/1/actedc serve it.
+		edcKey := fmt.Sprintf("edc:%s:%s", ownerSFDI, mrid)
+		if err := s.repo.SetWithOwner(edcKey, ev.Control, ownerSFDI); err != nil {
+			log.Printf("operator: failed to persist EndDeviceControl %s: %v", edcKey, err)
+			http.Error(w, "failed to persist scheduled EndDeviceControl", http.StatusInternalServerError)
+			return
+		}
+	}
+
+	resp := DRResponse{
+		ScheduledCount: len(events),
+		Events:         events,
+	}
+	if drErr != nil {
+		resp.Warning = drErr.Error()
+		log.Printf("operator: DR scheduling warning: %v", drErr)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -376,7 +668,7 @@ func (s *Service) HandleSettlement(w http.ResponseWriter, r *http.Request) {
 		sort.Strings(targetOwners)
 	}
 
-	now := sep.TimeType(time.Now().Unix())
+	now := sep.TimeType(s.clock.Unix())
 	records := make([]SettlementRecord, 0, len(targetOwners))
 
 	for _, ownerSFDI := range targetOwners {

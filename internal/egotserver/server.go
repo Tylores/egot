@@ -23,6 +23,7 @@ import (
 	"github.com/Tylores/egot/internal/registry"
 	"github.com/Tylores/egot/internal/routes"
 	rspsHandler "github.com/Tylores/egot/internal/rsps/handler"
+	"github.com/Tylores/egot/internal/simclock"
 	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/internal/tlsutil"
 )
@@ -49,21 +50,28 @@ func DefaultConfig() Config {
 
 // NewMux registers all active IEEE 2030.5 routes (DCAP, TimeOfUse, EDevice,
 // DER/DERP, DR, FlowReservation, MUP, Notify, rsps, TariffProfile, Bill, PPY)
-// and operator orchestration endpoints (/operator/schedule, /operator/settlement)
-// onto a single http.ServeMux backed by the shared repo and registry.
+// and operator orchestration endpoints (/operator/clock, /operator/schedule,
+// /operator/dr, /operator/settlement) onto a single http.ServeMux backed by
+// the shared repo, registry, and simulated clock.
 //
 // File, BRS, SDevice, and legacy separate DERP services are intentionally excluded.
 // No Nginx X-SSL-Client-Cert middleware is installed; handlers read peer
 // certificates directly from r.TLS.PeerCertificates.
 func NewMux(repo *store.Store, reg *registry.Registry) (*http.ServeMux, *operator.Service) {
 	mux := http.NewServeMux()
+	clock := simclock.New()
+
+	tmH := tmHandler.NewHandler(repo, reg)
+	tmH.SetClock(clock)
+	derH := derHandler.NewHandler(repo, reg)
+	frH := frHandler.NewHandler(repo, reg)
 
 	registerDCAP(mux, dcapHandler.NewHandler(repo, reg))
-	registerTimeOfUse(mux, tmHandler.NewHandler(repo, reg))
+	registerTimeOfUse(mux, tmH)
 	registerEDevice(mux, edevHandler.NewHandler(repo, reg))
-	registerDER(mux, derHandler.NewHandler(repo, reg))
+	registerDER(mux, derH)
 	registerDR(mux, drHandler.NewHandler(repo, reg))
-	registerFlowReservation(mux, frHandler.NewHandler(repo, reg))
+	registerFlowReservation(mux, frH)
 	registerMUP(mux, mupHandler.NewHandler(repo, reg))
 	registerNotify(mux, ntfyHandler.NewHandler(repo, reg))
 	registerRsps(mux, rspsHandler.NewHandler(repo, reg))
@@ -71,7 +79,14 @@ func NewMux(repo *store.Store, reg *registry.Registry) (*http.ServeMux, *operato
 	registerBill(mux, billHandler.NewHandler(repo, reg))
 	registerPPY(mux, ppyHandler.NewHandler(repo, reg))
 
+	// Nested IEEE 2030.5 per-EndDevice aliases (/edev/{id1}/der, /frq, /frp)
+	// delegating directly to the unified DER and FlowReservation handlers.
+	registerMethods(mux, "/edev/{id1}/der", derH.GETDERList, derH.HEADDERList, derH.PUTDERList, derH.POSTDERList, derH.DELETEDERList)
+	registerMethods(mux, "/edev/{id1}/frq", frH.GETFlowReservationRequestList, frH.HEADFlowReservationRequestList, frH.PUTFlowReservationRequestList, frH.POSTFlowReservationRequestList, frH.DELETEFlowReservationRequestList)
+	registerMethods(mux, "/edev/{id1}/frp", frH.GETFlowReservationResponseList, frH.HEADFlowReservationResponseList, frH.PUTFlowReservationResponseList, frH.POSTFlowReservationResponseList, frH.DELETEFlowReservationResponseList)
+
 	opSvc := operator.NewService(repo, reg)
+	opSvc.SetClock(clock)
 	opSvc.RegisterRoutes(mux)
 
 	return mux, opSvc

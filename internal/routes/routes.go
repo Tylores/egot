@@ -168,8 +168,15 @@ var serviceMap = map[string]string{
 
 	// Operator orchestration
 	"/operator":            Server,
+	"/operator/clock":      Server,
 	"/operator/schedule":   Server,
+	"/operator/dr":         Server,
 	"/operator/settlement": Server,
+
+	// Nested per-EndDevice aliases
+	"/edev/{id1}/der": Server,
+	"/edev/{id1}/frq": Server,
+	"/edev/{id1}/frp": Server,
 }
 
 // LinkFor returns the full https URL template for a registered active path
