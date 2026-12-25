@@ -24,3 +24,8 @@ go.work
 bin/
 nginx/nginx.conf
 logs/
+
+# SQLite runtime artifacts
+*.db
+*.db-wal
+*.db-shm
