@@ -114,6 +114,33 @@ DEFAULT_VOLT_VAR_POINTS: List[Tuple[float, float]] = [
 # ---------------------------------------------------------------------------
 
 
+def normalize_volt_var_curve(raw_points: Any) -> List[Tuple[float, float]]:
+    """Normalize Volt-Var curve points to (% Vnom, % Qmax) tuples.
+
+    Accepts either per-unit pairs ``[[0.92, 0.44], ...]`` (auto-detected when
+    max |v| <= 5.0) or percent pairs ``[[92, 44], ...]`` or dicts with
+    ``v_pu``/``q_pu`` or ``x``/``y`` keys.
+    """
+    if not isinstance(raw_points, list) or not raw_points:
+        return []
+    parsed: List[Tuple[float, float]] = []
+    for pt in raw_points:
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            parsed.append((float(pt[0]), float(pt[1])))
+        elif isinstance(pt, dict):
+            if "v_pu" in pt and "q_pu" in pt:
+                parsed.append((float(pt["v_pu"]), float(pt["q_pu"])))
+            elif "x" in pt and "y" in pt:
+                parsed.append((float(pt["x"]), float(pt["y"])))
+    if not parsed:
+        return []
+    max_x = max(abs(p[0]) for p in parsed)
+    if max_x <= 5.0:
+        parsed = [(round(x * 100.0, 4), round(y * 100.0, 4)) for x, y in parsed]
+    parsed.sort(key=lambda p: p[0])
+    return parsed
+
+
 @dataclass
 class DERConfig:
     der_id: str
@@ -126,6 +153,9 @@ class DERConfig:
     sfdi: str
     rated_kw: float = 10.0
     rated_kvar: float = 5.0
+    der_type: str = ""
+    schedule: List[Dict[str, Any]] = field(default_factory=list)
+    volt_var_curve: List[Tuple[float, float]] = field(default_factory=list)
 
     @property
     def sfdi_numeric(self) -> str:
@@ -167,6 +197,21 @@ def _resolve_path(path: str, topo_dir: str) -> str:
     if os.path.exists(candidate):
         return os.path.abspath(candidate)
     return os.path.abspath(path)
+
+
+def _normalize_schedule(raw_sched: Any) -> List[Dict[str, Any]]:
+    if not isinstance(raw_sched, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in raw_sched:
+        if isinstance(item, dict):
+            out.append(dict(item))
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            win: Dict[str, Any] = {"start_step": int(item[0]), "end_step": int(item[1])}
+            if len(item) >= 3:
+                win["kw"] = float(item[2])
+            out.append(win)
+    return out
 
 
 def load_topology(topology_path: str) -> TopologyConfig:
@@ -212,6 +257,9 @@ def load_topology(topology_path: str) -> TopologyConfig:
             sfdi=sfdi,
             rated_kw=float(cfg.get("rated_kw", 10.0)),
             rated_kvar=float(cfg.get("rated_kvar", 5.0)),
+            der_type=str(cfg.get("der_type", "")).strip().lower(),
+            schedule=_normalize_schedule(cfg.get("schedule")),
+            volt_var_curve=normalize_volt_var_curve(cfg.get("volt_var_curve")),
         )
 
     return TopologyConfig(
@@ -848,6 +896,48 @@ class CircuitBackend:
         raise NotImplementedError
 
 
+def compile_dss_file(dss: Any, abs_dss: str) -> None:
+    """Compile an OpenDSS file safely, rewriting multi-step yearly solves and GUI plots.
+
+    SMART-DS Master.dss files typically end with ``Solve mode=yearly stepsize=15m number=35040``
+    plus ``Export monitors`` and ``Plot`` directives. Executing those verbatim on initial
+    compile would block for thousands of steps or pop up GUI plot errors. When such
+    directives are detected, we run in the file's directory and strip ``Plot``/``Export``
+    lines while capping initial ``Solve`` to ``number=1``.
+    """
+    with open(abs_dss, "r", encoding="utf-8", errors="replace") as f:
+        raw_text = f.read()
+
+    lowered = raw_text.lower()
+    needs_sanitize = (
+        "\nplot " in lowered
+        or "\nexport " in lowered
+        or "number=35040" in lowered
+        or "mode=yearly" in lowered
+    )
+    if not needs_sanitize:
+        dss.Text.Command(f"Compile ({abs_dss})")
+        return
+
+    prev_cwd = os.getcwd()
+    dss_dir = os.path.dirname(abs_dss)
+    try:
+        os.chdir(dss_dir)
+        for raw_line in raw_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("//") or stripped.startswith("!"):
+                continue
+            low = stripped.lower()
+            if low.startswith("plot ") or low.startswith("export "):
+                continue
+            if low.startswith("solve"):
+                dss.Text.Command("Solve")
+                continue
+            dss.Text.Command(stripped)
+    finally:
+        os.chdir(prev_cwd)
+
+
 class OpenDSSBackend(CircuitBackend):
     """Real OpenDSSDirect backend. Must be called strictly single-threaded."""
 
@@ -868,7 +958,7 @@ class OpenDSSBackend(CircuitBackend):
         abs_dss = os.path.abspath(dss_file)
         logger.info("Compiling OpenDSS circuit: %s (feeder=%s)", abs_dss, topology.feeder)
         dss.Basic.ClearAll()
-        dss.Text.Command(f"Compile ({abs_dss})")
+        compile_dss_file(dss, abs_dss)
 
         self._bus_names = [b.lower() for b in dss.Circuit.AllBusNames()]
         logger.info("Loaded OpenDSS circuit with %d buses.", len(self._bus_names))
@@ -920,27 +1010,29 @@ class OpenDSSBackend(CircuitBackend):
 class MockOpenDSSBackend(CircuitBackend):
     """Deterministic linear power-flow surrogate for testing without OpenDSSDirect.
 
-    Supports arbitrary bus names from ``--topology`` and introduces an explicit
-    off-nominal voltage profile in ``volt-var`` scenarios so closed-loop
-    ``CurveType=11`` reactive power dispatch is actively verified.
+    Uses a scenario-independent native feeder load & voltage excursion profile so
+    ``--scenario baseline`` and grid-service runs experience identical native
+    feeder conditions for apples-to-apples comparisons.
     """
 
     def __init__(self, topology: TopologyConfig, scenario: str) -> None:
         self._topology = topology
         self._scenario = scenario
-        self._buses = sorted({der.bus.lower() for der in topology.ders.values()})
+        all_buses = set(topology.node_capacities.keys()) | {
+            der.bus for der in topology.ders.values()
+        }
+        self._buses = sorted({b.lower() for b in all_buses if b})
         self._der_power: Dict[str, Tuple[float, float]] = {
             der_id: (0.0, 0.0) for der_id in topology.ders
         }
         self._bus_pu: Dict[str, float] = {}
         self._init_base_voltages(step_idx=0)
 
-    def _base_v_for_step(self, step_idx: int) -> float:
-        if self._scenario == "volt-var":
-            # Alternate high-voltage (1.055 pu) and low-voltage (0.945 pu) conditions
-            # outside the [0.98, 1.02] IEEE 1547 Category B deadband.
-            return 1.055 if step_idx % 2 == 0 else 0.945
-        return 1.000
+    @staticmethod
+    def _base_v_for_step(step_idx: int) -> float:
+        # Native feeder voltage profile alternates high-voltage (1.055 pu) and
+        # low-voltage (0.945 pu) conditions outside the [0.98, 1.02] deadband.
+        return 1.055 if step_idx % 2 == 0 else 0.945
 
     def _init_base_voltages(self, step_idx: int) -> None:
         base_v = self._base_v_for_step(step_idx)
@@ -957,33 +1049,40 @@ class MockOpenDSSBackend(CircuitBackend):
         base_v = self._base_v_for_step(step_idx)
         bus_p: Dict[str, float] = {b: 0.0 for b in self._buses}
         bus_q: Dict[str, float] = {b: 0.0 for b in self._buses}
-        sq_sum = 0.0
 
         for der_id, der in self._topology.ders.items():
             p_kw, q_kvar = self._der_power.get(der_id, (0.0, 0.0))
             b = der.bus.lower()
             bus_p[b] = bus_p.get(b, 0.0) + p_kw
             bus_q[b] = bus_q.get(b, 0.0) + q_kvar
-            sq_sum += p_kw * p_kw + q_kvar * q_kvar
 
-        for b in self._buses:
-            # Linearized LinDistFlow sensitivity: positive P/Q raises bus voltage pu.
-            self._bus_pu[b] = round(base_v + 0.0015 * bus_p[b] + 0.0035 * bus_q[b], 5)
+        solved_pu: Dict[str, float] = {}
+        net_sq_sum = 0.0
+        base_load_kw = 18.0
+        base_load_kvar = 6.0
+        for idx, b in enumerate(self._buses):
+            # Slight spatial impedance gradient across buses + LinDistFlow P/Q sensitivity.
+            spatial_offset = -0.0015 * idx
+            solved_pu[b] = round(
+                base_v + spatial_offset + 0.0015 * bus_p[b] + 0.0035 * bus_q[b], 5
+            )
+            net_p = base_load_kw - bus_p[b]
+            net_q = base_load_kvar - bus_q[b]
+            net_sq_sum += net_p * net_p + net_q * net_q
 
-        vals = list(self._bus_pu.values()) or [1.0]
-        losses_kw = round(12.5 + 0.004 * sq_sum, 4)
-        # Prepare next step's pre-dispatch base excursion for volt-var sensing
-        next_base = self._base_v_for_step(step_idx + 1)
+        vals = list(solved_pu.values()) or [1.0]
+        losses_kw = round(6.5 + 0.006 * net_sq_sum, 4)
         snap = SolveSnapshot(
             min_pu=min(vals),
             avg_pu=sum(vals) / len(vals),
             max_pu=max(vals),
             losses_kw=losses_kw,
-            bus_pu=dict(self._bus_pu),
+            bus_pu=solved_pu,
         )
-        if self._scenario == "volt-var":
-            for b in self._buses:
-                self._bus_pu[b] = next_base
+        # Prepare next step's pre-dispatch base voltage for closed-loop Volt-Var sensing.
+        next_base = self._base_v_for_step(step_idx + 1)
+        for idx, b in enumerate(self._buses):
+            self._bus_pu[b] = round(next_base - 0.0015 * idx, 5)
         return snap
 
 
@@ -1001,6 +1100,7 @@ class DERRuntimeState:
     volt_var_points: List[Tuple[float, float]] = field(
         default_factory=lambda: list(DEFAULT_VOLT_VAR_POINTS)
     )
+    has_custom_vv_curve: bool = False
     last_frq_mrid: Optional[str] = None
     last_dr_mrid: Optional[str] = None
 
@@ -1019,6 +1119,7 @@ class LiveCoSimulator:
         steps: int,
         workers: int,
         out_dir: str,
+        dss_file: str = "",
         start_epoch: Optional[int] = None,
         power_kw_override: Optional[float] = None,
         timeout: float = 10.0,
@@ -1033,6 +1134,7 @@ class LiveCoSimulator:
         self.steps = int(steps)
         self.workers = max(1, int(workers))
         self.out_dir = os.path.abspath(out_dir)
+        self.dss_file = dss_file
         self.power_kw_override = power_kw_override
         self.tracker = LatencyTracker()
 
@@ -1055,11 +1157,18 @@ class LiveCoSimulator:
                 retries=retries,
                 tracker=self.tracker,
             )
+            vv_pts = (
+                list(der_cfg.volt_var_curve)
+                if der_cfg.volt_var_curve
+                else list(DEFAULT_VOLT_VAR_POINTS)
+            )
             self.states[der_id] = DERRuntimeState(
                 config=der_cfg,
                 session=sess,
                 edev_href=f"/edev/{der_cfg.sfdi_numeric}",
                 mup_id=f"mup-{der_id}",
+                volt_var_points=vv_pts,
+                has_custom_vv_curve=bool(der_cfg.volt_var_curve),
             )
 
         # Coordinator uses its own persistent mTLS session (using first DER's client cert)
@@ -1106,11 +1215,14 @@ class LiveCoSimulator:
             st.edev_href = loc
 
         r_rg = sess.post_xml(f"{st.edev_href}/rg", build_registration_xml())
-        lsa_dur = max(self.step_seconds * max(1, self.steps), 3600)
-        r_lsl = sess.post_xml(
-            f"{st.edev_href}/lsl",
-            build_load_shed_availability_xml(der.rated_kw, lsa_dur),
-        )
+        lsl_status = 0
+        if self.scenario != "baseline":
+            lsa_dur = max(self.step_seconds * max(1, self.steps), 3600)
+            r_lsl = sess.post_xml(
+                f"{st.edev_href}/lsl",
+                build_load_shed_availability_xml(der.rated_kw, lsa_dur),
+            )
+            lsl_status = r_lsl.status_code
         r_der = sess.get(f"{st.edev_href}/der")
         r_mup = sess.post_xml("/mup", build_mup_xml(st.mup_id, der))
 
@@ -1119,15 +1231,17 @@ class LiveCoSimulator:
             "tm": r_tm.status_code,
             "edev": r_edev.status_code,
             "rg": r_rg.status_code,
-            "lsl": r_lsl.status_code,
+            "lsl": lsl_status,
             "der": r_der.status_code,
             "mup": r_mup.status_code,
         }
 
     # ── Scenario Power Profile Helper ──
 
-    def _der_bid_kw(self, der: DERConfig, step_idx: int) -> float:
-        """Return signed per-DER bid power (kW; + injection, - load/absorption)."""
+    def _default_der_bid_kw(self, der: DERConfig, step_idx: int) -> float:
+        """Default scenario active power bid (kW; + injection, - load/absorption)."""
+        if self.scenario == "baseline":
+            return 0.0
         if self.scenario == "eim":
             # Alternate injection (+) and charging/load (-) across steps to verify both FlowDirections.
             return 0.8 * der.rated_kw if (step_idx % 2 == 0) else -0.6 * der.rated_kw
@@ -1142,10 +1256,57 @@ class LiveCoSimulator:
         # blackstart (cold-load pickup / DR load shed)
         return round(der.rated_kw, 3)
 
-    def _operator_target_kw(self, step_idx: int) -> float:
+    def _der_bid_kw(
+        self,
+        der: DERConfig,
+        step_idx: int,
+        step_epoch: Optional[int] = None,
+    ) -> float:
+        """Return signed per-DER bid power (kW), honoring optional per-DER schedule windows."""
+        if self.scenario == "baseline":
+            return 0.0
+        default_kw = self._default_der_bid_kw(der, step_idx)
+        if not der.schedule:
+            return default_kw
+
+        utc_hour: Optional[int] = None
+        if step_epoch is not None:
+            utc_hour = datetime.fromtimestamp(step_epoch, tz=timezone.utc).hour
+
+        for win in der.schedule:
+            matched = False
+            if "start_step" in win or "end_step" in win:
+                st_step = int(win.get("start_step", 0))
+                en_step = int(win.get("end_step", self.steps))
+                if en_step == st_step:
+                    matched = step_idx == st_step
+                else:
+                    matched = st_step <= step_idx < en_step
+            elif utc_hour is not None and ("start_hour" in win or "end_hour" in win):
+                st_hr = int(win.get("start_hour", 0))
+                en_hr = int(win.get("end_hour", 24))
+                matched = st_hr <= utc_hour < en_hr
+
+            if matched:
+                if "kw" in win and win["kw"] is not None:
+                    return round(float(win["kw"]), 3)
+                if "power_kw" in win and win["power_kw"] is not None:
+                    return round(float(win["power_kw"]), 3)
+                if "scale" in win and win["scale"] is not None:
+                    return round(default_kw * float(win["scale"]), 3)
+                return default_kw
+
+        return 0.0
+
+    def _operator_target_kw(self, step_idx: int, step_epoch: Optional[int] = None) -> float:
+        if self.scenario == "baseline":
+            return 0.0
         if self.power_kw_override is not None:
             return float(self.power_kw_override)
-        return sum(self._der_bid_kw(st.config, step_idx) for st in self.states.values())
+        return sum(
+            self._der_bid_kw(st.config, step_idx, step_epoch)
+            for st in self.states.values()
+        )
 
     # ── Main Run Loop ──
 
@@ -1184,6 +1345,18 @@ class LiveCoSimulator:
         feeder_topo = self.topology.to_operator_feeder_topology()
         frq_dur = normalize_frq_duration(self.step_seconds)
         step_records: List[Dict[str, Any]] = []
+        step_bus_voltages: List[Dict[str, float]] = []
+        final_bus_voltages: Dict[str, float] = {}
+
+        # Per-DER cumulative energy, compliance, and settlement trackers.
+        cum_sched_kwh: Dict[str, float] = {d: 0.0 for d in self.states}
+        cum_ver_kwh: Dict[str, float] = {d: 0.0 for d in self.states}
+        cum_ver_kvarh: Dict[str, float] = {d: 0.0 for d in self.states}
+        cum_abs_sched_kwh: Dict[str, float] = {d: 0.0 for d in self.states}
+        cum_abs_ver_kwh: Dict[str, float] = {d: 0.0 for d in self.states}
+        cum_abs_err_kwh: Dict[str, float] = {d: 0.0 for d in self.states}
+        latest_bill_milli: Dict[str, int] = {d: 0 for d in self.states}
+        latest_ppy_milli: Dict[str, int] = {d: 0 for d in self.states}
 
         for step_idx in range(self.steps):
             # ── Phase 1: Advance Simulated Clock & Sync /tm ──
@@ -1197,12 +1370,12 @@ class LiveCoSimulator:
 
             self._run_concurrent(lambda st: parse_time_xml(st.session.get("/tm").text))
 
-            # ── Phase 2: Scheduling ──
-            target_kw = self._operator_target_kw(step_idx)
+            # ── Phase 2: Scheduling (skipped in zero-dispatch baseline) ──
+            target_kw = self._operator_target_kw(step_idx, step_epoch)
             dr_scheduled_count = 0
             sched_count = 0
 
-            if self.scenario in ("blackstart", "reserve"):
+            if self.scenario in ("blackstart", "reserve") and abs(target_kw) > 1e-9:
                 dr_payload = {
                     "start_time": step_iso,
                     "duration_seconds": frq_dur,
@@ -1216,18 +1389,21 @@ class LiveCoSimulator:
                     logger.warning("POST /operator/dr status=%d body=%s", r_dr.status_code, r_dr.text)
 
             if self.scenario in ("volt-var", "blackstart"):
-                # Fetch active DERP Volt-Var / DER curves concurrently.
+                # Fetch active DERP Volt-Var / DER curves concurrently (preserving per-DER topology curve overrides).
                 def _fetch_curves(st: DERRuntimeState) -> int:
                     r_dc = st.session.get("/derp/1/dc")
-                    if r_dc.status_code == 200:
+                    if r_dc.status_code == 200 and not st.has_custom_vv_curve:
                         st.volt_var_points = parse_volt_var_curve_xml(r_dc.text)
                     return r_dc.status_code
 
                 self._run_concurrent(_fetch_curves)
 
             if self.scenario in ("day-ahead", "eim", "volt-var", "reserve"):
-                def _post_frq(st: DERRuntimeState) -> Tuple[str, int]:
-                    bid_kw = self._der_bid_kw(st.config, step_idx)
+                def _post_frq(st: DERRuntimeState) -> Tuple[Optional[str], int]:
+                    bid_kw = self._der_bid_kw(st.config, step_idx, step_epoch)
+                    if abs(bid_kw) < 1e-9:
+                        st.last_frq_mrid = None
+                        return None, 0
                     mrid = f"frq-{st.config.der_id}-s{step_idx}"
                     st.last_frq_mrid = mrid
                     r = st.session.post_xml(
@@ -1236,65 +1412,78 @@ class LiveCoSimulator:
                     )
                     return mrid, r.status_code
 
-                self._run_concurrent(_post_frq)
+                frq_posts = self._run_concurrent(_post_frq)
+                any_posted = any(mrid is not None for mrid, _ in frq_posts.values())
 
-                sched_payload: Dict[str, Any] = {
-                    "start_time": step_iso,
-                    "duration_seconds": frq_dur,
-                    "power_kw": target_kw,
-                    "topology": feeder_topo,
-                }
-                if self.scenario == "day-ahead" and frq_dur >= 3600:
-                    sched_payload["window"] = "day_ahead"
+                if any_posted and abs(target_kw) > 1e-9:
+                    sched_payload: Dict[str, Any] = {
+                        "start_time": step_iso,
+                        "duration_seconds": frq_dur,
+                        "power_kw": target_kw,
+                        "topology": feeder_topo,
+                    }
+                    if self.scenario == "day-ahead" and frq_dur >= 3600:
+                        sched_payload["window"] = "day_ahead"
 
-                r_sched = self.coord_session.post_json("/operator/schedule", sched_payload)
-                if r_sched.status_code == 200:
-                    sched_count = int(r_sched.json().get("scheduled_count", 0))
-                else:
-                    logger.warning(
-                        "POST /operator/schedule status=%d body=%s",
-                        r_sched.status_code,
-                        r_sched.text,
-                    )
+                    r_sched = self.coord_session.post_json("/operator/schedule", sched_payload)
+                    if r_sched.status_code == 200:
+                        sched_count = int(r_sched.json().get("scheduled_count", 0))
+                    else:
+                        logger.warning(
+                            "POST /operator/schedule status=%d body=%s",
+                            r_sched.status_code,
+                            r_sched.text,
+                        )
 
             # ── Phase 3: Operation (Concurrent Fetch + Single-Threaded Volt-Var & OpenDSS Solve) ──
-            def _fetch_controls(st: DERRuntimeState) -> Dict[str, Any]:
-                scheduled_kw = 0.0
-                active_dr_mrid: Optional[str] = None
-
-                if self.scenario in ("day-ahead", "eim", "volt-var", "reserve"):
-                    r_frp = st.session.get(f"{st.edev_href}/frp")
-                    r_derc = st.session.get("/derp/1/actderc")
-                    kw_from_derc = (
-                        parse_scheduled_kw_from_derc(r_derc.text, st.last_frq_mrid, step_epoch)
-                        if r_derc.status_code == 200
-                        else None
-                    )
-                    kw_from_frp = (
-                        parse_scheduled_kw_from_frp(r_frp.text, st.last_frq_mrid, step_epoch)
-                        if r_frp.status_code == 200
-                        else None
-                    )
-                    if kw_from_derc is not None:
-                        scheduled_kw = kw_from_derc
-                    elif kw_from_frp is not None:
-                        scheduled_kw = kw_from_frp
-
-                if self.scenario in ("blackstart", "reserve"):
-                    r_edc = st.session.get("/dr/1/actedc")
-                    if r_edc.status_code == 200:
-                        active_dr_mrid = parse_active_dr_event(r_edc.text, step_epoch)
-                        st.last_dr_mrid = active_dr_mrid
-                        if self.scenario == "blackstart" and active_dr_mrid is not None:
-                            # Cold-load shed reduces net load by rated_kw (positive relief).
-                            scheduled_kw = st.config.rated_kw
-
-                return {
-                    "scheduled_kw": scheduled_kw,
-                    "active_dr_mrid": active_dr_mrid,
+            if self.scenario == "baseline":
+                ctrl_by_der = {
+                    der_id: {"scheduled_kw": 0.0, "active_dr_mrid": None}
+                    for der_id in self.states
                 }
+            else:
+                def _fetch_controls(st: DERRuntimeState) -> Dict[str, Any]:
+                    scheduled_kw = 0.0
+                    active_dr_mrid: Optional[str] = None
 
-            ctrl_by_der = self._run_concurrent(_fetch_controls)
+                    if (
+                        self.scenario in ("day-ahead", "eim", "volt-var", "reserve")
+                        and st.last_frq_mrid is not None
+                    ):
+                        r_frp = st.session.get(f"{st.edev_href}/frp")
+                        r_derc = st.session.get("/derp/1/actderc")
+                        kw_from_derc = (
+                            parse_scheduled_kw_from_derc(r_derc.text, st.last_frq_mrid, step_epoch)
+                            if r_derc.status_code == 200
+                            else None
+                        )
+                        kw_from_frp = (
+                            parse_scheduled_kw_from_frp(r_frp.text, st.last_frq_mrid, step_epoch)
+                            if r_frp.status_code == 200
+                            else None
+                        )
+                        if kw_from_derc is not None:
+                            scheduled_kw = kw_from_derc
+                        elif kw_from_frp is not None:
+                            scheduled_kw = kw_from_frp
+
+                    if self.scenario in ("blackstart", "reserve"):
+                        r_edc = st.session.get("/dr/1/actedc")
+                        if r_edc.status_code == 200:
+                            active_dr_mrid = parse_active_dr_event(r_edc.text, step_epoch)
+                            st.last_dr_mrid = active_dr_mrid
+                            if self.scenario == "blackstart" and active_dr_mrid is not None:
+                                # Cold-load shed reduces net load by active bid / rated_kw.
+                                scheduled_kw = self._der_bid_kw(
+                                    st.config, step_idx, step_epoch
+                                )
+
+                    return {
+                        "scheduled_kw": scheduled_kw,
+                        "active_dr_mrid": active_dr_mrid,
+                    }
+
+                ctrl_by_der = self._run_concurrent(_fetch_controls)
 
             # Strictly single-threaded OpenDSS Volt-Var evaluation & power-flow solve.
             pre_bus_pu = self.circuit.get_bus_voltages_pu()
@@ -1313,6 +1502,9 @@ class LiveCoSimulator:
                 der_dispatch[der_id] = (sched_kw, actual_kw, q_kvar)
 
             snap = self.circuit.solve(step_idx)
+            rounded_bus_pu = {b: round(float(v), 5) for b, v in sorted(snap.bus_pu.items())}
+            final_bus_voltages = rounded_bus_pu
+            step_bus_voltages.append(rounded_bus_pu)
 
             # ── Phase 4: Verify (Concurrent MUP Meter Postings + Response) ──
             def _post_verify(st: DERRuntimeState) -> Dict[str, Any]:
@@ -1327,69 +1519,98 @@ class LiveCoSimulator:
                     base_kv=st.config.kv,
                 )
                 r_mr = st.session.post_xml(f"/mup/{st.mup_id}/mr", mr_xml)
-                subj = st.last_frq_mrid or st.last_dr_mrid or f"step-{step_idx}"
-                r_rsp = st.session.post_xml(
-                    "/rsps/1/rsp",
-                    build_response_xml(st.config.lfdi, subj, status=3),
-                )
+                rsp_status = 0
+                if self.scenario != "baseline":
+                    subj = st.last_frq_mrid or st.last_dr_mrid or f"step-{step_idx}"
+                    r_rsp = st.session.post_xml(
+                        "/rsps/1/rsp",
+                        build_response_xml(st.config.lfdi, subj, status=3),
+                    )
+                    rsp_status = r_rsp.status_code
                 return {
                     "mr_status": r_mr.status_code,
-                    "rsp_status": r_rsp.status_code,
+                    "rsp_status": rsp_status,
                     "v_pu": v_pu,
                 }
 
             self._run_concurrent(_post_verify)
 
             # ── Phase 5: Settlement (POST /operator/settlement + Concurrent Bill/PPY Readback) ──
-            r_settle = self.coord_session.post_json("/operator/settlement", {})
-            settle_by_sfdi: Dict[str, Dict[str, Any]] = {}
-            if r_settle.status_code == 200:
-                for rec in r_settle.json().get("records", []):
-                    settle_by_sfdi[str(rec.get("device_sfdi", ""))] = rec
-            else:
-                logger.warning(
-                    "POST /operator/settlement status=%d body=%s",
-                    r_settle.status_code,
-                    r_settle.text,
-                )
-
-            def _fetch_settlement(st: DERRuntimeState) -> Dict[str, Any]:
-                rec = settle_by_sfdi.get(st.config.sfdi)
-                sfdi_num = st.config.sfdi_numeric
-                actbp_href = (
-                    rec["active_billing_href"]
-                    if rec and rec.get("active_billing_href")
-                    else f"/bill/{sfdi_num}/ca/1/actbp"
-                )
-                ver_href = (
-                    rec["historical_reading_href"]
-                    if rec and rec.get("historical_reading_href")
-                    else f"/bill/{sfdi_num}/ca/1/ver"
-                )
-                ab_href = (
-                    rec["account_balance_href"]
-                    if rec and rec.get("account_balance_href")
-                    else f"/ppy/{sfdi_num}/ab"
-                )
-
-                r_bp = st.session.get(actbp_href)
-                r_ver = st.session.get(ver_href)
-                r_ab = st.session.get(ab_href)
-
-                bill_milli = parse_bill_to_date(r_bp.text) if r_bp.status_code == 200 else 0
-                ppy_milli = parse_account_balance(r_ab.text) if r_ab.status_code == 200 else 0
-                return {
-                    "bill_status": r_bp.status_code,
-                    "ver_status": r_ver.status_code,
-                    "ppy_status": r_ab.status_code,
-                    "bill_milli_usd": bill_milli or 0,
-                    "ppy_milli_usd": ppy_milli or 0,
+            if self.scenario == "baseline":
+                settle_readbacks = {
+                    der_id: {
+                        "bill_status": 0,
+                        "ver_status": 0,
+                        "ppy_status": 0,
+                        "bill_milli_usd": 0,
+                        "ppy_milli_usd": 0,
+                    }
+                    for der_id in self.states
                 }
+            else:
+                r_settle = self.coord_session.post_json("/operator/settlement", {})
+                settle_by_sfdi: Dict[str, Dict[str, Any]] = {}
+                if r_settle.status_code == 200:
+                    for rec in r_settle.json().get("records", []):
+                        settle_by_sfdi[str(rec.get("device_sfdi", ""))] = rec
+                else:
+                    logger.warning(
+                        "POST /operator/settlement status=%d body=%s",
+                        r_settle.status_code,
+                        r_settle.text,
+                    )
 
-            settle_readbacks = self._run_concurrent(_fetch_settlement)
+                def _fetch_settlement(st: DERRuntimeState) -> Dict[str, Any]:
+                    rec = settle_by_sfdi.get(st.config.sfdi)
+                    sfdi_num = st.config.sfdi_numeric
+                    actbp_href = (
+                        rec["active_billing_href"]
+                        if rec and rec.get("active_billing_href")
+                        else f"/bill/{sfdi_num}/ca/1/actbp"
+                    )
+                    ver_href = (
+                        rec["historical_reading_href"]
+                        if rec and rec.get("historical_reading_href")
+                        else f"/bill/{sfdi_num}/ca/1/ver"
+                    )
+                    ab_href = (
+                        rec["account_balance_href"]
+                        if rec and rec.get("account_balance_href")
+                        else f"/ppy/{sfdi_num}/ab"
+                    )
+
+                    r_bp = st.session.get(actbp_href)
+                    r_ver = st.session.get(ver_href)
+                    r_ab = st.session.get(ab_href)
+
+                    bill_milli = parse_bill_to_date(r_bp.text) if r_bp.status_code == 200 else 0
+                    ppy_milli = parse_account_balance(r_ab.text) if r_ab.status_code == 200 else 0
+                    return {
+                        "bill_status": r_bp.status_code,
+                        "ver_status": r_ver.status_code,
+                        "ppy_status": r_ab.status_code,
+                        "bill_milli_usd": bill_milli or 0,
+                        "ppy_milli_usd": ppy_milli or 0,
+                    }
+
+                settle_readbacks = self._run_concurrent(_fetch_settlement)
+
             step_latency = self.tracker.snapshot_and_reset()
 
             dt_hours = self.step_seconds / 3600.0
+            for der_id, (s_kw, a_kw, q_kv) in der_dispatch.items():
+                s_kwh = s_kw * dt_hours
+                v_kwh = a_kw * dt_hours
+                v_kvarh = q_kv * dt_hours
+                cum_sched_kwh[der_id] += s_kwh
+                cum_ver_kwh[der_id] += v_kwh
+                cum_ver_kvarh[der_id] += v_kvarh
+                cum_abs_sched_kwh[der_id] += abs(s_kwh)
+                cum_abs_ver_kwh[der_id] += abs(v_kwh)
+                cum_abs_err_kwh[der_id] += abs(s_kwh - v_kwh)
+                latest_bill_milli[der_id] = int(settle_readbacks[der_id]["bill_milli_usd"])
+                latest_ppy_milli[der_id] = int(settle_readbacks[der_id]["ppy_milli_usd"])
+
             scheduled_kwh = sum(v[0] * dt_hours for v in der_dispatch.values())
             verified_kwh = sum(v[1] * dt_hours for v in der_dispatch.values())
             verified_kvarh = sum(v[2] * dt_hours for v in der_dispatch.values())
@@ -1441,6 +1662,34 @@ class LiveCoSimulator:
                 row["http_p95_ms"],
             )
 
+        # Build per-DER verification & settlement records for UI and comparison reporting.
+        der_records: List[Dict[str, Any]] = []
+        for der_id in sorted(self.states.keys()):
+            st = self.states[der_id]
+            abs_s = cum_abs_sched_kwh[der_id]
+            if abs_s > 1e-9:
+                comp_ratio = max(0.0, 1.0 - (cum_abs_err_kwh[der_id] / abs_s))
+            else:
+                comp_ratio = 1.0 if cum_abs_ver_kwh[der_id] <= 1e-9 else 0.0
+            der_records.append(
+                {
+                    "der_id": der_id,
+                    "lfdi": st.config.lfdi,
+                    "sfdi": st.config.sfdi,
+                    "bus": st.config.bus,
+                    "der_type": st.config.der_type or "generic",
+                    "kv": st.config.kv,
+                    "rated_kw": st.config.rated_kw,
+                    "rated_kvar": st.config.rated_kvar,
+                    "scheduled_kwh": round(cum_sched_kwh[der_id], 6),
+                    "verified_kwh": round(cum_ver_kwh[der_id], 6),
+                    "verified_kvarh": round(cum_ver_kvarh[der_id], 6),
+                    "compliance_ratio": round(comp_ratio, 4),
+                    "bill_credit_usd": round(latest_bill_milli[der_id] / 1000.0, 4),
+                    "ppy_credit_usd": round(latest_ppy_milli[der_id] / 1000.0, 4),
+                }
+            )
+
         # Export step-level CSV and JSON summary to --out-dir.
         csv_path = os.path.join(self.out_dir, f"{self.scenario}_steps.csv")
         json_path = os.path.join(self.out_dir, f"{self.scenario}_summary.json")
@@ -1455,6 +1704,7 @@ class LiveCoSimulator:
             "mode": "live",
             "scenario": self.scenario,
             "feeder": self.topology.feeder,
+            "dss_file": self.dss_file,
             "default_kv": self.topology.default_kv,
             "der_count": len(self.states),
             "steps": self.steps,
@@ -1463,6 +1713,9 @@ class LiveCoSimulator:
             "boot_latency": boot_latency,
             "csv_path": csv_path,
             "json_path": json_path,
+            "bus_voltages_pu": final_bus_voltages,
+            "step_bus_voltages_pu": step_bus_voltages,
+            "der_records": der_records,
             "step_records": step_records,
         }
         with open(json_path, "w", encoding="utf-8") as f:
@@ -1664,9 +1917,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--scenario",
-        choices=["day-ahead", "eim", "blackstart", "reserve", "volt-var"],
+        choices=["baseline", "day-ahead", "eim", "blackstart", "reserve", "volt-var"],
         default="eim",
-        help="Grid service scenario for --mode live (default: eim).",
+        help="Grid service scenario for --mode live, or 'baseline' for zero-dispatch reference (default: eim).",
     )
     parser.add_argument(
         "--step-seconds",
@@ -1750,6 +2003,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         steps=args.steps,
         workers=args.workers,
         out_dir=args.out_dir,
+        dss_file=args.dss,
         start_epoch=args.start_epoch,
         power_kw_override=args.power_kw,
         timeout=args.timeout,

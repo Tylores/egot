@@ -230,6 +230,8 @@ class TestLiveMTLSClosedLoop(unittest.TestCase):
                 self.binary,
                 "-addr",
                 f"127.0.0.1:{port}",
+                "-ui-addr",
+                "",
                 "-db",
                 db_path,
                 "-ssl",
@@ -344,6 +346,79 @@ class TestLiveMTLSClosedLoop(unittest.TestCase):
         self.assertEqual(s0["dr_events"], 3)
         self.assertEqual(s0["scheduled_events"], 3)
         self.assertGreater(s1["cumulative_bill_credit_usd"], 0.0)
+        self.assertEqual(len(summary["der_records"]), 3)
+        self.assertIn("smartds_sec_101", summary["bus_voltages_pu"])
+
+    def test_baseline_zero_dispatch_and_exports(self) -> None:
+        summary = self._run_scenario("baseline", steps=2, step_seconds=300)
+        s0, s1 = summary["step_records"]
+        self.assertEqual(s0["http_errors"], 0)
+        self.assertEqual(s1["http_errors"], 0)
+        self.assertEqual(s0["scheduled_events"], 0)
+        self.assertEqual(s0["dr_events"], 0)
+        self.assertEqual(s0["scheduled_kwh"], 0.0)
+        self.assertEqual(s0["verified_kwh"], 0.0)
+        self.assertEqual(s0["verified_kvarh"], 0.0)
+        self.assertEqual(s1["cumulative_bill_credit_usd"], 0.0)
+        self.assertEqual(s1["cumulative_ppy_credit_usd"], 0.0)
+
+        # Verify bus_voltages_pu and der_records contract
+        self.assertIn("bus_voltages_pu", summary)
+        self.assertIn("smartds_sec_101", summary["bus_voltages_pu"])
+        self.assertIn("smartds_sec_202", summary["bus_voltages_pu"])
+        self.assertEqual(len(summary["der_records"]), 3)
+        for drec in summary["der_records"]:
+            self.assertEqual(drec["scheduled_kwh"], 0.0)
+            self.assertEqual(drec["verified_kwh"], 0.0)
+            self.assertEqual(drec["bill_credit_usd"], 0.0)
+            self.assertEqual(drec["compliance_ratio"], 1.0)
+
+    def test_extended_topology_fields_and_feeder_graph_export(self) -> None:
+        import export_feeder_graph
+
+        # Verify curve normalization from [v_pu, q_pu] pairs
+        pts = egot_sim.normalize_volt_var_curve(
+            [[0.92, 0.50], [0.98, 0.0], [1.02, 0.0], [1.08, -0.50]]
+        )
+        self.assertEqual(pts[0], (92.0, 50.0))
+        self.assertEqual(pts[-1], (108.0, -50.0))
+
+        # Verify feeder graph extraction on IEEE13Nodeckt.dss + SMART-DS style synthetic .dss
+        dss_13 = os.path.join(REPO_ROOT, "model", "IEEE13Nodeckt.dss")
+        g13 = export_feeder_graph.extract_feeder_graph(dss_13, force_static=True)
+        bus_ids = {b["id"].lower() for b in g13["buses"]}
+        self.assertTrue({"sourcebus", "650", "632", "671"}.issubset(bus_ids))
+        self.assertFalse(g13["has_coordinates"])
+        self.assertGreaterEqual(len(g13["branches"]), 3)
+
+        # Synthetic SMART-DS style split-phase secondary with Buscoords.dss + run summary pu overlay
+        sub_dir = tempfile.mkdtemp(prefix="graph_test_", dir=self.tmpdir)
+        with open(os.path.join(sub_dir, "Buscoords.dss"), "w", encoding="utf-8") as f:
+            f.write("p1rdt49 -97.4628 30.4113\np1rdt49lv -97.4627 30.4112\np1rlv50 -97.4626 30.4111\n")
+        master_dss = os.path.join(sub_dir, "Master.dss")
+        with open(master_dss, "w", encoding="utf-8") as f:
+            f.write(
+                "Clear\n"
+                "New Circuit.smartds_mini bus1=p1rdt49 basekV=12.47\n"
+                "New Transformer.tr1 phases=1 windings=3 wdg=1 bus=p1rdt49.2 Kv=7.2 "
+                "wdg=2 bus=p1rdt49lv.1.0 Kv=0.12 wdg=3 bus=p1rdt49lv.0.2 Kv=0.12\n"
+                "New Line.l1 bus1=p1rdt49lv.1.2 bus2=p1rlv50.1.2 phases=2\n"
+                "Buscoords Buscoords.dss\n"
+            )
+        summary_file = os.path.join(sub_dir, "volt-var_summary.json")
+        with open(summary_file, "w", encoding="utf-8") as f:
+            json.dump({"bus_voltages_pu": {"p1rlv50": 1.0123, "p1rdt49": 0.9985}}, f)
+
+        gs = export_feeder_graph.extract_feeder_graph(
+            master_dss, run_summary_path=summary_file, force_static=True
+        )
+        self.assertTrue(gs["has_coordinates"])
+        self.assertEqual(gs["missing_coord_count"], 0)
+        by_id = {b["id"].lower(): b for b in gs["buses"]}
+        self.assertFalse(by_id["p1rdt49"]["is_secondary"])
+        self.assertTrue(by_id["p1rdt49lv"]["is_secondary"])
+        self.assertTrue(by_id["p1rlv50"]["is_secondary"])
+        self.assertAlmostEqual(by_id["p1rlv50"]["pu"], 1.0123, places=4)
 
 
 if __name__ == "__main__":
