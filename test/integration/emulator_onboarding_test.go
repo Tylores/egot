@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -124,8 +125,19 @@ func TestEmulatorOnboardingAndCSIPStatus(t *testing.T) {
 	// Parse host/port from the test TLS server
 	serverAddr := server.Listener.Addr().String()
 
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	binPath := filepath.Join(t.TempDir(), "emulator-der")
+	buildCmd := exec.Command("go", "build", "-o", binPath, "./cmd/emulator-der")
+	buildCmd.Dir = repoRoot
+	if buildOut, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to build emulator-der: %v\n%s", err, string(buildOut))
+	}
+
 	// Launch emulator-der as a subprocess
-	cmd := exec.Command("./bin/emulator-der",
+	cmd := exec.Command(binPath,
 		"-type", "ess",
 		"-name", "test-emu",
 		"-gateway", serverAddr,
@@ -133,7 +145,7 @@ func TestEmulatorOnboardingAndCSIPStatus(t *testing.T) {
 		"-interval", "1s",
 		"-count", "1",
 	)
-	cmd.Dir = "/home/tylor/phd/egot"
+	cmd.Dir = repoRoot
 
 	var outBuf bytes.Buffer
 	cmd.Stdout = &outBuf

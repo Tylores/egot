@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -23,12 +24,17 @@ import (
 )
 
 func TestGMLCGridServices_FullFlow(t *testing.T) {
-	// 1. Setup Shared Infrastructure
-	repo := store.New("test_integration.db")
-	repo.Load()
+	// 1. Setup Shared Infrastructure (single unified SQLite DB)
+	dbPath := filepath.Join(t.TempDir(), "egot_integration.db")
+	repo := store.New(dbPath)
+	if err := repo.Load(); err != nil {
+		t.Fatalf("repo.Load: %v", err)
+	}
 	defer repo.Close()
-	reg := registry.New("test_integration_reg.db")
-	reg.Load()
+	reg := registry.NewWithDB(repo.DB())
+	if err := reg.Load(); err != nil {
+		t.Fatalf("reg.Load: %v", err)
+	}
 
 	// 2. Initialize Handlers
 	hEDev := edevHandler.NewHandler(repo, reg)

@@ -1,5 +1,5 @@
 .PHONY: test test-unit test-integration test-verbose test-coverage coverage-report test-watch help lint test-routes test-route-registration test-http-methods
-.PHONY: build-all build-services build-tools
+.PHONY: build-server run-server build-all build-services build-tools
 .PHONY: build-BRS build-Bill build-DCAP build-DR build-EDevice build-File build-MUP build-Messaging build-Notify build-PPY build-SDevice build-TariffProfile build-TimeOfUse build-UPT
 .PHONY: build-crawler build-client build-scaffold-gen build-wadl-extract
 .PHONY: start stop status restart nginx-config
@@ -7,8 +7,21 @@
 .PHONY: cleanup-services cleanup-services-dry-run cleanup-services-list
 
 BIN_DIR := ./bin
+EGOT_ADDR ?= localhost:8443
+EGOT_DB   ?= data/egot.db
+EGOT_SSL  ?= ./ssl
 
 # ─── Build Targets ────────────────────────────────────────────────────────────
+
+# Build the unified single-binary mTLS IEEE 2030.5 + Operator server
+build-server:
+	@echo "Building egot-server..."
+	@mkdir -p $(BIN_DIR)
+	@go build -o $(BIN_DIR)/egot-server ./cmd/egot-server
+
+# Build and run the unified egot-server (direct mTLS, single SQLite DB)
+run-server: build-server
+	@$(BIN_DIR)/egot-server -addr $(EGOT_ADDR) -db $(EGOT_DB) -ssl $(EGOT_SSL)
 
 build-FlowReservation:
 	@echo "Building FlowReservation..."
@@ -333,6 +346,8 @@ help:
 	@echo ""
 	@echo "Build Commands:"
 	@echo ""
+	@echo "  make build-server            - Build unified single-binary mTLS server (./bin/egot-server)"
+	@echo "  make run-server              - Build and run unified egot-server (EGOT_ADDR, EGOT_DB, EGOT_SSL)"
 	@echo "  make build-all               - Build all services and tools to ./bin/"
 	@echo "  make build-services          - Build all microservice servers to ./bin/"
 	@echo "  make build-tools             - Build crawler, client, scaffold-gen, wadl-extract"
