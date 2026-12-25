@@ -38,6 +38,9 @@ func NewFeederAwareDispatcher(scheduler *GreedyScheduler, drScheduler *DRSchedul
 
 // Schedule generates a list of ScheduledEvents while avoiding transformer overloads.
 func (d *FeederAwareDispatcher) Schedule(gridReq GridServiceRequest) ([]ScheduledEvent, error) {
+	if d.scheduler == nil {
+		return nil, fmt.Errorf("scheduler is not configured")
+	}
 	interval := 5 * time.Minute
 
 	// Initialize power balance and node loading for each 5-minute slot
@@ -61,10 +64,10 @@ func (d *FeederAwareDispatcher) Schedule(gridReq GridServiceRequest) ([]Schedule
 	sort.Slice(requests, func(i, j int) bool {
 		pi, pj := 0.0, 0.0
 		if requests[i] != nil && requests[i].PowerRequested != nil {
-			pi = math.Abs(float64(requests[i].PowerRequested.Value))
+			pi = math.Abs(activePowerKW(requests[i].PowerRequested))
 		}
 		if requests[j] != nil && requests[j].PowerRequested != nil {
-			pj = math.Abs(float64(requests[j].PowerRequested.Value))
+			pj = math.Abs(activePowerKW(requests[j].PowerRequested))
 		}
 		return pi > pj
 	})
@@ -73,7 +76,7 @@ func (d *FeederAwareDispatcher) Schedule(gridReq GridServiceRequest) ([]Schedule
 	usedMRIDs := make(map[string]bool)
 
 	for _, derReq := range requests {
-		if derReq.MRID == nil || derReq.MRID.HexBinary128 == nil {
+		if derReq == nil || derReq.MRID == nil || derReq.MRID.HexBinary128 == nil {
 			continue
 		}
 		mrid := string(*derReq.MRID.HexBinary128)
@@ -96,7 +99,7 @@ func (d *FeederAwareDispatcher) Schedule(gridReq GridServiceRequest) ([]Schedule
 		// See if this request covers any slots that still need power AND doesn't cause overload
 		coversNeededSlot := false
 		causesOverload := false
-		derPowerKW := float64(derReq.PowerRequested.Value) * 1e-3
+		derPowerKW := activePowerKW(derReq.PowerRequested)
 
 		for i := 0; i < numSlots; i++ {
 			slotStart := gridReq.StartTime.Add(time.Duration(i) * interval)
@@ -104,14 +107,15 @@ func (d *FeederAwareDispatcher) Schedule(gridReq GridServiceRequest) ([]Schedule
 
 			if (derStart.Before(slotEnd) || derStart.Equal(slotStart)) && derEnd.After(slotStart) {
 				// This request overlaps with the slot
-				if (gridReq.PowerKW > 0 && slotBalances[i] > 0 && derPowerKW > 0) || (gridReq.PowerKW < 0 && slotBalances[i] < 0 && derPowerKW < 0) {
+				if (gridReq.PowerKW > 0 && slotBalances[i] > powerBalanceEpsilon && derPowerKW > 0) ||
+					(gridReq.PowerKW < 0 && slotBalances[i] < -powerBalanceEpsilon && derPowerKW < 0) {
 					coversNeededSlot = true
 				}
 
 				// Check feeder capacity at this node for this slot
 				if nodeID != "" {
 					if limit, ok := d.nodeCapacities[nodeID]; ok {
-						if math.Abs(nodeSlotLoading[nodeID][i]+derPowerKW) > limit {
+						if math.Abs(nodeSlotLoading[nodeID][i]+derPowerKW) > limit+powerBalanceEpsilon {
 							causesOverload = true
 							break
 						}
@@ -150,7 +154,8 @@ func (d *FeederAwareDispatcher) Schedule(gridReq GridServiceRequest) ([]Schedule
 					DERControlBase: &sep.DERControlBase{
 						OpModTargetW: &sep.ActivePowerControlType{
 							ActivePower: &sep.ActivePower{
-								Value: int16(derReq.PowerRequested.Value),
+								Multiplier: derReq.PowerRequested.Multiplier,
+								Value:      derReq.PowerRequested.Value,
 							},
 						},
 					},
@@ -164,7 +169,7 @@ func (d *FeederAwareDispatcher) Schedule(gridReq GridServiceRequest) ([]Schedule
 
 	// Check if all slots are satisfied
 	for i, bal := range slotBalances {
-		if (gridReq.PowerKW > 0 && bal > 0) || (gridReq.PowerKW < 0 && bal < 0) {
+		if (gridReq.PowerKW > 0 && bal > powerBalanceEpsilon) || (gridReq.PowerKW < 0 && bal < -powerBalanceEpsilon) {
 			return scheduled, fmt.Errorf("slot %d unsatisfied: %.2fkW remaining (Feeder constraints may have limited dispatch)", i, bal)
 		}
 	}
@@ -223,20 +228,24 @@ func (d *FeederAwareDispatcher) ScheduleDR(gridReq GridServiceRequest) ([]Schedu
 			continue
 		}
 
-		deviceShedKW := float64(dev.lsa.SheddablePower.Value) * 1e-3
+		deviceShedKW := activePowerKW(dev.lsa.SheddablePower)
 		nodeID := d.deviceToNode[dev.lfdi]
 
 		// Check feeder shed capacity limit
 		if nodeID != "" {
 			if limit, ok := nodeShedLimits[nodeID]; ok {
-				if nodeShedding[nodeID]+deviceShedKW > limit {
+				if nodeShedding[nodeID]+deviceShedKW > limit+powerBalanceEpsilon {
 					fmt.Printf("FeederAwareDispatcher: Load shed limit reached for node %s\n", nodeID)
 					continue
 				}
 			}
 		}
 
-		mrid := "dr-event-" + dev.lfdi[:8]
+		prefix := dev.lfdi
+		if len(prefix) > 8 {
+			prefix = prefix[:8]
+		}
+		mrid := "dr-event-" + prefix
 		edc := &sep.EndDeviceControl{
 			RandomizableEvent: &sep.RandomizableEvent{
 				Event: &sep.Event{

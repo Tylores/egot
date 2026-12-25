@@ -2,15 +2,23 @@ package handler
 
 import (
 	"crypto/sha256"
+	"encoding/gob"
 	"encoding/xml"
 	"fmt"
 	"net/http"
 	"strconv"
 
-	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/internal/registry"
+	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
 )
+
+func init() {
+	gob.Register(&sep.CustomerAccount{})
+	gob.Register(&sep.CustomerAgreement{})
+	gob.Register(&sep.BillingPeriod{})
+	gob.Register(&sep.HistoricalReading{})
+}
 
 type Handler struct {
 	repo *store.Store
@@ -28,11 +36,11 @@ func (h *Handler) getLFDI(req *http.Request) (string, error) {
 	}
 	cert := req.TLS.PeerCertificates[0]
 	lfdi := fmt.Sprintf("%X", sha256.Sum256(cert.Raw))[0:40]
-	
+
 	if !h.reg.IsAuthorized(lfdi) {
 		return "", fmt.Errorf("device %s not authorized", lfdi)
 	}
-	
+
 	return lfdi, nil
 }
 
@@ -63,11 +71,30 @@ func (h *Handler) GETCustomerAccountList(w http.ResponseWriter, req *http.Reques
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
+
+	entries := h.repo.GetByOwnerAndPrefix(fmt.Sprintf("%d", sfdi), "bill:")
+	var accounts []*sep.CustomerAccount
+	for _, entry := range entries {
+		if acct, ok := entry.Value.(*sep.CustomerAccount); ok {
+			accounts = append(accounts, acct)
+		}
+	}
+
+	list := &sep.CustomerAccountList{
+		SubscribableList: &sep.SubscribableList{
+			SubscribableResource: &sep.SubscribableResource{
+				Resource: &sep.Resource{HrefAttr: "/bill"},
+			},
+			AllAttr:     uint32(len(accounts)),
+			ResultsAttr: uint32(len(accounts)),
+		},
+		PollRateAttr:    sep.PollRate,
+		CustomerAccount: accounts,
+	}
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.CustomerAccountList{})
+	_ = xml.NewEncoder(w).Encode(list)
 }
 
 func (h *Handler) HEADCustomerAccountList(w http.ResponseWriter, req *http.Request) {
@@ -111,7 +138,7 @@ func (h *Handler) POSTCustomerAccountList(w http.ResponseWriter, req *http.Reque
 	_ = h.buildStoreKey(sfdi)
 
 	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/bill/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", "/bill/"+fmt.Sprintf("%d", sfdi))
 	w.WriteHeader(http.StatusCreated)
 }
 
@@ -138,15 +165,29 @@ func (h *Handler) GETCustomerAccount(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	id := req.PathValue("id1")
+	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	var acct *sep.CustomerAccount
+	if val, ok := h.repo.Get(fmt.Sprintf("bill:%s:acct", id)); ok {
+		acct, _ = val.(*sep.CustomerAccount)
+	}
+	if acct == nil {
+		if val, ok := h.repo.Get(fmt.Sprintf("bill:%d:acct", sfdi)); ok {
+			acct, _ = val.(*sep.CustomerAccount)
+		}
+	}
+	if acct == nil {
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.CustomerAccount{})
+	_ = xml.NewEncoder(w).Encode(acct)
 }
 
 func (h *Handler) HEADCustomerAccount(w http.ResponseWriter, req *http.Request) {
@@ -209,7 +250,7 @@ func (h *Handler) DELETECustomerAccount(w http.ResponseWriter, req *http.Request
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.CustomerAccount{})
+	_ = xml.NewEncoder(w).Encode(&sep.CustomerAccount{})
 }
 
 // CustomerAgreementList resource handlers
@@ -225,15 +266,34 @@ func (h *Handler) GETCustomerAgreementList(w http.ResponseWriter, req *http.Requ
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	id := req.PathValue("id1")
+	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 
+	entries := h.repo.GetByOwnerAndPrefix(fmt.Sprintf("%d", sfdi), fmt.Sprintf("bill:%d:ca:", sfdi))
+	var agreements []*sep.CustomerAgreement
+	for _, entry := range entries {
+		if ca, ok := entry.Value.(*sep.CustomerAgreement); ok {
+			agreements = append(agreements, ca)
+		}
+	}
+
+	list := &sep.CustomerAgreementList{
+		SubscribableList: &sep.SubscribableList{
+			SubscribableResource: &sep.SubscribableResource{
+				Resource: &sep.Resource{HrefAttr: "/bill/" + id + "/ca"},
+			},
+			AllAttr:     uint32(len(agreements)),
+			ResultsAttr: uint32(len(agreements)),
+		},
+		CustomerAgreement: agreements,
+	}
+
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.CustomerAgreementList{})
+	_ = xml.NewEncoder(w).Encode(list)
 }
 
 func (h *Handler) HEADCustomerAgreementList(w http.ResponseWriter, req *http.Request) {
@@ -312,19 +372,26 @@ func (h *Handler) GETCustomerAgreement(w http.ResponseWriter, req *http.Request)
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	id1, id2 := req.PathValue("id1"), req.PathValue("id2")
+	if id1 == "" || id2 == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+
+	val, ok := h.repo.Get(fmt.Sprintf("bill:%d:ca:%s", sfdi, id2))
+	if !ok {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	ca, ok := val.(*sep.CustomerAgreement)
+	if !ok {
+		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.CustomerAgreement{})
+	_ = xml.NewEncoder(w).Encode(ca)
 }
 
 func (h *Handler) HEADCustomerAgreement(w http.ResponseWriter, req *http.Request) {
@@ -400,6 +467,17 @@ func (h *Handler) DELETECustomerAgreement(w http.ResponseWriter, req *http.Reque
 
 // ActiveBillingPeriodList resource handlers
 
+func (h *Handler) listBillingPeriods(sfdi sep.SFDIType, caID string) []*sep.BillingPeriod {
+	entries := h.repo.GetByOwnerAndPrefix(fmt.Sprintf("%d", sfdi), fmt.Sprintf("bill:%d:ca:%s:bp:", sfdi, caID))
+	var periods []*sep.BillingPeriod
+	for _, entry := range entries {
+		if bp, ok := entry.Value.(*sep.BillingPeriod); ok {
+			periods = append(periods, bp)
+		}
+	}
+	return periods
+}
+
 func (h *Handler) GETActiveBillingPeriodList(w http.ResponseWriter, req *http.Request) {
 	lfdi, err := h.getLFDI(req)
 	if err != nil {
@@ -411,19 +489,27 @@ func (h *Handler) GETActiveBillingPeriodList(w http.ResponseWriter, req *http.Re
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
+	id1, id2 := req.PathValue("id1"), req.PathValue("id2")
+	if id1 == "" || id2 == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 
+	periods := h.listBillingPeriods(sfdi, id2)
+	list := &sep.BillingPeriodList{
+		SubscribableList: &sep.SubscribableList{
+			SubscribableResource: &sep.SubscribableResource{
+				Resource: &sep.Resource{HrefAttr: fmt.Sprintf("/bill/%s/ca/%s/actbp", id1, id2)},
+			},
+			AllAttr:     uint32(len(periods)),
+			ResultsAttr: uint32(len(periods)),
+		},
+		BillingPeriod: periods,
+	}
+
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.BillingPeriodList{})
+	_ = xml.NewEncoder(w).Encode(list)
 }
 
 func (h *Handler) HEADActiveBillingPeriodList(w http.ResponseWriter, req *http.Request) {
@@ -494,19 +580,27 @@ func (h *Handler) GETBillingPeriodList(w http.ResponseWriter, req *http.Request)
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
+	id1, id2 := req.PathValue("id1"), req.PathValue("id2")
+	if id1 == "" || id2 == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 
+	periods := h.listBillingPeriods(sfdi, id2)
+	list := &sep.BillingPeriodList{
+		SubscribableList: &sep.SubscribableList{
+			SubscribableResource: &sep.SubscribableResource{
+				Resource: &sep.Resource{HrefAttr: fmt.Sprintf("/bill/%s/ca/%s/bp", id1, id2)},
+			},
+			AllAttr:     uint32(len(periods)),
+			ResultsAttr: uint32(len(periods)),
+		},
+		BillingPeriod: periods,
+	}
+
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.BillingPeriodList{})
+	_ = xml.NewEncoder(w).Encode(list)
 }
 
 func (h *Handler) HEADBillingPeriodList(w http.ResponseWriter, req *http.Request) {
@@ -566,7 +660,7 @@ func (h *Handler) POSTBillingPeriodList(w http.ResponseWriter, req *http.Request
 	}
 
 	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/bill/{id1}/ca/{id2}/bp/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", "/bill/"+req.PathValue("id1")+"/ca/"+req.PathValue("id2")+"/bp/"+fmt.Sprintf("%d", sfdi))
 	w.WriteHeader(http.StatusCreated)
 }
 
@@ -593,23 +687,26 @@ func (h *Handler) GETBillingPeriod(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	id1, id2, id3 := req.PathValue("id1"), req.PathValue("id2"), req.PathValue("id3")
+	if id1 == "" || id2 == "" || id3 == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+
+	val, ok := h.repo.Get(fmt.Sprintf("bill:%d:ca:%s:bp:%s", sfdi, id2, id3))
+	if !ok {
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	bp, ok := val.(*sep.BillingPeriod)
+	if !ok {
+		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.BillingPeriod{})
+	_ = xml.NewEncoder(w).Encode(bp)
 }
 
 func (h *Handler) HEADBillingPeriod(w http.ResponseWriter, req *http.Request) {
@@ -1162,19 +1259,32 @@ func (h *Handler) GETHistoricalReadingList(w http.ResponseWriter, req *http.Requ
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
+	id1, id2 := req.PathValue("id1"), req.PathValue("id2")
+	if id1 == "" || id2 == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 
+	entries := h.repo.GetByOwnerAndPrefix(fmt.Sprintf("%d", sfdi), fmt.Sprintf("bill:%d:ca:%s:ver:", sfdi, id2))
+	var readings []*sep.HistoricalReading
+	for _, entry := range entries {
+		if hr, ok := entry.Value.(*sep.HistoricalReading); ok {
+			readings = append(readings, hr)
+		}
+	}
+
+	list := &sep.HistoricalReadingList{
+		List: &sep.List{
+			Resource:    &sep.Resource{HrefAttr: fmt.Sprintf("/bill/%s/ca/%s/ver", id1, id2)},
+			AllAttr:     uint32(len(readings)),
+			ResultsAttr: uint32(len(readings)),
+		},
+		HistoricalReading: readings,
+	}
+
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.HistoricalReadingList{})
+	_ = xml.NewEncoder(w).Encode(list)
 }
 
 func (h *Handler) HEADHistoricalReadingList(w http.ResponseWriter, req *http.Request) {
@@ -1234,7 +1344,7 @@ func (h *Handler) POSTHistoricalReadingList(w http.ResponseWriter, req *http.Req
 	}
 
 	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/bill/{id1}/ca/{id2}/ver/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", "/bill/"+req.PathValue("id1")+"/ca/"+req.PathValue("id2")+"/ver/"+fmt.Sprintf("%d", sfdi))
 	w.WriteHeader(http.StatusCreated)
 }
 
@@ -1261,23 +1371,26 @@ func (h *Handler) GETHistoricalReading(w http.ResponseWriter, req *http.Request)
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	id1, id2, id3 := req.PathValue("id1"), req.PathValue("id2"), req.PathValue("id3")
+	if id1 == "" || id2 == "" || id3 == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+
+	val, ok := h.repo.Get(fmt.Sprintf("bill:%d:ca:%s:ver:%s", sfdi, id2, id3))
+	if !ok {
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	hr, ok := val.(*sep.HistoricalReading)
+	if !ok {
+		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.HistoricalReading{})
+	_ = xml.NewEncoder(w).Encode(hr)
 }
 
 func (h *Handler) HEADHistoricalReading(w http.ResponseWriter, req *http.Request) {

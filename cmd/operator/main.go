@@ -1,65 +1,76 @@
 package main
 
 import (
-	"time"
-	"encoding/json"
+	"context"
+	"flag"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
 
 	"github.com/Tylores/egot/internal/operator"
+	"github.com/Tylores/egot/internal/registry"
 	"github.com/Tylores/egot/internal/routes"
+	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/internal/tlsutil"
 )
 
 func main() {
-	cfg, err := tlsutil.NewServerConfig("./ssl")
+	addr := flag.String("addr", routes.Operator, "HTTPS listen address")
+	dbPath := flag.String("db", filepath.Join("data", "egot.db"), "Path to unified SQLite database")
+	sslDir := flag.String("ssl", "./ssl", "Directory containing TLS certificates")
+	flag.Parse()
+
+	repo := store.New(*dbPath)
+	if err := repo.Load(); err != nil {
+		log.Fatalf("load store: %v", err)
+	}
+	defer repo.Close()
+
+	reg := registry.NewWithDB(repo.DB())
+	if err := reg.Load(); err != nil {
+		log.Fatalf("load registry: %v", err)
+	}
+	defer reg.Close()
+	_ = reg.PopulateFromCertDir(*sslDir)
+
+	svc := operator.NewService(repo, reg)
+	if err := svc.SeedDefaultTariff(); err != nil {
+		log.Fatalf("seed default tariff: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	svc.RegisterRoutes(mux)
+
+	cfg, err := tlsutil.NewServerConfig(*sslDir)
 	if err != nil {
 		log.Fatal(err)
 	}
 	server := http.Server{
-		Addr:      routes.Operator,
-		TLSConfig: cfg,
-		Handler:   tlsutil.CertHeaderMiddleware(http.DefaultServeMux),
+		Addr:              *addr,
+		TLSConfig:         cfg,
+		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
-	// In a real implementation, these would poll the FlowReservation and MUP services
-	scheduler := operator.NewScheduler(nil)
-	settlement := &operator.SettlementEngine{}
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
-	http.HandleFunc("/operator/schedule", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost {
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-			return
+	go func() {
+		log.Printf("Starting operator on https://%s (db=%s)", *addr, *dbPath)
+		if err := server.ListenAndServeTLS(filepath.Join(*sslDir, "server.crt"), filepath.Join(*sslDir, "server.key")); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("operator failed: %v", err)
 		}
-		
-		var req operator.GridServiceRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
+	}()
 
-		events, err := scheduler.Schedule(req)
-		if err != nil {
-			log.Printf("Scheduling warning: %v", err)
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(events)
-	})
-
-	http.HandleFunc("/operator/settlement", func(w http.ResponseWriter, r *http.Request) {
-		// Placeholder for settlement triggering
-		report := settlement.CalculatePerformance("test-device", nil, nil)
-		json.NewEncoder(w).Encode(report)
-	})
-
-	log.Printf("Starting operator on %s", routes.Operator)
-	err = server.ListenAndServeTLS("./ssl/server.crt", "./ssl/server.key")
-	if err != nil {
-		log.Fatal(err)
-	}
+	<-sigChan
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = server.Shutdown(ctx)
 }

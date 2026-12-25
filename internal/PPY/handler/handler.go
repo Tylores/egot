@@ -2,15 +2,22 @@ package handler
 
 import (
 	"crypto/sha256"
+	"encoding/gob"
 	"encoding/xml"
 	"fmt"
 	"net/http"
 	"strconv"
 
-	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/internal/registry"
+	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
 )
+
+func init() {
+	gob.Register(&sep.Prepayment{})
+	gob.Register(&sep.AccountBalance{})
+	gob.Register(&sep.CreditRegister{})
+}
 
 type Handler struct {
 	repo *store.Store
@@ -28,11 +35,11 @@ func (h *Handler) getLFDI(req *http.Request) (string, error) {
 	}
 	cert := req.TLS.PeerCertificates[0]
 	lfdi := fmt.Sprintf("%X", sha256.Sum256(cert.Raw))[0:40]
-	
+
 	if !h.reg.IsAuthorized(lfdi) {
 		return "", fmt.Errorf("device %s not authorized", lfdi)
 	}
-	
+
 	return lfdi, nil
 }
 
@@ -63,11 +70,30 @@ func (h *Handler) GETPrepaymentList(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
+
+	entries := h.repo.GetByOwnerAndPrefix(fmt.Sprintf("%d", sfdi), "ppy:")
+	var items []*sep.Prepayment
+	for _, entry := range entries {
+		if p, ok := entry.Value.(*sep.Prepayment); ok {
+			items = append(items, p)
+		}
+	}
+
+	list := &sep.PrepaymentList{
+		SubscribableList: &sep.SubscribableList{
+			SubscribableResource: &sep.SubscribableResource{
+				Resource: &sep.Resource{HrefAttr: "/ppy"},
+			},
+			AllAttr:     uint32(len(items)),
+			ResultsAttr: uint32(len(items)),
+		},
+		PollRateAttr: sep.PollRate,
+		Prepayment:   items,
+	}
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.PrepaymentList{})
+	_ = xml.NewEncoder(w).Encode(list)
 }
 
 func (h *Handler) HEADPrepaymentList(w http.ResponseWriter, req *http.Request) {
@@ -111,7 +137,7 @@ func (h *Handler) POSTPrepaymentList(w http.ResponseWriter, req *http.Request) {
 	_ = h.buildStoreKey(sfdi)
 
 	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/ppy/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", "/ppy/"+fmt.Sprintf("%d", sfdi))
 	w.WriteHeader(http.StatusCreated)
 }
 
@@ -138,15 +164,29 @@ func (h *Handler) GETPrepayment(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	id := req.PathValue("id1")
+	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	var p *sep.Prepayment
+	if val, ok := h.repo.Get(fmt.Sprintf("ppy:%s:acct", id)); ok {
+		p, _ = val.(*sep.Prepayment)
+	}
+	if p == nil {
+		if val, ok := h.repo.Get(fmt.Sprintf("ppy:%d:acct", sfdi)); ok {
+			p, _ = val.(*sep.Prepayment)
+		}
+	}
+	if p == nil {
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.Prepayment{})
+	_ = xml.NewEncoder(w).Encode(p)
 }
 
 func (h *Handler) HEADPrepayment(w http.ResponseWriter, req *http.Request) {
@@ -209,7 +249,7 @@ func (h *Handler) DELETEPrepayment(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.Prepayment{})
+	_ = xml.NewEncoder(w).Encode(&sep.Prepayment{})
 }
 
 // AccountBalance resource handlers
@@ -225,15 +265,29 @@ func (h *Handler) GETAccountBalance(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	id := req.PathValue("id1")
+	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	var ab *sep.AccountBalance
+	if val, ok := h.repo.Get(fmt.Sprintf("ppy:%s:ab", id)); ok {
+		ab, _ = val.(*sep.AccountBalance)
+	}
+	if ab == nil {
+		if val, ok := h.repo.Get(fmt.Sprintf("ppy:%d:ab", sfdi)); ok {
+			ab, _ = val.(*sep.AccountBalance)
+		}
+	}
+	if ab == nil {
+		w.WriteHeader(http.StatusNotFound)
 		return
 	}
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.AccountBalance{})
+	_ = xml.NewEncoder(w).Encode(ab)
 }
 
 func (h *Handler) HEADAccountBalance(w http.ResponseWriter, req *http.Request) {
@@ -268,9 +322,19 @@ func (h *Handler) PUTAccountBalance(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	id := req.PathValue("id1")
+	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	var ab sep.AccountBalance
+	if err := xml.NewDecoder(req.Body).Decode(&ab); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if err := h.repo.SetWithOwner(fmt.Sprintf("ppy:%s:ab", id), &ab, fmt.Sprintf("%d", sfdi)); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
@@ -673,15 +737,32 @@ func (h *Handler) GETCreditRegisterList(w http.ResponseWriter, req *http.Request
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	id := req.PathValue("id1")
+	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 
+	entries := h.repo.GetByOwnerAndPrefix(fmt.Sprintf("%d", sfdi), fmt.Sprintf("ppy:%d:cr:", sfdi))
+	var regs []*sep.CreditRegister
+	for _, entry := range entries {
+		if cr, ok := entry.Value.(*sep.CreditRegister); ok {
+			regs = append(regs, cr)
+		}
+	}
+
+	list := &sep.CreditRegisterList{
+		List: &sep.List{
+			Resource:    &sep.Resource{HrefAttr: "/ppy/" + id + "/cr"},
+			AllAttr:     uint32(len(regs)),
+			ResultsAttr: uint32(len(regs)),
+		},
+		CreditRegister: regs,
+	}
+
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.CreditRegisterList{})
+	_ = xml.NewEncoder(w).Encode(list)
 }
 
 func (h *Handler) HEADCreditRegisterList(w http.ResponseWriter, req *http.Request) {

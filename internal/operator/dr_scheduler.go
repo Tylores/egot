@@ -78,7 +78,11 @@ func (s *DRScheduler) ScheduleDR(gridReq GridServiceRequest) ([]ScheduledDREvent
 
 		// We do a simple greedy full-shed for blackstart (no partial shedding via duty cycle for now)
 		// Send EndDeviceControl to tell it to reduce load.
-		mrid := "dr-event-" + dev.lfdi[:8] // Shortened MRID for simplicity
+		prefix := dev.lfdi
+		if len(prefix) > 8 {
+			prefix = prefix[:8]
+		}
+		mrid := "dr-event-" + prefix // Shortened MRID for simplicity
 
 		edc := &sep.EndDeviceControl{
 			RandomizableEvent: &sep.RandomizableEvent{

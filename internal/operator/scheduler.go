@@ -69,6 +69,21 @@ func (s *GreedyScheduler) ScheduleDayAhead(startOfDay time.Time) ([]ScheduledEve
 	return s.scheduleHourly(gridReq)
 }
 
+const powerBalanceEpsilon = 1e-9
+
+// activePowerKW converts a sep.ActivePower (Watts * 10^Multiplier) to kW,
+// preserving sign (positive = injection, negative = load reduction / charging).
+func activePowerKW(p *sep.ActivePower) float64 {
+	if p == nil {
+		return 0
+	}
+	scale := 1.0
+	if p.Multiplier != nil {
+		scale = math.Pow10(int(*p.Multiplier))
+	}
+	return float64(p.Value) * scale * 1e-3
+}
+
 // scheduleHourly runs the day-ahead algorithm: for each hourly slot, greedily assign
 // available DER requests to maximize utilization across the 24-hour window.
 func (s *GreedyScheduler) scheduleHourly(gridReq GridServiceRequest) ([]ScheduledEvent, error) {
@@ -86,10 +101,10 @@ func (s *GreedyScheduler) scheduleHourly(gridReq GridServiceRequest) ([]Schedule
 	sort.Slice(requests, func(i, j int) bool {
 		pi, pj := 0.0, 0.0
 		if requests[i] != nil && requests[i].PowerRequested != nil {
-			pi = math.Abs(float64(requests[i].PowerRequested.Value))
+			pi = math.Abs(activePowerKW(requests[i].PowerRequested))
 		}
 		if requests[j] != nil && requests[j].PowerRequested != nil {
-			pj = math.Abs(float64(requests[j].PowerRequested.Value))
+			pj = math.Abs(activePowerKW(requests[j].PowerRequested))
 		}
 		return pi > pj
 	})
@@ -118,7 +133,7 @@ func (s *GreedyScheduler) scheduleHourly(gridReq GridServiceRequest) ([]Schedule
 
 		derStart := time.Unix(int64(*derReq.IntervalRequested.Start), 0)
 		derEnd := derStart.Add(time.Duration(derReq.IntervalRequested.Duration) * time.Second)
-		derPowerKW := float64(derReq.PowerRequested.Value) * 1e-3
+		derPowerKW := activePowerKW(derReq.PowerRequested)
 
 		// Find which hourly slots this request overlaps with.
 		var overlappingSlots []int
@@ -156,7 +171,8 @@ func (s *GreedyScheduler) scheduleHourly(gridReq GridServiceRequest) ([]Schedule
 				DERControlBase: &sep.DERControlBase{
 					OpModTargetW: &sep.ActivePowerControlType{
 						ActivePower: &sep.ActivePower{
-							Value: int16(derReq.PowerRequested.Value),
+							Multiplier: derReq.PowerRequested.Multiplier,
+							Value:      derReq.PowerRequested.Value,
 						},
 					},
 				},
@@ -190,10 +206,10 @@ func (s *GreedyScheduler) ScheduleWithWindow(gridReq GridServiceRequest, window 
 	sort.Slice(requests, func(i, j int) bool {
 		pi, pj := 0.0, 0.0
 		if requests[i] != nil && requests[i].PowerRequested != nil {
-			pi = math.Abs(float64(requests[i].PowerRequested.Value))
+			pi = math.Abs(activePowerKW(requests[i].PowerRequested))
 		}
 		if requests[j] != nil && requests[j].PowerRequested != nil {
-			pj = math.Abs(float64(requests[j].PowerRequested.Value))
+			pj = math.Abs(activePowerKW(requests[j].PowerRequested))
 		}
 		return pi > pj
 	})
@@ -221,14 +237,15 @@ func (s *GreedyScheduler) ScheduleWithWindow(gridReq GridServiceRequest, window 
 
 		// See if this request covers any slots that still need power
 		coversNeededSlot := false
-		derPowerKW := float64(derReq.PowerRequested.Value) * 1e-3
+		derPowerKW := activePowerKW(derReq.PowerRequested)
 		for i := 0; i < numSlots; i++ {
 			slotStart := gridReq.StartTime.Add(time.Duration(i) * interval)
 			slotEnd := slotStart.Add(interval)
 
 			if (derStart.Before(slotEnd) || derStart.Equal(slotStart)) && derEnd.After(slotStart) {
 				// This request overlaps with the slot
-				if (gridReq.PowerKW > 0 && slotBalances[i] > 0 && derPowerKW > 0) || (gridReq.PowerKW < 0 && slotBalances[i] < 0 && derPowerKW < 0) {
+				if (gridReq.PowerKW > 0 && slotBalances[i] > powerBalanceEpsilon && derPowerKW > 0) ||
+					(gridReq.PowerKW < 0 && slotBalances[i] < -powerBalanceEpsilon && derPowerKW < 0) {
 					coversNeededSlot = true
 					break
 				}
@@ -262,7 +279,8 @@ func (s *GreedyScheduler) ScheduleWithWindow(gridReq GridServiceRequest, window 
 					DERControlBase: &sep.DERControlBase{
 						OpModTargetW: &sep.ActivePowerControlType{
 							ActivePower: &sep.ActivePower{
-								Value: int16(derReq.PowerRequested.Value),
+								Multiplier: derReq.PowerRequested.Multiplier,
+								Value:      derReq.PowerRequested.Value,
 							},
 						},
 					},
@@ -274,7 +292,7 @@ func (s *GreedyScheduler) ScheduleWithWindow(gridReq GridServiceRequest, window 
 
 	// Check if all slots are satisfied
 	for i, bal := range slotBalances {
-		if (gridReq.PowerKW > 0 && bal > 0) || (gridReq.PowerKW < 0 && bal < 0) {
+		if (gridReq.PowerKW > 0 && bal > powerBalanceEpsilon) || (gridReq.PowerKW < 0 && bal < -powerBalanceEpsilon) {
 			return scheduled, fmt.Errorf("slot %d (start %v) unsatisfied: %.2fkW remaining", i, gridReq.StartTime.Add(time.Duration(i)*interval), bal)
 		}
 	}
