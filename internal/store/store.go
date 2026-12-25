@@ -302,6 +302,19 @@ func (s *Store) Delete(key string) {
 	_, _ = s.db.Exec("DELETE FROM kv WHERE key = ?", key)
 }
 
+// Clear removes all operational key/value rows from the kv table while
+// preserving sibling tables on the shared SQLite database (such as
+// authorized_devices).
+func (s *Store) Clear() error {
+	if s.db == nil {
+		return fmt.Errorf("store: database not loaded")
+	}
+	if _, err := s.db.Exec("DELETE FROM kv"); err != nil {
+		return fmt.Errorf("store: clear kv: %w", err)
+	}
+	return nil
+}
+
 // Keys returns all keys currently in the store.
 func (s *Store) Keys() []string {
 	if s.db == nil {

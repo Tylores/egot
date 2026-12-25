@@ -268,6 +268,26 @@ func (s *Service) SeedDefaultTariff() error {
 	return nil
 }
 
+// ResetOperationalState performs a clean-slate operational reset between runs:
+// it clears all kv rows in the unified SQLite store, resets SimClock to wall
+// clock, preserves (and refreshes if sslDir is non-empty) authorized_devices,
+// and re-seeds the default TariffProfile and IEEE 1547 Volt-Var DERCurve.
+func (s *Service) ResetOperationalState(sslDir string) error {
+	if err := s.repo.Clear(); err != nil {
+		return fmt.Errorf("clear operational store: %w", err)
+	}
+	s.clock.Reset()
+	if sslDir != "" && s.reg != nil {
+		if err := s.reg.PopulateFromCertDir(sslDir); err != nil {
+			log.Printf("operator: warning refreshing certs from %s during reset: %v", sslDir, err)
+		}
+	}
+	if err := s.SeedDefaultTariff(); err != nil {
+		return fmt.Errorf("re-seed default tariff: %w", err)
+	}
+	return nil
+}
+
 // ResolveTariffRateUSDPerKWh reads the active rate from TariffProfile (/tp/1) and
 // its ConsumptionTariffInterval in the unified store, falling back to DefaultTariffRateUSDPerKWh.
 func (s *Service) ResolveTariffRateUSDPerKWh() float64 {

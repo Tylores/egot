@@ -31,6 +31,7 @@ import (
 // Config holds runtime configuration for the unified egot-server.
 type Config struct {
 	Addr     string
+	UIAddr   string
 	DBPath   string
 	SSLDir   string
 	CertFile string
@@ -41,6 +42,7 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		Addr:     routes.Server,
+		UIAddr:   "127.0.0.1:8080",
 		DBPath:   "data/egot.db",
 		SSLDir:   "./ssl",
 		CertFile: "./ssl/server.crt",
