@@ -3,205 +3,201 @@ package routes
 import "fmt"
 
 const (
-	// API Gateway
-	Gateway = "localhost:8443"
+	// Server is the default listen address for the unified egot-server mTLS binary.
+	Server = "localhost:8443"
 
-	// services (generated from scaffold)
-	BRS             = "localhost:8010"
-	Bill            = "localhost:8011"
-	DCAP            = "localhost:8012"
-	DR              = "localhost:8014"
-	EDevice         = "localhost:8015"
-	File            = "localhost:8016"
-	MUP             = "localhost:8017"
-	Messaging       = "localhost:8018"
-	Notify          = "localhost:8019"
-	PPY             = "localhost:8020"
-	SDevice         = "localhost:8021"
-	TariffProfile   = "localhost:8022"
-	TimeOfUse       = "localhost:8023"
-	UPT             = "localhost:8024"
-	DER             = "localhost:8026"
-	FlowReservation = "localhost:8027"
-	Operator        = "localhost:8028"
-	Rsps            = "localhost:8041"
+	// Gateway is an alias for Server, preserved for existing client/crawler tooling.
+	Gateway = Server
+
+	// Service address constants aliased to the single egot-server address so
+	// legacy microservice packages continue to compile without per-service port maps.
+	BRS             = Server
+	Bill            = Server
+	DCAP            = Server
+	DR              = Server
+	EDevice         = Server
+	File            = Server
+	MUP             = Server
+	Messaging       = Server
+	Notify          = Server
+	PPY             = Server
+	SDevice         = Server
+	TariffProfile   = Server
+	TimeOfUse       = Server
+	UPT             = Server
+	DER             = Server
+	FlowReservation = Server
+	Operator        = Server
+	Rsps            = Server
 )
 
-// serviceMap maps each registered URL path template to the host:port of the
-// service that handles it. Keys use the {id1}/{id2}/... naming convention
-// consistent with Go's HTTP pattern syntax and the WADL samplePath attributes.
-// Use LinkFor to build a complete https URL from any registered path.
+// serviceMap maps each active egot-server URL path template to the unified Server
+// address. Keys use Go's {id1}/{id2}/... ServeMux pattern syntax matching both the
+// WADL samplePath attributes and the patterns registered in internal/egotserver.
 var serviceMap = map[string]string{
 	// Root Discovery & Core
-	"/dcap": DCAP,
-	"/tm":   TimeOfUse,
+	"/dcap": Server,
+	"/tm":   Server,
 
 	// EDevice
-	"/edev":                                         EDevice,
-	"/edev/{id1}":                                   EDevice,
-	"/edev/{id1}/adev":                              EDevice,
-	"/edev/{id1}/adev/{id2}":                        EDevice,
-	"/edev/{id1}/aggp":                              EDevice,
-	"/edev/{id1}/cfg":                               EDevice,
-	"/edev/{id1}/cfg/prcfg":                         EDevice,
-	"/edev/{id1}/cfg/prcfg/{id2}":                   EDevice,
-	"/edev/{id1}/di":                                EDevice,
-	"/edev/{id1}/di/loc":                            EDevice,
-	"/edev/{id1}/di/loc/{id2}":                      EDevice,
-	"/edev/{id1}/dstat":                             EDevice,
-	"/edev/{id1}/fs":                                EDevice,
-	"/edev/{id1}/fsa":                               EDevice,
-	"/edev/{id1}/fsa/{id2}":                         EDevice,
-	"/edev/{id1}/lel":                               EDevice,
-	"/edev/{id1}/lel/{id2}":                         EDevice,
-	"/edev/{id1}/lsl":                               EDevice,
-	"/edev/{id1}/lsl/{id2}":                         EDevice,
-	"/edev/{id1}/ns":                                EDevice,
-	"/edev/{id1}/ns/{id2}":                          EDevice,
-	"/edev/{id1}/ns/{id2}/addr":                     EDevice,
-	"/edev/{id1}/ns/{id2}/addr/{id3}":               EDevice,
-	"/edev/{id1}/ns/{id2}/addr/{id3}/rpl":           EDevice,
-	"/edev/{id1}/ns/{id2}/addr/{id3}/rpl/{id4}":     EDevice,
-	"/edev/{id1}/ns/{id2}/addr/{id3}/rpl/{id4}/srt": EDevice,
-	"/edev/{id1}/ns/{id2}/addr/{id3}/rpl/{id4}/srt/{id5}": EDevice,
-	"/edev/{id1}/ns/{id2}/ll":                             EDevice,
-	"/edev/{id1}/ns/{id2}/ll/{id3}":                       EDevice,
-	"/edev/{id1}/ns/{id2}/ll/{id3}/nbh":                   EDevice,
-	"/edev/{id1}/ns/{id2}/ll/{id3}/nbh/{id4}":             EDevice,
-	"/edev/{id1}/prxy":                                    EDevice,
-	"/edev/{id1}/prxy/{id2}":                              EDevice,
-	"/edev/{id1}/ps":                                      EDevice,
-	"/edev/{id1}/rg":                                      EDevice,
-	"/edev/{id1}/sub":                                     EDevice,
-	"/edev/{id1}/sub/{id2}":                               EDevice,
+	"/edev":                                               Server,
+	"/edev/{id1}":                                         Server,
+	"/edev/{id1}/adev":                                    Server,
+	"/edev/{id1}/adev/{id2}":                              Server,
+	"/edev/{id1}/aggp":                                    Server,
+	"/edev/{id1}/cfg":                                     Server,
+	"/edev/{id1}/cfg/prcfg":                               Server,
+	"/edev/{id1}/cfg/prcfg/{id2}":                         Server,
+	"/edev/{id1}/di":                                      Server,
+	"/edev/{id1}/di/loc":                                  Server,
+	"/edev/{id1}/di/loc/{id2}":                            Server,
+	"/edev/{id1}/dstat":                                   Server,
+	"/edev/{id1}/fs":                                      Server,
+	"/edev/{id1}/fsa":                                     Server,
+	"/edev/{id1}/fsa/{id2}":                               Server,
+	"/edev/{id1}/lel":                                     Server,
+	"/edev/{id1}/lel/{id2}":                               Server,
+	"/edev/{id1}/lsl":                                     Server,
+	"/edev/{id1}/lsl/{id2}":                               Server,
+	"/edev/{id1}/ns":                                      Server,
+	"/edev/{id1}/ns/{id2}":                                Server,
+	"/edev/{id1}/ns/{id2}/addr":                           Server,
+	"/edev/{id1}/ns/{id2}/addr/{id3}":                     Server,
+	"/edev/{id1}/ns/{id2}/addr/{id3}/rpl":                 Server,
+	"/edev/{id1}/ns/{id2}/addr/{id3}/rpl/{id4}":           Server,
+	"/edev/{id1}/ns/{id2}/addr/{id3}/rpl/{id4}/srt":       Server,
+	"/edev/{id1}/ns/{id2}/addr/{id3}/rpl/{id4}/srt/{id5}": Server,
+	"/edev/{id1}/ns/{id2}/ll":                             Server,
+	"/edev/{id1}/ns/{id2}/ll/{id3}":                       Server,
+	"/edev/{id1}/ns/{id2}/ll/{id3}/nbh":                   Server,
+	"/edev/{id1}/ns/{id2}/ll/{id3}/nbh/{id4}":             Server,
+	"/edev/{id1}/prxy":                                    Server,
+	"/edev/{id1}/prxy/{id2}":                              Server,
+	"/edev/{id1}/ps":                                      Server,
+	"/edev/{id1}/rg":                                      Server,
+	"/edev/{id1}/sub":                                     Server,
+	"/edev/{id1}/sub/{id2}":                               Server,
 
-	// DER (Extracted from EDevice)
-	"/der":                    DER,
-	"/der/{id1}":              DER,
-	"/der/{id1}/cdc":          DER,
-	"/der/{id1}/cdp":          DER,
-	"/der/{id1}/dera":         DER,
-	"/der/{id1}/dercap":       DER,
-	"/der/{id1}/dercom":       DER,
-	"/der/{id1}/dercom/{id2}": DER,
-	"/der/{id1}/derg":         DER,
-	"/der/{id1}/derp":         DER,
-	"/der/{id1}/ders":         DER,
-	"/der/{id1}/upt":          DER,
-
-	// FlowReservation (Extracted from EDevice)
-	"/frq":       FlowReservation,
-	"/frq/{id1}": FlowReservation,
-	"/frp":       FlowReservation,
-	"/frp/{id1}": FlowReservation,
-
-	// BRS
-	"/brs":                BRS,
-	"/brs/{id1}":          BRS,
-	"/brs/{id1}/br":       BRS,
-	"/brs/{id1}/br/{id2}": BRS,
-
-	// Bill
-	"/bill":                          Bill,
-	"/bill/{id1}":                    Bill,
-	"/bill/{id1}/ca":                 Bill,
-	"/bill/{id1}/ca/{id2}":           Bill,
-	"/bill/{id1}/ca/{id2}/actbp":     Bill,
-	"/bill/{id1}/ca/{id2}/bp":        Bill,
-	"/bill/{id1}/ca/{id2}/bp/{id3}":  Bill,
-	"/bill/{id1}/ca/{id2}/pro":       Bill,
-	"/bill/{id1}/ca/{id2}/pro/{id3}": Bill,
-	"/bill/{id1}/ca/{id2}/tar":       Bill,
-	"/bill/{id1}/ca/{id2}/tar/{id3}": Bill,
-	"/bill/{id1}/ca/{id2}/ver":       Bill,
-	"/bill/{id1}/ca/{id2}/ver/{id3}": Bill,
-	"/bill/{id1}/ss":                 Bill,
-
-	// DERP
-	"/derp":                  DER,
-	"/derp/{id1}":            DER,
-	"/derp/{id1}/actderc":    DER,
-	"/derp/{id1}/dc":         DER,
-	"/derp/{id1}/dc/{id2}":   DER,
-	"/derp/{id1}/dderc":      DER,
-	"/derp/{id1}/derc":       DER,
-	"/derp/{id1}/derc/{id2}": DER,
+	// DER & DERP (unified under DER handler)
+	"/der":                    Server,
+	"/der/{id1}":              Server,
+	"/der/{id1}/cdc":          Server,
+	"/der/{id1}/cdp":          Server,
+	"/der/{id1}/dera":         Server,
+	"/der/{id1}/dercap":       Server,
+	"/der/{id1}/dercom":       Server,
+	"/der/{id1}/dercom/{id2}": Server,
+	"/der/{id1}/derg":         Server,
+	"/der/{id1}/derp":         Server,
+	"/der/{id1}/ders":         Server,
+	"/der/{id1}/upt":          Server,
+	"/derp":                   Server,
+	"/derp/{id1}":             Server,
+	"/derp/{id1}/actderc":     Server,
+	"/derp/{id1}/dc":          Server,
+	"/derp/{id1}/dc/{id2}":    Server,
+	"/derp/{id1}/dderc":       Server,
+	"/derp/{id1}/derc":        Server,
+	"/derp/{id1}/derc/{id2}":  Server,
 
 	// DR
-	"/dr":                 DR,
-	"/dr/{id1}":           DR,
-	"/dr/{id1}/actedc":    DR,
-	"/dr/{id1}/edc":       DR,
-	"/dr/{id1}/edc/{id2}": DR,
+	"/dr":                 Server,
+	"/dr/{id1}":           Server,
+	"/dr/{id1}/actedc":    Server,
+	"/dr/{id1}/edc":       Server,
+	"/dr/{id1}/edc/{id2}": Server,
 
-	// File
-	"/file":       File,
-	"/file/{id1}": File,
-
-	// Messaging
-	"/msg":                 Messaging,
-	"/msg/{id1}":           Messaging,
-	"/msg/{id1}/acttxt":    Messaging,
-	"/msg/{id1}/txt":       Messaging,
-	"/msg/{id1}/txt/{id2}": Messaging,
+	// FlowReservation
+	"/frq":       Server,
+	"/frq/{id1}": Server,
+	"/frp":       Server,
+	"/frp/{id1}": Server,
 
 	// MUP
-	"/mup":       MUP,
-	"/mup/{id1}": MUP,
+	"/mup":          Server,
+	"/mup/{id1}":    Server,
+	"/mup/{id1}/mr": Server,
 
 	// Notify
-	"/ntfy":       Notify,
-	"/ntfy/{id1}": Notify,
-
-	// PPY
-	"/ppy":                PPY,
-	"/ppy/{id1}":          PPY,
-	"/ppy/{id1}/ab":       PPY,
-	"/ppy/{id1}/actsi":    PPY,
-	"/ppy/{id1}/cr":       PPY,
-	"/ppy/{id1}/cr/{id2}": PPY,
-	"/ppy/{id1}/os":       PPY,
-	"/ppy/{id1}/si":       PPY,
-	"/ppy/{id1}/si/{id2}": PPY,
-
-	// SDevice
-	"/sdev": SDevice,
-
-	// TariffProfile
-	"/tp":                                    TariffProfile,
-	"/tp/{id1}":                              TariffProfile,
-	"/tp/{id1}/rc":                           TariffProfile,
-	"/tp/{id1}/rc/{id2}":                     TariffProfile,
-	"/tp/{id1}/rc/{id2}/acttti":              TariffProfile,
-	"/tp/{id1}/rc/{id2}/tti":                 TariffProfile,
-	"/tp/{id1}/rc/{id2}/tti/{id3}":           TariffProfile,
-	"/tp/{id1}/rc/{id2}/tti/{id3}/cti":       TariffProfile,
-	"/tp/{id1}/rc/{id2}/tti/{id3}/cti/{id4}": TariffProfile,
-
-	// UPT
-	"/upt":                                 UPT,
-	"/upt/{id1}":                           UPT,
-	"/upt/{id1}/mr":                        UPT,
-	"/upt/{id1}/mr/{id2}":                  UPT,
-	"/upt/{id1}/mr/{id2}/rs":               UPT,
-	"/upt/{id1}/mr/{id2}/rs/{id3}":         UPT,
-	"/upt/{id1}/mr/{id2}/rs/{id3}/r":       UPT,
-	"/upt/{id1}/mr/{id2}/rs/{id3}/r/{id4}": UPT,
-	"/upt/{id1}/mr/{id2}/rt":               UPT,
+	"/ntfy":       Server,
+	"/ntfy/{id1}": Server,
 
 	// Rsps
-	"/rsps":                 Rsps,
-	"/rsps/{id1}":           Rsps,
-	"/rsps/{id1}/rsp":       Rsps,
-	"/rsps/{id1}/rsp/{id2}": Rsps,
-	"/operator":             Operator,
+	"/rsps":                 Server,
+	"/rsps/{id1}":           Server,
+	"/rsps/{id1}/rsp":       Server,
+	"/rsps/{id1}/rsp/{id2}": Server,
+
+	// TariffProfile
+	"/tp":                                    Server,
+	"/tp/{id1}":                              Server,
+	"/tp/{id1}/rc":                           Server,
+	"/tp/{id1}/rc/{id2}":                     Server,
+	"/tp/{id1}/rc/{id2}/acttti":              Server,
+	"/tp/{id1}/rc/{id2}/tti":                 Server,
+	"/tp/{id1}/rc/{id2}/tti/{id3}":           Server,
+	"/tp/{id1}/rc/{id2}/tti/{id3}/cti":       Server,
+	"/tp/{id1}/rc/{id2}/tti/{id3}/cti/{id4}": Server,
+
+	// Bill
+	"/bill":                          Server,
+	"/bill/{id1}":                    Server,
+	"/bill/{id1}/ca":                 Server,
+	"/bill/{id1}/ca/{id2}":           Server,
+	"/bill/{id1}/ca/{id2}/actbp":     Server,
+	"/bill/{id1}/ca/{id2}/bp":        Server,
+	"/bill/{id1}/ca/{id2}/bp/{id3}":  Server,
+	"/bill/{id1}/ca/{id2}/pro":       Server,
+	"/bill/{id1}/ca/{id2}/pro/{id3}": Server,
+	"/bill/{id1}/ca/{id2}/tar":       Server,
+	"/bill/{id1}/ca/{id2}/tar/{id3}": Server,
+	"/bill/{id1}/ca/{id2}/ver":       Server,
+	"/bill/{id1}/ca/{id2}/ver/{id3}": Server,
+	"/bill/{id1}/ss":                 Server,
+
+	// PPY
+	"/ppy":                Server,
+	"/ppy/{id1}":          Server,
+	"/ppy/{id1}/ab":       Server,
+	"/ppy/{id1}/actsi":    Server,
+	"/ppy/{id1}/cr":       Server,
+	"/ppy/{id1}/cr/{id2}": Server,
+	"/ppy/{id1}/os":       Server,
+	"/ppy/{id1}/si":       Server,
+	"/ppy/{id1}/si/{id2}": Server,
+
+	// Operator orchestration
+	"/operator":            Server,
+	"/operator/schedule":   Server,
+	"/operator/settlement": Server,
 }
 
-// LinkFor returns the full https URL template for a registered path.
+// LinkFor returns the full https URL template for a registered active path
+// pointing at the unified egot-server address.
 func LinkFor(path string) string {
-	host, ok := serviceMap[path]
-	if !ok {
+	return LinkForAddr(Server, path)
+}
+
+// LinkForAddr returns the full https URL template for a registered active path
+// using a custom host:port address.
+func LinkForAddr(addr, path string) string {
+	if _, ok := serviceMap[path]; !ok {
 		panic(fmt.Sprintf("routes: no service mapping for path %q", path))
 	}
-	return "https://" + host + path
+	return "https://" + addr + path
+}
+
+// IsRegistered reports whether path is part of the active egot-server route table.
+func IsRegistered(path string) bool {
+	_, ok := serviceMap[path]
+	return ok
+}
+
+// ActivePaths returns a copy of all active path templates registered by egot-server.
+func ActivePaths() []string {
+	paths := make([]string, 0, len(serviceMap))
+	for p := range serviceMap {
+		paths = append(paths, p)
+	}
+	return paths
 }

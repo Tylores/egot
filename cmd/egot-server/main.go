@@ -1,0 +1,85 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/Tylores/egot/internal/egotserver"
+	"github.com/Tylores/egot/internal/registry"
+	"github.com/Tylores/egot/internal/store"
+)
+
+func main() {
+	cfg := egotserver.DefaultConfig()
+	flag.StringVar(&cfg.Addr, "addr", cfg.Addr, "HTTPS listen address (host:port)")
+	flag.StringVar(&cfg.DBPath, "db", cfg.DBPath, "Path to unified SQLite database")
+	flag.StringVar(&cfg.SSLDir, "ssl", cfg.SSLDir, "Directory containing ca.crt and client certs")
+	flag.StringVar(&cfg.CertFile, "cert", "", "Path to server TLS certificate (defaults to <ssl>/server.crt)")
+	flag.StringVar(&cfg.KeyFile, "key", "", "Path to server TLS private key (defaults to <ssl>/server.key)")
+	flag.Parse()
+
+	if cfg.CertFile == "" {
+		cfg.CertFile = filepath.Join(cfg.SSLDir, "server.crt")
+	}
+	if cfg.KeyFile == "" {
+		cfg.KeyFile = filepath.Join(cfg.SSLDir, "server.key")
+	}
+
+	// Open a single unified SQLite database shared across all handlers, operator, and device registry.
+	repo := store.New(cfg.DBPath)
+	if err := repo.Load(); err != nil {
+		log.Fatalf("load store (%s): %v", cfg.DBPath, err)
+	}
+	defer func() {
+		if err := repo.Close(); err != nil {
+			log.Printf("close store: %v", err)
+		}
+	}()
+
+	reg := registry.NewWithDB(repo.DB())
+	if err := reg.Load(); err != nil {
+		log.Fatalf("load registry: %v", err)
+	}
+	defer reg.Close()
+
+	// Auto-populate authorized client certificates from SSL directory.
+	if err := reg.PopulateFromCertDir(cfg.SSLDir); err != nil {
+		log.Printf("warning: populate certs from %s: %v", cfg.SSLDir, err)
+	}
+
+	mux, opSvc := egotserver.NewMux(repo, reg)
+	if err := opSvc.SeedDefaultTariff(); err != nil {
+		log.Fatalf("seed default tariff: %v", err)
+	}
+
+	srv, err := egotserver.NewHTTPServer(cfg.Addr, cfg.SSLDir, mux)
+	if err != nil {
+		log.Fatalf("init mTLS server: %v", err)
+	}
+
+	sigChan := make(chan os.Signal, 1)
+	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
+
+	go func() {
+		log.Printf("Starting unified egot-server (mTLS) on https://%s (db=%s)", cfg.Addr, cfg.DBPath)
+		if err := srv.ListenAndServeTLS(cfg.CertFile, cfg.KeyFile); err != nil && err != http.ErrServerClosed {
+			log.Fatalf("egot-server failed: %v", err)
+		}
+	}()
+
+	<-sigChan
+	log.Println("Shutting down egot-server...")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		log.Printf("egot-server shutdown error: %v", err)
+	}
+	log.Println("egot-server stopped cleanly.")
+}
