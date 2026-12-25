@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 
 	"github.com/Tylores/egot/internal/registry"
@@ -17,14 +18,18 @@ import (
 )
 
 func TestDERCurveStorage(t *testing.T) {
-	repo := store.New("test_der.db")
-	repo.Load()
+	dbPath := filepath.Join(t.TempDir(), "egot.db")
+	repo := store.New(dbPath)
+	if err := repo.Load(); err != nil {
+		t.Fatalf("repo.Load: %v", err)
+	}
 	defer repo.Close()
-	reg := registry.New("test_reg.db")
+	reg := registry.NewWithDB(repo.DB())
+	if err := reg.Load(); err != nil {
+		t.Fatalf("reg.Load: %v", err)
+	}
 
 	h := NewHandler(repo, reg)
-
-	reg.Load()
 	// Mock TLS and LFDI
 	cert := &x509.Certificate{Raw: []byte("test-cert")}
 	lfdi := fmt.Sprintf("%X", sha256.Sum256(cert.Raw))[0:40]

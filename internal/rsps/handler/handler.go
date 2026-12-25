@@ -2,15 +2,20 @@ package handler
 
 import (
 	"crypto/sha256"
+	"encoding/gob"
 	"encoding/xml"
 	"fmt"
 	"net/http"
 	"strconv"
 
-	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/internal/registry"
+	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
 )
+
+func init() {
+	gob.Register(&sep.Response{})
+}
 
 type Handler struct {
 	repo *store.Store
@@ -225,15 +230,32 @@ func (h *Handler) GETResponseList(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	rspsID := req.PathValue("id1")
+	if rspsID == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 
+	entries := h.repo.GetByOwnerAndPrefix(fmt.Sprintf("%d", sfdi), "rsp:"+rspsID+":")
+	var responses []*sep.Response
+	for _, entry := range entries {
+		if r, ok := entry.Value.(*sep.Response); ok {
+			responses = append(responses, r)
+		}
+	}
+
+	list := &sep.ResponseList{
+		List: &sep.List{
+			Resource:    &sep.Resource{HrefAttr: "/rsps/" + rspsID + "/rsp"},
+			AllAttr:     uint32(len(responses)),
+			ResultsAttr: uint32(len(responses)),
+		},
+		Response: responses,
+	}
+
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.ResponseList{})
+	_ = xml.NewEncoder(w).Encode(list)
 }
 
 func (h *Handler) HEADResponseList(w http.ResponseWriter, req *http.Request) {
@@ -248,7 +270,7 @@ func (h *Handler) HEADResponseList(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	if req.PathValue("id1") == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -278,14 +300,33 @@ func (h *Handler) POSTResponseList(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	rspsID := req.PathValue("id1")
+	if rspsID == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 
+	var resp sep.Response
+	_ = xml.NewDecoder(req.Body).Decode(&resp)
+	if resp.EndDeviceLFDI == "" {
+		resp.EndDeviceLFDI = lfdi
+	}
+
+	owner := fmt.Sprintf("%d", sfdi)
+	existing := h.repo.GetByOwnerAndPrefix(owner, "rsp:"+rspsID+":")
+	id := strconv.Itoa(len(existing) + 1)
+	if resp.Resource == nil {
+		resp.Resource = &sep.Resource{}
+	}
+	resp.Resource.HrefAttr = "/rsps/" + rspsID + "/rsp/" + id
+
+	if err := h.repo.SetWithOwner(fmt.Sprintf("rsp:%s:%d:%s", rspsID, sfdi, id), &resp, owner); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
 	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/rsps/{id1}/rsp/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", "/rsps/"+rspsID+"/rsp/"+id)
 	w.WriteHeader(http.StatusCreated)
 }
 

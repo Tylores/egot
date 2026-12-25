@@ -1,20 +1,23 @@
 package handler
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/gob"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 
-	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/internal/registry"
+	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
-	"encoding/gob"
 )
 
 func init() {
 	gob.Register(&sep.LoadShedAvailability{})
+	gob.Register(&sep.EndDevice{})
 }
 
 type Handler struct {
@@ -33,11 +36,11 @@ func (h *Handler) getLFDI(req *http.Request) (string, error) {
 	}
 	cert := req.TLS.PeerCertificates[0]
 	lfdi := fmt.Sprintf("%X", sha256.Sum256(cert.Raw))[0:40]
-	
+
 	if !h.reg.IsAuthorized(lfdi) {
 		return "", fmt.Errorf("device %s not authorized", lfdi)
 	}
-	
+
 	return lfdi, nil
 }
 
@@ -68,11 +71,30 @@ func (h *Handler) GETEndDeviceList(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
+
+	entries := h.repo.GetByOwnerAndPrefix(fmt.Sprintf("%d", sfdi), "edev:")
+	devices := make([]*sep.EndDevice, 0, len(entries))
+	for _, entry := range entries {
+		if ed, ok := entry.Value.(*sep.EndDevice); ok {
+			devices = append(devices, ed)
+		}
+	}
+
+	list := &sep.EndDeviceList{
+		SubscribableList: &sep.SubscribableList{
+			SubscribableResource: &sep.SubscribableResource{
+				Resource: &sep.Resource{HrefAttr: "/edev"},
+			},
+			AllAttr:     uint32(len(devices)),
+			ResultsAttr: uint32(len(devices)),
+		},
+		PollRateAttr: sep.PollRate,
+		EndDevice:    devices,
+	}
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.EndDeviceList{})
+	_ = xml.NewEncoder(w).Encode(list)
 }
 
 func (h *Handler) HEADEndDeviceList(w http.ResponseWriter, req *http.Request) {
@@ -113,10 +135,48 @@ func (h *Handler) POSTEndDeviceList(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
+
+	var ed sep.EndDevice
+	body, err := io.ReadAll(req.Body)
+	if err == nil && len(bytes.TrimSpace(body)) > 0 {
+		if decErr := xml.Unmarshal(body, &ed); decErr != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+	}
+
+	sfdiID := fmt.Sprintf("%d", sfdi)
+	edevHref := "/edev/" + sfdiID
+	if ed.ExternalDevice == nil {
+		ed.ExternalDevice = &sep.ExternalDevice{}
+	}
+	if ed.ExternalDevice.AbstractDevice == nil {
+		ed.ExternalDevice.AbstractDevice = &sep.AbstractDevice{}
+	}
+	if ed.ExternalDevice.AbstractDevice.SubscribableResource == nil {
+		ed.ExternalDevice.AbstractDevice.SubscribableResource = &sep.SubscribableResource{}
+	}
+	if ed.ExternalDevice.AbstractDevice.SubscribableResource.Resource == nil {
+		ed.ExternalDevice.AbstractDevice.SubscribableResource.Resource = &sep.Resource{}
+	}
+	ed.ExternalDevice.AbstractDevice.SubscribableResource.Resource.HrefAttr = edevHref
+	ed.ExternalDevice.AbstractDevice.LFDI = lfdi
+	ed.ExternalDevice.AbstractDevice.SFDI = &sfdi
+	ed.ExternalDevice.Enabled = true
+	ed.ExternalDevice.RegistrationLink = &sep.RegistrationLink{Link: &sep.Link{HrefAttr: edevHref + "/rg"}}
+	ed.ExternalDevice.AbstractDevice.LoadShedAvailabilityListLink = &sep.LoadShedAvailabilityListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: edevHref + "/lsl"}}}
+	ed.ExternalDevice.AbstractDevice.DERListLink = &sep.DERListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/der"}}}
+	ed.ExternalDevice.FlowReservationRequestListLink = &sep.FlowReservationRequestListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/frq"}}}
+	ed.ExternalDevice.FlowReservationResponseListLink = &sep.FlowReservationResponseListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/frp"}}}
+
+	key := fmt.Sprintf("edev:%s", sfdiID)
+	if err := h.repo.SetWithOwner(key, &ed, sfdiID); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
 
 	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/edev/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", edevHref)
 	w.WriteHeader(http.StatusCreated)
 }
 
@@ -143,15 +203,43 @@ func (h *Handler) GETEndDevice(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	id := req.PathValue("id1")
+	if _, err := strconv.Atoi(id); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 
+	if val, ok := h.repo.Get("edev:" + id); ok {
+		if ed, ok := val.(*sep.EndDevice); ok {
+			w.Header().Set("Content-Type", sep.ContentType)
+			w.WriteHeader(http.StatusOK)
+			_ = xml.NewEncoder(w).Encode(ed)
+			return
+		}
+	}
+	if val, ok := h.repo.Get(fmt.Sprintf("edev:%d", sfdi)); ok {
+		if ed, ok := val.(*sep.EndDevice); ok {
+			w.Header().Set("Content-Type", sep.ContentType)
+			w.WriteHeader(http.StatusOK)
+			_ = xml.NewEncoder(w).Encode(ed)
+			return
+		}
+	}
+
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.EndDevice{})
+	_ = xml.NewEncoder(w).Encode(&sep.EndDevice{
+		ExternalDevice: &sep.ExternalDevice{
+			AbstractDevice: &sep.AbstractDevice{
+				SubscribableResource: &sep.SubscribableResource{
+					Resource: &sep.Resource{HrefAttr: "/edev/" + id},
+				},
+				LFDI: lfdi,
+				SFDI: &sfdi,
+			},
+			RegistrationLink: &sep.RegistrationLink{Link: &sep.Link{HrefAttr: "/edev/" + id + "/rg"}},
+		},
+	})
 }
 
 func (h *Handler) HEADEndDevice(w http.ResponseWriter, req *http.Request) {
@@ -299,13 +387,39 @@ func (h *Handler) PUTRegistration(w http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) POSTRegistration(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
+	lfdi, err := h.getLFDI(req)
 	if err != nil {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
+	sfdi, err := h.getSFDI(lfdi)
+	if err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	id := req.PathValue("id1")
+	if _, err := strconv.Atoi(id); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	var reg sep.Registration
+	body, err := io.ReadAll(req.Body)
+	if err == nil && len(bytes.TrimSpace(body)) > 0 {
+		if decErr := xml.Unmarshal(body, &reg); decErr != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if reg.PIN != nil && *reg.PIN != 111115 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+	}
+	_ = h.buildStoreKey(sfdi)
+
 	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	w.Header().Set("Location", "/edev/"+id+"/rg")
+	w.WriteHeader(http.StatusCreated)
 }
 
 func (h *Handler) DELETERegistration(w http.ResponseWriter, req *http.Request) {

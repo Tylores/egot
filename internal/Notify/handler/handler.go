@@ -2,15 +2,20 @@ package handler
 
 import (
 	"crypto/sha256"
+	"encoding/gob"
 	"encoding/xml"
 	"fmt"
 	"net/http"
 	"strconv"
 
-	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/internal/registry"
+	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
 )
+
+func init() {
+	gob.Register(&sep.Notification{})
+}
 
 type Handler struct {
 	repo *store.Store
@@ -28,11 +33,11 @@ func (h *Handler) getLFDI(req *http.Request) (string, error) {
 	}
 	cert := req.TLS.PeerCertificates[0]
 	lfdi := fmt.Sprintf("%X", sha256.Sum256(cert.Raw))[0:40]
-	
+
 	if !h.reg.IsAuthorized(lfdi) {
 		return "", fmt.Errorf("device %s not authorized", lfdi)
 	}
-	
+
 	return lfdi, nil
 }
 
@@ -63,11 +68,27 @@ func (h *Handler) GETNotificationList(w http.ResponseWriter, req *http.Request) 
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
+
+	entries := h.repo.GetByOwnerAndPrefix(fmt.Sprintf("%d", sfdi), "ntfy:")
+	notifications := make([]*sep.Notification, 0, len(entries))
+	for _, entry := range entries {
+		if n, ok := entry.Value.(*sep.Notification); ok {
+			notifications = append(notifications, n)
+		}
+	}
+
+	list := &sep.NotificationList{
+		List: &sep.List{
+			Resource:    &sep.Resource{HrefAttr: "/ntfy"},
+			AllAttr:     uint32(len(notifications)),
+			ResultsAttr: uint32(len(notifications)),
+		},
+		Notification: notifications,
+	}
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.NotificationList{})
+	_ = xml.NewEncoder(w).Encode(list)
 }
 
 func (h *Handler) HEADNotificationList(w http.ResponseWriter, req *http.Request) {
@@ -108,10 +129,20 @@ func (h *Handler) POSTNotificationList(w http.ResponseWriter, req *http.Request)
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
+
+	var ntfy sep.Notification
+	_ = xml.NewDecoder(req.Body).Decode(&ntfy)
+	owner := fmt.Sprintf("%d", sfdi)
+	existing := h.repo.GetByOwnerAndPrefix(owner, "ntfy:")
+	id := strconv.Itoa(len(existing) + 1)
+
+	if err := h.repo.SetWithOwner(fmt.Sprintf("ntfy:%d:%s", sfdi, id), &ntfy, owner); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
 
 	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/ntfy/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", "/ntfy/"+id)
 	w.WriteHeader(http.StatusCreated)
 }
 

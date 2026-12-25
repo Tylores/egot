@@ -16,6 +16,8 @@ import (
 
 func init() {
 	gob.Register(&sep.DERCurve{})
+	gob.Register(&sep.DERControl{})
+	gob.Register(&sep.DERProgram{})
 }
 
 type Handler struct {
@@ -34,11 +36,11 @@ func (h *Handler) getLFDI(req *http.Request) (string, error) {
 	}
 	cert := req.TLS.PeerCertificates[0]
 	lfdi := fmt.Sprintf("%X", sha256.Sum256(cert.Raw))[0:40]
-	
+
 	if !h.reg.IsAuthorized(lfdi) {
 		return "", fmt.Errorf("device %s not authorized", lfdi)
 	}
-	
+
 	return lfdi, nil
 }
 
@@ -69,11 +71,48 @@ func (h *Handler) GETDERProgramList(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
+
+	entries := h.repo.GetByOwnerAndPrefix(fmt.Sprintf("%d", sfdi), "derp:")
+	var programs []*sep.DERProgram
+	for _, entry := range entries {
+		if p, ok := entry.Value.(*sep.DERProgram); ok {
+			programs = append(programs, p)
+		}
+	}
+	if len(programs) == 0 {
+		primacy := sep.PrimacyType(1)
+		mrid := "derp-1"
+		programs = append(programs, &sep.DERProgram{
+			SubscribableIdentifiedObject: &sep.SubscribableIdentifiedObject{
+				SubscribableResource: &sep.SubscribableResource{
+					Resource: &sep.Resource{HrefAttr: "/derp/1"},
+				},
+				MRID:        &sep.MRIDType{HexBinary128: &mrid},
+				Description: "Default EGoT DER Program",
+			},
+			Primacy:                    &primacy,
+			ActiveDERControlListLink:   &sep.ActiveDERControlListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/derp/1/actderc"}}},
+			DefaultDERControlLink:      &sep.DefaultDERControlLink{Link: &sep.Link{HrefAttr: "/derp/1/dderc"}},
+			DERControlListLink:         &sep.DERControlListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/derp/1/derc"}}},
+			DERCurveListLink:           &sep.DERCurveListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/derp/1/dc"}}},
+		})
+	}
+
+	list := &sep.DERProgramList{
+		SubscribableList: &sep.SubscribableList{
+			SubscribableResource: &sep.SubscribableResource{
+				Resource: &sep.Resource{HrefAttr: "/derp"},
+			},
+			AllAttr:     uint32(len(programs)),
+			ResultsAttr: uint32(len(programs)),
+		},
+		PollRateAttr: sep.PollRate,
+		DERProgram:   programs,
+	}
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERProgramList{})
+	_ = xml.NewEncoder(w).Encode(list)
 }
 
 func (h *Handler) HEADDERProgramList(w http.ResponseWriter, req *http.Request) {
@@ -220,6 +259,17 @@ func (h *Handler) DELETEDERProgram(w http.ResponseWriter, req *http.Request) {
 
 // ActiveDERControlList resource handlers
 
+func (h *Handler) listDERControlsForOwner(sfdi sep.SFDIType) []*sep.DERControl {
+	entries := h.repo.GetByOwnerAndPrefix(fmt.Sprintf("%d", sfdi), "derc:")
+	controls := make([]*sep.DERControl, 0, len(entries))
+	for _, entry := range entries {
+		if ctrl, ok := entry.Value.(*sep.DERControl); ok {
+			controls = append(controls, ctrl)
+		}
+	}
+	return controls
+}
+
 func (h *Handler) GETActiveDERControlList(w http.ResponseWriter, req *http.Request) {
 	lfdi, err := h.getLFDI(req)
 	if err != nil {
@@ -231,15 +281,27 @@ func (h *Handler) GETActiveDERControlList(w http.ResponseWriter, req *http.Reque
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	progID := req.PathValue("id1")
+	if progID == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 
+	controls := h.listDERControlsForOwner(sfdi)
+	list := &sep.DERControlList{
+		SubscribableList: &sep.SubscribableList{
+			SubscribableResource: &sep.SubscribableResource{
+				Resource: &sep.Resource{HrefAttr: "/derp/" + progID + "/actderc"},
+			},
+			AllAttr:     uint32(len(controls)),
+			ResultsAttr: uint32(len(controls)),
+		},
+		DERControl: controls,
+	}
+
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERControlList{})
+	_ = xml.NewEncoder(w).Encode(list)
 }
 
 func (h *Handler) HEADActiveDERControlList(w http.ResponseWriter, req *http.Request) {
@@ -306,15 +368,27 @@ func (h *Handler) GETDERControlList(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	progID := req.PathValue("id1")
+	if progID == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 
+	controls := h.listDERControlsForOwner(sfdi)
+	list := &sep.DERControlList{
+		SubscribableList: &sep.SubscribableList{
+			SubscribableResource: &sep.SubscribableResource{
+				Resource: &sep.Resource{HrefAttr: "/derp/" + progID + "/derc"},
+			},
+			AllAttr:     uint32(len(controls)),
+			ResultsAttr: uint32(len(controls)),
+		},
+		DERControl: controls,
+	}
+
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERControlList{})
+	_ = xml.NewEncoder(w).Encode(list)
 }
 
 func (h *Handler) HEADDERControlList(w http.ResponseWriter, req *http.Request) {
@@ -359,14 +433,36 @@ func (h *Handler) POSTDERControlList(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	progID := req.PathValue("id1")
+	if progID == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 
+	var ctrl sep.DERControl
+	if err := xml.NewDecoder(req.Body).Decode(&ctrl); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	owner := fmt.Sprintf("%d", sfdi)
+	id := "derc-" + strconv.Itoa(len(h.listDERControlsForOwner(sfdi))+1)
+	if ctrl.RandomizableEvent != nil && ctrl.RandomizableEvent.Event != nil &&
+		ctrl.RandomizableEvent.Event.RespondableSubscribableIdentifiedObject != nil &&
+		ctrl.RandomizableEvent.Event.RespondableSubscribableIdentifiedObject.MRID != nil &&
+		ctrl.RandomizableEvent.Event.RespondableSubscribableIdentifiedObject.MRID.HexBinary128 != nil &&
+		*ctrl.RandomizableEvent.Event.RespondableSubscribableIdentifiedObject.MRID.HexBinary128 != "" {
+		id = *ctrl.RandomizableEvent.Event.RespondableSubscribableIdentifiedObject.MRID.HexBinary128
+	}
+
+	key := fmt.Sprintf("derc:%d:%s", sfdi, id)
+	if err := h.repo.SetWithOwner(key, &ctrl, owner); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
 	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/derp/{id1}/derc/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", "/derp/"+progID+"/derc/"+id)
 	w.WriteHeader(http.StatusCreated)
 }
 
@@ -393,19 +489,26 @@ func (h *Handler) GETDERControl(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	_ = h.buildStoreKey(sfdi)
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
+	if req.PathValue("id1") == "" || req.PathValue("id2") == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+
+	key := fmt.Sprintf("derc:%d:%s", sfdi, req.PathValue("id2"))
+	val, ok := h.repo.Get(key)
+	if !ok {
+		w.WriteHeader(http.StatusNotFound)
+		return
+	}
+	ctrl, ok := val.(*sep.DERControl)
+	if !ok {
+		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERControl{})
+	_ = xml.NewEncoder(w).Encode(ctrl)
 }
 
 func (h *Handler) HEADDERControl(w http.ResponseWriter, req *http.Request) {
