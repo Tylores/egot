@@ -1,0 +1,233 @@
+{{define "content"}}
+<header class="page-header">
+  <div>
+    <h1>DER Fleet &amp; Schedules</h1>
+    <p class="page-subtitle">Configure per-DER bus placement, 0.24 kV secondary voltage base, Volt-Var curves, FlowReservation windows, and mTLS LFDI/SFDI identities.</p>
+  </div>
+  <div class="header-actions">
+    <form method="get" action="/ui/ders" style="display:flex;gap:8px;align-items:center;margin:0;">
+      <label for="select-topology-file" style="font-size:12px;font-weight:600;color:var(--text-secondary);">Topology File</label>
+      <select id="select-topology-file" name="topology" class="inline-select" onchange="this.form.submit()">
+        {{range .TopologyFiles}}
+          <option value="{{.}}" {{if eq . $.TopologyPath}}selected{{end}}>{{.}}</option>
+        {{end}}
+      </select>
+    </form>
+
+    <form method="post" action="/ui/api/ders/regen-certs" style="display:flex;gap:6px;align-items:center;margin:0;">
+      <input type="hidden" name="topology" value="{{.TopologyPath}}">
+      <input type="number" id="input-cert-count" name="count" value="{{.SuggestedCertCount}}" min="1" max="200" class="inline-input" style="width:74px;" title="Number of client certificates" {{if .IsRunning}}disabled{{end}}>
+      <button type="submit" id="btn-regen-certs" class="btn btn-sm" {{if .IsRunning}}disabled{{end}}>Mint &amp; Sync Client Certs</button>
+    </form>
+  </div>
+</header>
+
+<div class="page-body">
+  {{if .IsRunning}}
+  <div class="notice notice-warn">
+    A simulation run is currently executing. DER fleet editing and certificate regeneration are locked until the active run finishes (edit-before-run policy).
+  </div>
+  {{end}}
+
+  <div class="kpi-strip">
+    <div class="kpi-card">
+      <div class="kpi-label">Configured DERs</div>
+      <div class="kpi-value">{{len .DERViews}}</div>
+      <div class="kpi-sub">Feeder: {{.TopologyDoc.Feeder}}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Fleet Nameplate Capacity</div>
+      <div class="kpi-value">{{fmtFloat .TotalRatedKW 1}} kW</div>
+      <div class="kpi-sub">Reactive: {{fmtFloat .TotalRatedKVar 1}} kvar</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Default Secondary Base</div>
+      <div class="kpi-value">{{fmtFloat .TopologyDoc.DefaultKV 2}} kV</div>
+      <div class="kpi-sub">Never silently overridden to 2.4 kV</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Authorized mTLS Identities</div>
+      <div class="kpi-value">{{.AuthorizedCount}} / {{len .DERViews}}</div>
+      <div class="kpi-sub">IEEE 2030.5 §6.3.3 12-digit SFDI</div>
+    </div>
+  </div>
+
+  <div class="split-2">
+    <section class="panel" aria-label="DER fleet inventory">
+      <div class="panel-header">
+        <h2 class="panel-title">Active DER Topology ({{.TopologyPath}})</h2>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table" id="ders-fleet-table">
+          <thead>
+            <tr>
+              <th>DER ID</th>
+              <th>Bus</th>
+              <th class="right">kV / Ph</th>
+              <th>Type</th>
+              <th class="right">Rated P / Q</th>
+              <th>Schedule / Volt-Var</th>
+              <th>mTLS Identity (SFDI / LFDI)</th>
+              <th class="right">Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{if .DERViews}}
+              {{range .DERViews}}
+              <tr>
+                <td class="mono" style="font-weight:600;">{{.ID}}</td>
+                <td class="mono">{{.Spec.Bus}}</td>
+                <td class="right mono">{{fmtFloat .Spec.KV 2}} kV · {{.Spec.Phases}}φ</td>
+                <td><span class="badge badge-accent">{{if .Spec.DERType}}{{.Spec.DERType}}{{else}}generic{{end}}</span></td>
+                <td class="right mono">{{fmtFloat .Spec.RatedKW 1}} kW / {{fmtFloat .Spec.RatedKVar 1}} kvar</td>
+                <td style="font-size:12px;">
+                  {{if .Spec.Schedule}}<span class="badge badge-ok">{{len .Spec.Schedule}} win</span>{{else}}<span class="badge">scenario default</span>{{end}}
+                  {{if .Spec.VoltVarCurve}}<span class="badge badge-accent">custom VV</span>{{end}}
+                </td>
+                <td class="mono" style="font-size:11.5px;" title="LFDI: {{.Spec.LFDI}} | Cert: {{.Spec.Cert}}">
+                  <div>{{.Spec.SFDI}} · {{shortHex .Spec.LFDI 10}}</div>
+                  <div style="margin-top:2px;">
+                    {{if .Authorized}}<span class="badge badge-ok">Authorized</span>{{else}}<span class="badge badge-warn">Not in Registry</span>{{end}}
+                    {{if not .CertExists}}<span class="badge badge-danger">Missing .crt</span>{{end}}
+                  </div>
+                </td>
+                <td class="right" style="white-space:nowrap;">
+                  <button type="button" class="btn btn-sm"
+                          onclick='populateDERForm({{toJSON .}})'
+                          {{if $.IsRunning}}disabled{{end}}>Edit</button>
+                  <form method="post" action="/ui/api/ders/delete" style="display:inline;margin:0;">
+                    <input type="hidden" name="topology" value="{{$.TopologyPath}}">
+                    <input type="hidden" name="der_id" value="{{.ID}}">
+                    <button type="submit" class="btn btn-sm" {{if $.IsRunning}}disabled{{end}}>Remove</button>
+                  </form>
+                </td>
+              </tr>
+              {{end}}
+            {{else}}
+              <tr>
+                <td colspan="8" style="text-align:center;padding:24px;color:var(--text-muted);">
+                  No DERs in this topology file. Add a DER using the editor on the right.
+                </td>
+              </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <aside class="panel" aria-label="Add or edit DER specification">
+      <div class="panel-header">
+        <h2 class="panel-title" id="der-editor-heading">Add / Edit DER</h2>
+        <button type="button" id="btn-reset-der-form" class="btn btn-sm" onclick="resetDERForm()">New DER</button>
+      </div>
+      <div class="panel-body">
+        <form method="post" action="/ui/api/ders/upsert" id="form-der-editor">
+          <input type="hidden" name="topology" value="{{.TopologyPath}}">
+          <input type="hidden" name="redirect" value="/ui/ders?topology={{.TopologyPath}}">
+
+          <div class="form-grid" style="grid-template-columns:1fr 1fr;">
+            <div class="field">
+              <label for="edit-der-id">DER ID</label>
+              <input type="text" id="edit-der-id" name="der_id" value="{{.SuggestedNextDERID}}" required {{if .IsRunning}}disabled{{end}}>
+            </div>
+            <div class="field">
+              <label for="edit-der-bus">OpenDSS Bus</label>
+              <input type="text" id="edit-der-bus" name="bus" value="671" required {{if .IsRunning}}disabled{{end}}>
+            </div>
+            <div class="field">
+              <label for="edit-der-kv">Base Voltage (kV)</label>
+              <input type="number" step="0.001" id="edit-der-kv" name="kv" value="{{fmtFloat .TopologyDoc.DefaultKV 2}}" required {{if .IsRunning}}disabled{{end}}>
+            </div>
+            <div class="field">
+              <label for="edit-der-phases">Phases</label>
+              <select id="edit-der-phases" name="phases" {{if .IsRunning}}disabled{{end}}>
+                <option value="1">1-Phase</option>
+                <option value="2">2-Phase (Split)</option>
+                <option value="3">3-Phase</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="edit-der-type">DER Category</label>
+              <select id="edit-der-type" name="der_type" {{if .IsRunning}}disabled{{end}}>
+                <option value="">Generic</option>
+                <option value="pv">PV Inverter</option>
+                <option value="battery">Battery Storage</option>
+                <option value="water_heater">Water Heater</option>
+                <option value="hvac">HVAC</option>
+                <option value="appliance">Smart Appliance</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="edit-der-cert">Client Cert Path</label>
+              <input type="text" id="edit-der-cert" name="cert" placeholder="Auto (ssl/client-XXXX.crt)" {{if .IsRunning}}disabled{{end}}>
+            </div>
+            <div class="field">
+              <label for="edit-der-kw">Rated Active (kW)</label>
+              <input type="number" step="0.1" id="edit-der-kw" name="rated_kw" value="10.0" required {{if .IsRunning}}disabled{{end}}>
+            </div>
+            <div class="field">
+              <label for="edit-der-kvar">Rated Reactive (kvar)</label>
+              <input type="number" step="0.1" id="edit-der-kvar" name="rated_kvar" value="5.0" required {{if .IsRunning}}disabled{{end}}>
+            </div>
+          </div>
+
+          <div class="field" style="margin-top:12px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <label for="edit-der-vv">Volt-Var Curve Override <code>[[v_pu, q_pu], ...]</code></label>
+              <button type="button" class="crumb-btn" style="font-size:11.5px;"
+                      onclick='document.getElementById("edit-der-vv").value="[[0.92, 0.44], [0.98, 0.0], [1.02, 0.0], [1.08, -0.44]]"'>IEEE 1547 Cat B</button>
+            </div>
+            <textarea id="edit-der-vv" name="volt_var_json" rows="2" placeholder="Leave empty for server /derp/1/dc CurveType=11 default" {{if .IsRunning}}disabled{{end}}></textarea>
+          </div>
+
+          <div class="field" style="margin-top:12px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <label for="edit-der-sched">FlowReservation Cycle Windows (JSON)</label>
+              <button type="button" class="crumb-btn" style="font-size:11.5px;"
+                      onclick='document.getElementById("edit-der-sched").value="[{\"start_step\": 0, \"end_step\": 6, \"kw\": 8.0}]"'>Insert Window</button>
+            </div>
+            <textarea id="edit-der-sched" name="schedule_json" rows="2" placeholder='Optional e.g. [{"start_step":0,"end_step":6,"kw":8.0}]' {{if .IsRunning}}disabled{{end}}></textarea>
+          </div>
+
+          <div style="margin-top:14px;display:flex;justify-content:flex-end;">
+            <button type="submit" id="btn-save-der" class="btn btn-primary" {{if .IsRunning}}disabled{{end}}>Save DER Specification</button>
+          </div>
+        </form>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<script>
+  var defaultNextID = {{toJSON .SuggestedNextDERID}};
+  var defaultKV = {{toJSON .TopologyDoc.DefaultKV}};
+
+  function populateDERForm(view) {
+    document.getElementById("der-editor-heading").textContent = "Edit " + view.id;
+    document.getElementById("edit-der-id").value = view.id;
+    document.getElementById("edit-der-bus").value = view.spec.bus || "";
+    document.getElementById("edit-der-kv").value = view.spec.kv || defaultKV;
+    document.getElementById("edit-der-phases").value = String(view.spec.phases || 1);
+    document.getElementById("edit-der-type").value = view.spec.der_type || "";
+    document.getElementById("edit-der-cert").value = view.spec.cert || "";
+    document.getElementById("edit-der-kw").value = view.spec.rated_kw;
+    document.getElementById("edit-der-kvar").value = view.spec.rated_kvar;
+    document.getElementById("edit-der-vv").value = view.volt_var_text || "";
+    document.getElementById("edit-der-sched").value = view.schedule_text || "";
+  }
+
+  function resetDERForm() {
+    document.getElementById("der-editor-heading").textContent = "Add / Edit DER";
+    document.getElementById("edit-der-id").value = defaultNextID;
+    document.getElementById("edit-der-bus").value = "671";
+    document.getElementById("edit-der-kv").value = defaultKV;
+    document.getElementById("edit-der-phases").value = "1";
+    document.getElementById("edit-der-type").value = "";
+    document.getElementById("edit-der-cert").value = "";
+    document.getElementById("edit-der-kw").value = 10.0;
+    document.getElementById("edit-der-kvar").value = 5.0;
+    document.getElementById("edit-der-vv").value = "";
+    document.getElementById("edit-der-sched").value = "";
+  }
+</script>
+{{end}}

@@ -1,0 +1,13 @@
+{
+  "id": "volt_var_5m",
+  "label": "Voltage Management — Closed-Loop Volt-Var (12x5m)",
+  "description": "Closed-loop IEEE 1547 Category B CurveType=11 Volt-Var reactive power dispatch + scheduled active power over 5-minute steps.",
+  "scenario": "volt-var",
+  "feeder_dss": "model/IEEE13Nodeckt.dss",
+  "topology_path": "",
+  "step_seconds": 300,
+  "steps": 12,
+  "workers": 5,
+  "mock_dss": false,
+  "reset_db": true
+}

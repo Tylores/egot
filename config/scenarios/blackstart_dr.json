@@ -1,0 +1,13 @@
+{
+  "id": "blackstart_dr",
+  "label": "Blackstart — Cold-Load Pickup DR Dispatch (6x5m)",
+  "description": "Demand Response EndDeviceControl cold-load pickup using live LoadShedAvailability (/lsl) and feeder capacity constraints.",
+  "scenario": "blackstart",
+  "feeder_dss": "model/IEEE13Nodeckt.dss",
+  "topology_path": "",
+  "step_seconds": 300,
+  "steps": 6,
+  "workers": 5,
+  "mock_dss": false,
+  "reset_db": true
+}

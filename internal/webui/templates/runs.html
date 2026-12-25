@@ -1,0 +1,191 @@
+{{define "content"}}
+<header class="page-header">
+  <div>
+    <h1>Measurements, Verification &amp; Settlement</h1>
+    <p class="page-subtitle">Inspect OpenDSS voltage/loss trajectories, MUP-verified energy compliance, and IEEE 2030.5 TariffProfile → Bill → PPY credit ledgers.</p>
+  </div>
+  <div class="header-actions">
+    {{if .SelectedRun}}
+      <a id="btn-run-open-map" href="/ui/feeders?dss={{.SelectedRun.Meta.FeederDSS}}&run={{.SelectedRun.Meta.RunID}}" class="btn btn-sm">View on Feeder Canvas</a>
+      {{if ne .SelectedRun.Meta.Scenario "baseline"}}
+        <a id="btn-run-compare" href="/ui/compare?runB={{.SelectedRun.Meta.RunID}}" class="btn btn-sm">Compare vs. Baseline</a>
+      {{end}}
+      {{if .SelectedRun.CSVPath}}
+        <a id="btn-export-run-csv" href="/ui/api/runs/{{.SelectedRun.Meta.RunID}}/steps.csv" class="btn btn-sm">Export Steps CSV</a>
+      {{end}}
+      {{if .SelectedRun.SummaryPath}}
+        <a id="btn-export-run-json" href="/ui/api/runs/{{.SelectedRun.Meta.RunID}}/summary.json" class="btn btn-primary btn-sm">Export Summary JSON</a>
+      {{end}}
+    {{end}}
+  </div>
+</header>
+
+<div class="page-body">
+  <div class="split-2" style="grid-template-columns: 300px minmax(0, 1fr);">
+    <aside class="panel" aria-label="Saved simulation runs">
+      <div class="panel-header">
+        <h2 class="panel-title">Saved Runs ({{len .Runs}})</h2>
+        <a href="/ui/scenarios" class="btn btn-sm">+ New</a>
+      </div>
+      <div style="max-height:680px;overflow-y:auto;">
+        {{if .Runs}}
+          <table class="data-table">
+            <tbody>
+              {{range .Runs}}
+              <tr style="{{if and $.SelectedRun (eq .RunID $.SelectedRun.Meta.RunID)}}background:var(--accent-soft);{{end}}">
+                <td>
+                  <a href="/ui/runs/{{.RunID}}" style="text-decoration:none;color:var(--text-primary);font-weight:600;display:block;">
+                    {{.Label}}
+                  </a>
+                  <div style="margin-top:3px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                    <span class="badge {{if eq .Scenario "baseline"}}badge-warn{{else}}badge-accent{{end}}">{{.Scenario}}</span>
+                    <span class="badge {{if eq .Status "completed"}}badge-ok{{else if eq .Status "running"}}badge-warn{{else}}badge-danger{{end}}">{{.Status}}</span>
+                    <span class="mono" style="font-size:11px;color:var(--text-muted);">{{.Steps}}×{{.StepSeconds}}s</span>
+                  </div>
+                </td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
+        {{else}}
+          <div style="padding:20px;color:var(--text-muted);font-size:13px;">
+            No saved runs yet. Launch a Baseline or Grid Service run from <a href="/ui/scenarios">Scenario Controls</a>.
+          </div>
+        {{end}}
+      </div>
+    </aside>
+
+    <div>
+      {{if .SelectedRun}}
+        <div class="kpi-strip" style="margin-bottom:16px;">
+          <div class="kpi-card">
+            <div class="kpi-label">Run Scenario &amp; Feeder</div>
+            <div class="kpi-value">{{.SelectedRun.Meta.Scenario}}</div>
+            <div class="kpi-sub mono">{{.SelectedRun.Meta.Feeder}} · {{.SelectedRun.Meta.RunID}}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Voltage Envelope (Min / Max)</div>
+            <div class="kpi-value">{{fmtFloat .MinPU 4}} / {{fmtFloat .MaxPU 4}} <span style="font-size:13px;">pu</span></div>
+            <div class="kpi-sub">ANSI C84.1 [0.9500, 1.0500]</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Mean Feeder Losses</div>
+            <div class="kpi-value">{{fmtFloat .MeanLossKW 2}} kW</div>
+            <div class="kpi-sub">Verified MUP: {{fmtFloat .TotalVerifiedKWh 3}} kWh</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Settled Bill / PPY Credit</div>
+            <div class="kpi-value">${{fmtFloat .FinalBillUSD 3}}</div>
+            <div class="kpi-sub">PPY AccountBalance: ${{fmtFloat .FinalPPYUSD 3}}</div>
+          </div>
+        </div>
+
+        {{if .SelectedRun.Summary}}
+          <div class="split-equal" style="margin-bottom:16px;">
+            <section class="panel">
+              <div class="panel-header"><h2 class="panel-title">Bus Voltage Envelope (pu)</h2></div>
+              <div class="panel-body"><div class="chart-box"><canvas id="chart-run-voltage"></canvas></div></div>
+            </section>
+            <section class="panel">
+              <div class="panel-header"><h2 class="panel-title">Feeder Real Power Losses (kW)</h2></div>
+              <div class="panel-body"><div class="chart-box"><canvas id="chart-run-losses"></canvas></div></div>
+            </section>
+          </div>
+
+          <section class="panel" style="margin-bottom:16px;">
+            <div class="panel-header"><h2 class="panel-title">Scheduled vs. MUP-Verified Energy per Step (kWh / kvarh)</h2></div>
+            <div class="panel-body"><div class="chart-box"><canvas id="chart-run-energy"></canvas></div></div>
+          </section>
+
+          <section class="panel" style="margin-bottom:16px;" aria-label="Per-DER compliance and settlement ledger">
+            <div class="panel-header">
+              <h2 class="panel-title">Per-DER Verification &amp; IEEE 2030.5 Settlement Ledger (TariffProfile → Bill → PPY)</h2>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table" id="run-der-ledger-table">
+                <thead>
+                  <tr>
+                    <th>DER ID</th>
+                    <th>Bus</th>
+                    <th>Type</th>
+                    <th>SFDI / LFDI</th>
+                    <th class="right">Scheduled (kWh)</th>
+                    <th class="right">MUP Verified (kWh)</th>
+                    <th class="right">MUP Reactive (kvarh)</th>
+                    <th class="right">Compliance</th>
+                    <th class="right">Bill Credit ($)</th>
+                    <th class="right">PPY Balance ($)</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {{range .SelectedRun.Summary.DERRecords}}
+                  <tr>
+                    <td class="mono" style="font-weight:600;">{{.DERID}}</td>
+                    <td class="mono">{{.Bus}}</td>
+                    <td><span class="badge">{{.DERType}}</span></td>
+                    <td class="mono" style="font-size:12px;" title="{{.LFDI}}">{{.SFDI}} · {{shortHex .LFDI 8}}</td>
+                    <td class="right mono">{{fmtFloat .ScheduledKWh 4}}</td>
+                    <td class="right mono">{{fmtFloat .VerifiedKWh 4}}</td>
+                    <td class="right mono">{{fmtFloat .VerifiedKVarh 4}}</td>
+                    <td class="right"><span class="badge {{if ge .ComplianceRatio 0.95}}badge-ok{{else}}badge-warn{{end}}">{{fmtPct .ComplianceRatio}}</span></td>
+                    <td class="right mono" style="font-weight:600;">${{fmtFloat .BillCreditUSD 3}}</td>
+                    <td class="right mono">${{fmtFloat .PPYCreditUSD 3}}</td>
+                  </tr>
+                  {{end}}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        {{else}}
+          <div class="notice">Run status is <strong>{{.SelectedRun.Meta.Status}}</strong>. Summary metrics will appear once execution completes.</div>
+        {{end}}
+      {{else}}
+        <div class="panel">
+          <div class="panel-body">
+            <div class="notice">Select or launch a simulation run to inspect OpenDSS feeder measurements, MUP telemetry verification, and settled Bill/PPY credits.</div>
+          </div>
+        </div>
+      {{end}}
+    </div>
+  </div>
+</div>
+
+{{if and .SelectedRun .SelectedRun.Summary}}
+<script src="/ui/static/charts.js"></script>
+<script>
+  (function () {
+    var steps = {{toJSON .SelectedRun.Summary.StepRecords}} || [];
+    var labels = steps.map(function (s) { return "S" + (s.step + 1); });
+    window.EGoTCharts.drawLineChart("chart-run-voltage", {
+      labels: labels,
+      decimals: 4,
+      refLines: [
+        { value: 0.95, color: "#d97706", label: "0.95 pu min" },
+        { value: 1.05, color: "#dc2626", label: "1.05 pu max" }
+      ],
+      series: [
+        { name: "Min pu", color: "#d97706", values: steps.map(function (s) { return s.bus_min_pu; }) },
+        { name: "Avg pu", color: "#0d9488", values: steps.map(function (s) { return s.bus_avg_pu; }) },
+        { name: "Max pu", color: "#0284c7", values: steps.map(function (s) { return s.bus_max_pu; }) }
+      ]
+    });
+    window.EGoTCharts.drawLineChart("chart-run-losses", {
+      labels: labels,
+      decimals: 2,
+      series: [
+        { name: "Losses (kW)", color: "#dc2626", values: steps.map(function (s) { return s.losses_kw; }) }
+      ]
+    });
+    window.EGoTCharts.drawLineChart("chart-run-energy", {
+      labels: labels,
+      decimals: 3,
+      series: [
+        { name: "Scheduled kWh", color: "#0284c7", dashed: true, values: steps.map(function (s) { return s.scheduled_kwh; }) },
+        { name: "MUP Verified kWh", color: "#0d9488", values: steps.map(function (s) { return s.verified_kwh; }) },
+        { name: "MUP Verified kvarh", color: "#d97706", values: steps.map(function (s) { return s.verified_kvarh; }) }
+      ]
+    });
+  })();
+</script>
+{{end}}
+{{end}}

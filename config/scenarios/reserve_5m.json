@@ -1,0 +1,13 @@
+{
+  "id": "reserve_5m",
+  "label": "Reserve — Combined DR + FlowReservation (12x5m)",
+  "description": "Combined LoadShedAvailability (/lsl) DR dispatch and FlowReservation capacity commitment with MUP settlement.",
+  "scenario": "reserve",
+  "feeder_dss": "model/IEEE13Nodeckt.dss",
+  "topology_path": "",
+  "step_seconds": 300,
+  "steps": 12,
+  "workers": 5,
+  "mock_dss": false,
+  "reset_db": true
+}

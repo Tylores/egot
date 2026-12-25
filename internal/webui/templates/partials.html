@@ -1,0 +1,218 @@
+{{define "partial_traffic"}}
+<div class="kpi-strip" style="margin-bottom: 16px;">
+  <div class="kpi-card">
+    <div class="kpi-label">Buffered Requests</div>
+    <div class="kpi-value">{{.Summary.FilteredCount}} <span style="font-size:13px;font-weight:500;color:var(--text-muted);">/ {{.Summary.TotalBuffered}}</span></div>
+    <div class="kpi-sub">Ring buffer cap {{.Capacity}} (no bodies)</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">HTTP Error Rate</div>
+    <div class="kpi-value">{{fmtFloat .Summary.ErrorPct 2}}%</div>
+    <div class="kpi-sub">{{.Summary.ErrorCount}} status ≥ 400</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Latency p50 / p95 / p99</div>
+    <div class="kpi-value">{{fmtFloat .Summary.P50Ms 1}} / {{fmtFloat .Summary.P95Ms 1}} <span style="font-size:13px;">ms</span></div>
+    <div class="kpi-sub">p99: {{fmtFloat .Summary.P99Ms 1}} ms</div>
+  </div>
+  <div class="kpi-card">
+    <div class="kpi-label">Wire Volume (Req / Resp)</div>
+    <div class="kpi-value">{{humanBytes .Summary.TotalReqBytes}}</div>
+    <div class="kpi-sub">Resp: {{humanBytes .Summary.TotalRespBytes}}</div>
+  </div>
+</div>
+
+<div class="panel" style="margin-bottom: 16px;">
+  <div class="panel-header">
+    <h2 class="panel-title">ESI Lifecycle Phase Telemetry Breakdown</h2>
+  </div>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>ESI Phase</th>
+          <th class="right">Requests</th>
+          <th class="right">Errors</th>
+          <th class="right">p50 (ms)</th>
+          <th class="right">p95 (ms)</th>
+          <th class="right">Req Bytes</th>
+          <th class="right">Resp Bytes</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Summary.ByPhase}}
+        <tr>
+          <td><span class="badge {{phaseBadge .Phase}}">{{.Phase}}</span></td>
+          <td class="right">{{.Count}}</td>
+          <td class="right">{{.Errors}}</td>
+          <td class="right">{{fmtFloat .P50Ms 2}}</td>
+          <td class="right">{{fmtFloat .P95Ms 2}}</td>
+          <td class="right">{{humanBytes .ReqBytes}}</td>
+          <td class="right">{{humanBytes .RespBytes}}</td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<div class="panel">
+  <div class="panel-header">
+    <h2 class="panel-title">Protocol Metadata &amp; Allowlisted Headers (Newest First)</h2>
+    <span class="badge">XML/JSON payloads excluded by design</span>
+  </div>
+  <div class="table-wrap">
+    <table class="data-table" id="traffic-entries-table">
+      <thead>
+        <tr>
+          <th>UTC Time</th>
+          <th>ESI Phase</th>
+          <th>Method</th>
+          <th>Path</th>
+          <th class="right">Status</th>
+          <th class="right">Latency</th>
+          <th class="right">Req / Resp</th>
+          <th>Peer Identity (SFDI / LFDI)</th>
+          <th>Allowlisted Headers</th>
+        </tr>
+      </thead>
+      <tbody>
+        {{if .Entries}}
+          {{range .Entries}}
+          <tr>
+            <td class="mono" style="font-size:12px;white-space:nowrap;">{{.Timestamp.Format "15:04:05.000"}}</td>
+            <td><span class="badge {{phaseBadge .Phase}}">{{.Phase}}</span></td>
+            <td class="mono" style="font-weight:600;">{{.Method}}</td>
+            <td class="mono" style="font-size:12.5px;">{{.Path}}</td>
+            <td class="right"><span class="badge {{statusBadge .Status}}">{{.Status}}</span></td>
+            <td class="right mono">{{fmtFloat .LatencyMs 2}} ms</td>
+            <td class="right mono" style="font-size:12px;">{{.ReqBytes}}B / {{.RespBytes}}B</td>
+            <td class="mono" style="font-size:12px;" title="{{.LFDI}}">
+              {{if .SFDI}}{{.SFDI}} · {{shortHex .LFDI 10}}{{else}}<span style="color:var(--text-muted);">unauthenticated</span>{{end}}
+            </td>
+            <td class="mono" style="font-size:11.5px;color:var(--text-secondary);">
+              {{range $k, $v := .Headers}}<span style="margin-right:8px;"><strong>{{$k}}:</strong> {{$v}}</span>{{end}}
+            </td>
+          </tr>
+          {{end}}
+        {{else}}
+          <tr>
+            <td colspan="9" style="text-align:center;color:var(--text-muted);padding:24px;">
+              No protocol requests recorded matching current filters. Run a scenario to inspect live IEEE 2030.5 mTLS metadata.
+            </td>
+          </tr>
+        {{end}}
+      </tbody>
+    </table>
+  </div>
+</div>
+{{end}}
+
+{{define "partial_smartds_browse"}}
+<div>
+  {{if .Error}}
+    <div class="notice notice-warn">{{.Error}}</div>
+  {{else if .Result}}
+    <div class="breadcrumbs" aria-label="S3 prefix breadcrumbs">
+      {{range $i, $c := .Result.Breadcrumbs}}
+        {{if gt $i 0}}<span style="color:var(--text-muted);">/</span>{{end}}
+        <button type="button" class="crumb-btn"
+                hx-get="/ui/partials/smartds/browse?prefix={{$c.Prefix}}"
+                hx-target="#smartds-browser-box">{{$c.Label}}</button>
+      {{end}}
+    </div>
+
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex-wrap:wrap;">
+      <code style="font-size:12px;color:var(--text-secondary);">{{.Result.Prefix}}</code>
+      {{if ne .Result.Prefix "SMART-DS/v1.0/"}}
+      <form hx-post="/ui/api/smartds/download" hx-target="#smartds-jobs-box" style="margin:0;">
+        <input type="hidden" name="prefix" value="{{.Result.Prefix}}">
+        <button type="submit" id="btn-smartds-download-current" class="btn btn-sm {{if .Result.HasMasterDSS}}btn-primary{{end}}">
+          {{if .Result.HasMasterDSS}}Download Feeder ({{.Result.SuggestedLabel}}){{else}}Download Selected Prefix{{end}}
+        </button>
+      </form>
+      {{end}}
+    </div>
+
+    <div class="table-wrap" style="max-height:300px;overflow-y:auto;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Entry</th>
+            <th>Type</th>
+            <th class="right">Size / Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          {{if .Result.ParentPrefix}}
+          <tr>
+            <td colspan="3">
+              <button type="button" class="crumb-btn"
+                      hx-get="/ui/partials/smartds/browse?prefix={{.Result.ParentPrefix}}"
+                      hx-target="#smartds-browser-box">.. (Up one level)</button>
+            </td>
+          </tr>
+          {{end}}
+          {{range .Result.Folders}}
+          <tr>
+            <td>
+              <button type="button" class="crumb-btn mono"
+                      hx-get="/ui/partials/smartds/browse?prefix={{.Prefix}}"
+                      hx-target="#smartds-browser-box">{{.Name}}/</button>
+            </td>
+            <td><span class="badge">Prefix</span></td>
+            <td class="right">
+              <form hx-post="/ui/api/smartds/download" hx-target="#smartds-jobs-box" style="display:inline;margin:0;">
+                <input type="hidden" name="prefix" value="{{.Prefix}}">
+                <button type="submit" class="btn btn-sm">Download</button>
+              </form>
+            </td>
+          </tr>
+          {{end}}
+          {{range .Result.Files}}
+          <tr>
+            <td class="mono" style="font-size:12.5px;">{{.Name}}</td>
+            <td><span class="badge badge-accent">Object</span></td>
+            <td class="right mono" style="font-size:12px;">{{.HumanSize}}</td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  {{end}}
+</div>
+{{end}}
+
+{{define "partial_smartds_jobs"}}
+<div id="smartds-jobs-inner"
+     {{if .HasActive}}hx-get="/ui/partials/smartds/jobs" hx-trigger="every 1.5s" hx-swap="outerHTML"{{end}}>
+  {{if .Jobs}}
+    <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
+      {{range .Jobs}}
+      <div class="notice {{if eq .Status "failed"}}notice-warn{{else if eq .Status "completed"}}notice-ok{{end}}">
+        <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+          <strong>{{.ID}} · {{.Prefix}}</strong>
+          <span class="badge">{{.Status}} ({{.FilesCompleted}}/{{.FilesTotal}} files · {{humanBytes .BytesDownloaded}})</span>
+        </div>
+        {{if .LocalMasterDSS}}
+          <div style="margin-top:4px;font-size:12px;">
+            Ready: <code>{{.LocalMasterDSS}}</code> — <a href="/ui/feeders">Reload feeder list</a>
+          </div>
+        {{end}}
+        {{if .Error}}<div style="margin-top:4px;font-size:12px;">Error: {{.Error}}</div>{{end}}
+      </div>
+      {{end}}
+    </div>
+  {{end}}
+</div>
+{{end}}
+
+{{define "partial_smartds_guide"}}
+<div>
+  {{if .Error}}
+    <div class="notice notice-warn">{{.Error}}</div>
+  {{else}}
+    <div class="guide-markdown">{{.Content}}</div>
+  {{end}}
+</div>
+{{end}}

@@ -1,0 +1,90 @@
+{{define "content"}}
+<header class="page-header">
+  <div>
+    <h1>Protocol Traffic &amp; Latency Inspector</h1>
+    <p class="page-subtitle">Live IEEE 2030.5 mTLS request metadata, peer LFDI/SFDI identities, ESI lifecycle phases, and latency percentiles.</p>
+  </div>
+  <div class="header-actions">
+    <label class="checkbox-row" style="margin-right:8px;">
+      <input type="checkbox" id="traffic-live-toggle" checked>
+      <span>Live SSE Refresh</span>
+    </label>
+    <form method="post" action="/ui/api/traffic/clear" style="margin:0;">
+      <button type="submit" id="btn-clear-traffic" class="btn btn-sm">Clear Ring Buffer</button>
+    </form>
+  </div>
+</header>
+
+<div class="page-body">
+  <section class="panel" aria-label="Protocol traffic filters">
+    <div class="panel-body">
+      <form id="traffic-filter-form"
+            hx-get="/ui/partials/traffic"
+            hx-target="#traffic-partial-container"
+            hx-trigger="change, keyup delay:250ms from:#traffic-path-input, keyup delay:250ms from:#traffic-lfdi-input, trafficUpdate from:body">
+        <div class="form-grid" style="grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));">
+          <div class="field">
+            <label for="traffic-phase-select">ESI Lifecycle Phase</label>
+            <select id="traffic-phase-select" name="phase">
+              <option value="">All 5 Phases</option>
+              {{range .Phases}}
+                <option value="{{.}}" {{if eq . $.Filter.Phase}}selected{{end}}>{{.}}</option>
+              {{end}}
+            </select>
+          </div>
+          <div class="field">
+            <label for="traffic-method-select">HTTP Method</label>
+            <select id="traffic-method-select" name="method">
+              <option value="">All Methods</option>
+              <option value="GET">GET</option>
+              <option value="POST">POST</option>
+              <option value="PUT">PUT</option>
+              <option value="DELETE">DELETE</option>
+              <option value="HEAD">HEAD</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="traffic-status-select">Status Class</label>
+            <select id="traffic-status-select" name="status">
+              <option value="">All Statuses</option>
+              <option value="2xx">2xx Success</option>
+              <option value="4xx">4xx Client Error</option>
+              <option value="5xx">5xx Server Error</option>
+              <option value="4xx/5xx">All Errors (≥400)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="traffic-path-input">URI Path Filter</label>
+            <input type="text" id="traffic-path-input" name="path" value="{{.Filter.Path}}" placeholder="/frq, /mup, /bill...">
+          </div>
+          <div class="field">
+            <label for="traffic-lfdi-input">Peer LFDI / SFDI</label>
+            <input type="text" id="traffic-lfdi-input" name="lfdi" value="{{.Filter.LFDI}}" placeholder="12-digit SFDI or hex">
+          </div>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <div id="traffic-partial-container">
+    {{template "partial_traffic" .TrafficData}}
+  </div>
+</div>
+
+<script>
+  (function () {
+    if (!window.EventSource) return;
+    var es = new EventSource("/ui/api/traffic/stream");
+    var pending = false;
+    es.onmessage = function () {
+      var toggle = document.getElementById("traffic-live-toggle");
+      if (!toggle || !toggle.checked || pending) return;
+      pending = true;
+      setTimeout(function () {
+        pending = false;
+        document.body.dispatchEvent(new CustomEvent("trafficUpdate"));
+      }, 450);
+    };
+  })();
+</script>
+{{end}}

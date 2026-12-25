@@ -1,0 +1,250 @@
+{{define "content"}}
+<header class="page-header">
+  <div>
+    <h1>Network &amp; Feeder Manager</h1>
+    <p class="page-subtitle">Inspect OpenDSS / SMART-DS circuit topology on Canvas, overlay solved per-unit voltages, and place DERs before running.</p>
+  </div>
+  <div class="header-actions">
+    <form method="get" action="/ui/feeders" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0;">
+      <label for="select-feeder-dss" style="font-size:12px;font-weight:600;color:var(--text-secondary);">Feeder</label>
+      <select id="select-feeder-dss" name="dss" class="inline-select" onchange="this.form.submit()">
+        {{range .Feeders}}
+          <option value="{{.RelPath}}" {{if eq .RelPath $.SelectedDSS}}selected{{end}}>{{.Name}} [{{.Source}}]</option>
+        {{end}}
+      </select>
+
+      <label for="select-overlay-run" style="font-size:12px;font-weight:600;color:var(--text-secondary);">Voltage Overlay</label>
+      <select id="select-overlay-run" name="run" class="inline-select" onchange="this.form.submit()">
+        <option value="">None (Unsolved Topology)</option>
+        {{range .SavedRuns}}
+          <option value="{{.RunID}}" {{if eq .RunID $.SelectedRunID}}selected{{end}}>{{.RunID}} ({{.Scenario}})</option>
+        {{end}}
+      </select>
+      <input type="hidden" name="topology" value="{{.TopologyPath}}">
+    </form>
+  </div>
+</header>
+
+<div class="page-body">
+  <div class="kpi-strip">
+    <div class="kpi-card">
+      <div class="kpi-label">Active Circuit</div>
+      <div class="kpi-value">{{if .Graph}}{{.Graph.Feeder}}{{else}}—{{end}}</div>
+      <div class="kpi-sub mono">{{.SelectedDSS}}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Buses / Branches</div>
+      <div class="kpi-value">{{if .Graph}}{{len .Graph.Buses}} / {{len .Graph.Branches}}{{else}}0 / 0{{end}}</div>
+      <div class="kpi-sub">{{.SecondaryBusCount}} secondary (≤ 0.65 kV)</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Coordinate Layout</div>
+      <div class="kpi-value">{{if and .Graph .Graph.HasCoordinates}}BusCoords{{else}}Radial BFS{{end}}</div>
+      <div class="kpi-sub">{{if .Graph}}{{.Graph.MissingCoordCount}} missing coords{{end}}</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Mapped DERs</div>
+      <div class="kpi-value">{{len .DERViews}}</div>
+      <div class="kpi-sub mono">{{.TopologyPath}}</div>
+    </div>
+  </div>
+
+  <div class="split-2">
+    <section class="panel" aria-label="Feeder topology canvas">
+      <div class="canvas-toolbar">
+        <div class="toolbar-group">
+          <label for="canvas-tier-filter" style="font-size:12px;font-weight:600;color:var(--text-secondary);">Bus Tier</label>
+          <select id="canvas-tier-filter" class="inline-select">
+            <option value="all">All Buses</option>
+            <option value="primary">Primary Only (&gt; 0.65 kV)</option>
+            <option value="secondary">Secondary Only (≤ 0.65 kV)</option>
+          </select>
+          <label class="checkbox-row" style="font-size:12.5px;">
+            <input type="checkbox" id="canvas-show-ders" checked>
+            <span>DER Markers</span>
+          </label>
+        </div>
+        <div class="toolbar-group">
+          <input type="text" id="canvas-bus-search" class="inline-input" placeholder="Find bus ID..." style="width:140px;">
+          <button type="button" id="btn-canvas-find" class="btn btn-sm">Jump</button>
+          <button type="button" id="btn-canvas-fit" class="btn btn-sm">Fit View</button>
+        </div>
+      </div>
+
+      <div class="canvas-stage">
+        <canvas id="feeder-topology-canvas"></canvas>
+        <div id="feeder-canvas-tooltip" class="canvas-tooltip"></div>
+        <div class="voltage-legend">
+          <span>0.94 pu</span>
+          <div class="legend-bar"></div>
+          <span>1.00</span>
+          <span>1.06 pu</span>
+        </div>
+      </div>
+    </section>
+
+    <aside class="panel" aria-label="Selected bus inspector and DER placement">
+      <div class="panel-header">
+        <h2 class="panel-title">Bus Inspector &amp; DER Placement</h2>
+        {{if .IsRunning}}<span class="badge badge-warn">Locked During Run</span>{{end}}
+      </div>
+      <div class="panel-body">
+        {{if .GraphError}}
+          <div class="notice notice-warn" style="margin-bottom:12px;">{{.GraphError}}</div>
+        {{end}}
+
+        <div id="bus-inspector-empty" class="notice" style="margin-bottom:12px;">
+          Click any bus node on the Canvas graph to inspect its base kV, solved voltage, and place or move a DER.
+        </div>
+
+        <div id="bus-inspector-details" style="display:none;margin-bottom:14px;">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px;">
+            <div>
+              <div class="kpi-label">Selected Bus</div>
+              <div id="insp-bus-id" class="mono" style="font-size:16px;font-weight:700;">—</div>
+            </div>
+            <div>
+              <div class="kpi-label">Nominal Voltage</div>
+              <div id="insp-bus-kv" class="mono" style="font-size:14px;font-weight:600;">—</div>
+            </div>
+            <div>
+              <div class="kpi-label">Solved Voltage</div>
+              <div id="insp-bus-pu" class="mono" style="font-size:14px;">—</div>
+            </div>
+            <div>
+              <div class="kpi-label">Attached DERs</div>
+              <div id="insp-bus-ders" class="mono" style="font-size:13px;">0</div>
+            </div>
+          </div>
+          <div id="insp-primary-warning" class="notice notice-warn" style="display:none;margin-bottom:10px;">
+            Primary bus (&gt; 0.65 kV) selected. Default DER voltage remains <code>0.24 kV</code> (secondary); attach a service transformer or explicitly override <code>kV</code> below if connecting directly to primary.
+          </div>
+        </div>
+
+        <form method="post" action="/ui/api/ders/upsert" id="form-canvas-place-der">
+          <input type="hidden" name="topology" value="{{.TopologyPath}}">
+          <input type="hidden" name="redirect" value="/ui/feeders?dss={{.SelectedDSS}}&run={{.SelectedRunID}}">
+          <div class="form-grid" style="grid-template-columns:1fr 1fr;">
+            <div class="field">
+              <label for="place-der-id">DER ID (New or Existing)</label>
+              <input type="text" id="place-der-id" name="der_id" value="{{.SuggestedNextDERID}}" required {{if .IsRunning}}disabled{{end}}>
+            </div>
+            <div class="field">
+              <label for="place-der-bus">Target Bus</label>
+              <input type="text" id="place-der-bus" name="bus" placeholder="Click bus on canvas" required {{if .IsRunning}}disabled{{end}}>
+            </div>
+            <div class="field">
+              <label for="place-der-kv">Base kV</label>
+              <input type="number" step="0.001" id="place-der-kv" name="kv" value="0.24" required {{if .IsRunning}}disabled{{end}}>
+            </div>
+            <div class="field">
+              <label for="place-der-type">DER Type</label>
+              <select id="place-der-type" name="der_type" {{if .IsRunning}}disabled{{end}}>
+                <option value="pv">PV Inverter</option>
+                <option value="battery">Battery Storage</option>
+                <option value="water_heater">Water Heater</option>
+                <option value="hvac">HVAC</option>
+                <option value="appliance">Smart Appliance</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="place-der-kw">Rated kW</label>
+              <input type="number" step="0.1" id="place-der-kw" name="rated_kw" value="10.0" required {{if .IsRunning}}disabled{{end}}>
+            </div>
+            <div class="field">
+              <label for="place-der-kvar">Rated kvar</label>
+              <input type="number" step="0.1" id="place-der-kvar" name="rated_kvar" value="5.0" required {{if .IsRunning}}disabled{{end}}>
+            </div>
+          </div>
+          <div style="margin-top:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <a href="/ui/ders?topology={{.TopologyPath}}" class="btn btn-sm">Full Fleet Editor</a>
+            <button type="submit" id="btn-place-der-submit" class="btn btn-primary" {{if .IsRunning}}disabled{{end}}>Save DER at Bus</button>
+          </div>
+        </form>
+      </div>
+    </aside>
+  </div>
+
+  <section class="panel" aria-label="OEDI SMART-DS S3 Feeder Browser">
+    <div class="panel-header">
+      <div>
+        <h2 class="panel-title">OEDI Data Lake — Public SMART-DS Feeder Browser &amp; Downloader</h2>
+        <div style="font-size:12px;color:var(--text-secondary);">Unsigned HTTP access to <code>s3://oedi-data-lake/SMART-DS/v1.0/</code> (downloads into gitignored <code>feeders/&lt;region&gt;/&lt;subregion&gt;/&lt;feeder&gt;/</code>).</div>
+      </div>
+      <div class="toolbar-group">
+        <button type="button" id="btn-load-smartds-guide" class="btn btn-sm"
+                hx-get="/ui/partials/smartds/guide"
+                hx-target="#smartds-guide-box">Model Selection Guide (Readme.md)</button>
+        <button type="button" id="btn-browse-smartds-root" class="btn btn-primary btn-sm"
+                hx-get="/ui/partials/smartds/browse?prefix=SMART-DS/v1.0/"
+                hx-target="#smartds-browser-box">Browse OEDI S3</button>
+      </div>
+    </div>
+    <div class="panel-body">
+      <div id="smartds-guide-box" style="margin-bottom:12px;"></div>
+      <div id="smartds-browser-box">
+        <div class="notice">
+          Click <strong>Browse OEDI S3</strong> to navigate <code>2016/</code>, <code>2017/</code>, or <code>2018/</code> → region (<code>AUS</code>, <code>GSO</code>, <code>SFO</code>) → subregion (<code>P1R</code>, <code>P1U</code>, ...) → <code>scenarios/base_timeseries/opendss/</code> and download an individual feeder prefix.
+        </div>
+      </div>
+      <div id="smartds-jobs-box">
+        {{template "partial_smartds_jobs" .JobsData}}
+      </div>
+    </div>
+  </section>
+</div>
+
+<script src="/ui/static/feeder_canvas.js"></script>
+<script>
+  (function () {
+    var graphData = {{toJSON .Graph}};
+    var dersMap = {{toJSON .TopologyDoc.DERs}};
+    var viewer = window.EGoTFeederCanvas.init({
+      canvasId: "feeder-topology-canvas",
+      tooltipId: "feeder-canvas-tooltip",
+      onSelectBus: function (node) {
+        document.getElementById("bus-inspector-empty").style.display = "none";
+        document.getElementById("bus-inspector-details").style.display = "block";
+        document.getElementById("insp-bus-id").textContent = node.id;
+        document.getElementById("insp-bus-kv").textContent = node.kv_base + " kV (" + (node.is_secondary ? "Secondary" : "Primary") + ")";
+        document.getElementById("insp-bus-pu").textContent = (node.pu !== null && node.pu !== undefined) ? node.pu.toFixed(5) + " pu" : "Unsolved";
+        var derLabels = node.ders.map(function (d) { return d.id; });
+        document.getElementById("insp-bus-ders").textContent = derLabels.length ? derLabels.join(", ") : "None";
+        document.getElementById("insp-primary-warning").style.display = (!node.is_secondary && node.kv_base > 0.65) ? "block" : "none";
+
+        var busInput = document.getElementById("place-der-bus");
+        if (busInput && !busInput.disabled) {
+          busInput.value = node.id;
+        }
+        if (node.ders.length === 1) {
+          var existing = node.ders[0];
+          var idInput = document.getElementById("place-der-id");
+          if (idInput && !idInput.disabled) idInput.value = existing.id;
+        }
+      }
+    });
+    if (viewer && graphData) {
+      viewer.setData(graphData, dersMap);
+      document.getElementById("canvas-tier-filter").addEventListener("change", function (e) {
+        viewer.setFilterMode(e.target.value);
+      });
+      document.getElementById("canvas-show-ders").addEventListener("change", function (e) {
+        viewer.setShowDERs(e.target.checked);
+      });
+      document.getElementById("btn-canvas-fit").addEventListener("click", function () {
+        viewer.fitView();
+      });
+      document.getElementById("btn-canvas-find").addEventListener("click", function () {
+        var q = document.getElementById("canvas-bus-search").value;
+        viewer.focusBus(q);
+      });
+      document.getElementById("canvas-bus-search").addEventListener("keydown", function (e) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          viewer.focusBus(e.target.value);
+        }
+      });
+    }
+  })();
+</script>
+{{end}}

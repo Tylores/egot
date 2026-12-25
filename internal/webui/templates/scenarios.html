@@ -1,0 +1,237 @@
+{{define "content"}}
+<header class="page-header">
+  <div>
+    <h1>Scenario Builder &amp; Run Controls</h1>
+    <p class="page-subtitle">Configure IEEE 2030.5 grid service or zero-dispatch baseline runs, clean-slate SQLite reset, and live co-simulation streaming.</p>
+  </div>
+  <div class="header-actions">
+    <form method="post" action="/ui/api/system/reset" style="margin:0;">
+      <button type="submit" id="btn-manual-db-reset" class="btn btn-sm" {{if .IsRunning}}disabled{{end}}>
+        Reset DB &amp; SimClock Now
+      </button>
+    </form>
+  </div>
+</header>
+
+<div class="page-body">
+  <section class="panel" aria-label="Scenario presets">
+    <div class="panel-header">
+      <h2 class="panel-title">Scenario Presets</h2>
+      <span style="font-size:12px;color:var(--text-secondary);">Select a preset to populate run controls (run a Baseline + Service pair to compare on <code>/ui/compare</code>).</span>
+    </div>
+    <div class="panel-body" style="display:flex;gap:8px;flex-wrap:wrap;">
+      {{range .Presets}}
+        <button type="button" class="btn btn-sm" onclick='applyPreset({{toJSON .}})'>
+          {{.Label}}
+          <span class="badge {{if eq .Scenario "baseline"}}badge-warn{{else}}badge-accent{{end}}">{{.Scenario}}</span>
+        </button>
+      {{end}}
+    </div>
+  </section>
+
+  <div class="split-2">
+    <section class="panel" aria-label="Run configuration form">
+      <div class="panel-header">
+        <h2 class="panel-title">Launch Simulation Run</h2>
+      </div>
+      <div class="panel-body">
+        <form method="post" action="/ui/api/runs/start" id="form-launch-run">
+          <div class="form-grid">
+            <div class="field">
+              <label for="run-label">Run Label</label>
+              <input type="text" id="run-label" name="label" placeholder="Auto-generated if blank">
+            </div>
+            <div class="field">
+              <label for="run-scenario">Grid Service / Baseline</label>
+              <select id="run-scenario" name="scenario">
+                <option value="baseline">baseline (Zero DER Dispatch Reference)</option>
+                <option value="volt-var" selected>volt-var (Closed-Loop CurveType=11)</option>
+                <option value="eim">eim (5-Min Real-Time Regulation)</option>
+                <option value="day-ahead">day-ahead (Hourly Energy Scheduling)</option>
+                <option value="reserve">reserve (DR /lsl + FlowReservation)</option>
+                <option value="blackstart">blackstart (Cold-Load Pickup DR)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="run-feeder-dss">OpenDSS Feeder Circuit</label>
+              <select id="run-feeder-dss" name="feeder_dss">
+                {{range .Feeders}}
+                  <option value="{{.RelPath}}">{{.Name}} ({{.RelPath}})</option>
+                {{end}}
+              </select>
+            </div>
+            <div class="field">
+              <label for="run-topology">DER Topology JSON</label>
+              <select id="run-topology" name="topology_path">
+                {{range .TopologyFiles}}
+                  <option value="{{.}}" {{if eq . $.DefaultTopology}}selected{{end}}>{{.}}</option>
+                {{end}}
+              </select>
+            </div>
+            <div class="field">
+              <label for="run-step-seconds">Step Size (seconds)</label>
+              <input type="number" id="run-step-seconds" name="step_seconds" value="300" min="60" step="60" required>
+            </div>
+            <div class="field">
+              <label for="run-steps">Step Count</label>
+              <input type="number" id="run-steps" name="steps" value="6" min="1" max="2000" required>
+            </div>
+            <div class="field">
+              <label for="run-workers">Concurrent mTLS Workers</label>
+              <input type="number" id="run-workers" name="workers" value="4" min="1" max="64" required>
+            </div>
+            <div class="field">
+              <label for="run-power-kw">Target Power Override (kW, optional)</label>
+              <input type="number" step="0.1" id="run-power-kw" name="power_kw" placeholder="Sum of fleet bids">
+            </div>
+          </div>
+
+          <div style="margin-top:14px;display:flex;flex-direction:column;gap:8px;">
+            <label class="checkbox-row">
+              <input type="checkbox" id="run-reset-db" name="reset_db" value="true" checked>
+              <span><strong>Clean-slate DB reset before run</strong> — clears operational <code>kv</code> rows, resets <code>SimClock</code>, preserves <code>authorized_devices</code>, and re-seeds <code>TariffProfile</code>.</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="run-mock-dss" name="mock_dss" value="true" {{if .DefaultMockDSS}}checked{{end}}>
+              <span><strong>Use deterministic Mock OpenDSS backend (<code>--mock-dss</code>)</strong> — runs full concurrent mTLS 5-phase protocol loop without requiring local <code>opendssdirect.py</code>.</span>
+            </label>
+          </div>
+
+          <div style="margin-top:16px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+            <div style="display:flex;gap:8px;align-items:center;">
+              <input type="text" id="preset-save-id" class="inline-input" placeholder="preset_id" style="width:130px;">
+              <button type="button" id="btn-save-preset" class="btn btn-sm" onclick="saveCurrentPreset()">Save Preset</button>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button type="submit" id="btn-start-run" class="btn btn-primary" {{if .IsRunning}}disabled{{end}}>Start Live mTLS Run</button>
+            </div>
+          </div>
+        </form>
+
+        {{if .IsRunning}}
+        <form method="post" action="/ui/api/runs/stop" style="margin-top:10px;display:flex;justify-content:flex-end;">
+          <button type="submit" id="btn-stop-run" class="btn btn-danger">Stop Active Run</button>
+        </form>
+        {{end}}
+      </div>
+    </section>
+
+    <aside class="panel" aria-label="Live execution monitor">
+      <div class="panel-header">
+        <h2 class="panel-title">Live Execution &amp; SimClock</h2>
+        <span id="live-status-badge" class="badge {{if .IsRunning}}badge-warn{{else}}badge-ok{{end}}">
+          {{if .ActiveRun}}{{.ActiveRun.Status}}{{else}}idle{{end}}
+        </span>
+      </div>
+      <div class="panel-body">
+        <div style="display:flex;justify-content:space-between;font-size:12.5px;margin-bottom:6px;">
+          <span id="live-run-id" class="mono">{{if .ActiveRun}}{{.ActiveRun.RunID}}{{else}}No active run{{end}}</span>
+          <span id="live-step-label" class="mono">
+            {{if .ActiveRun}}Step {{.ActiveRun.CurrentStep}} / {{.ActiveRun.Steps}}{{else}}0 / 0{{end}}
+          </span>
+        </div>
+        <div class="progress-track" style="margin-bottom:14px;">
+          <div id="live-progress-fill" class="progress-fill" style="width:{{.ProgressPct}}%;"></div>
+        </div>
+
+        <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--text-secondary);margin-bottom:10px;">
+          <span>Server SimClock: <code id="live-sim-clock">{{.ClockISO}}</code></span>
+          <span id="live-run-link">
+            {{if .ActiveRun}}<a href="/ui/runs/{{.ActiveRun.RunID}}">Inspect Run →</a>{{end}}
+          </span>
+        </div>
+
+        <div id="live-log-console" class="log-console">{{if .ActiveLogs}}{{range .ActiveLogs}}{{.}}
+{{end}}{{else}}Ready. Launch a run to stream live 5-phase ESI co-simulation telemetry...{{end}}</div>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<script>
+  function applyPreset(p) {
+    document.getElementById("run-label").value = p.label || "";
+    document.getElementById("run-scenario").value = p.scenario || "eim";
+    if (p.feeder_dss) {
+      var fsel = document.getElementById("run-feeder-dss");
+      for (var i = 0; i < fsel.options.length; i++) {
+        if (fsel.options[i].value === p.feeder_dss) fsel.value = p.feeder_dss;
+      }
+    }
+    if (p.topology_path) {
+      var tsel = document.getElementById("run-topology");
+      for (var j = 0; j < tsel.options.length; j++) {
+        if (tsel.options[j].value === p.topology_path) tsel.value = p.topology_path;
+      }
+    }
+    document.getElementById("run-step-seconds").value = p.step_seconds || 300;
+    document.getElementById("run-steps").value = p.steps || 12;
+    document.getElementById("run-workers").value = p.workers || 4;
+    document.getElementById("run-mock-dss").checked = !!p.mock_dss;
+    document.getElementById("run-reset-db").checked = p.reset_db !== false;
+  }
+
+  function saveCurrentPreset() {
+    var id = document.getElementById("preset-save-id").value.trim();
+    if (!id) {
+      alert("Enter a preset_id (e.g. my_volt_var_test)");
+      return;
+    }
+    var form = document.createElement("form");
+    form.method = "POST";
+    form.action = "/ui/api/scenarios/save";
+    var fields = {
+      id: id,
+      label: document.getElementById("run-label").value || id,
+      scenario: document.getElementById("run-scenario").value,
+      feeder_dss: document.getElementById("run-feeder-dss").value,
+      topology_path: document.getElementById("run-topology").value,
+      step_seconds: document.getElementById("run-step-seconds").value,
+      steps: document.getElementById("run-steps").value,
+      workers: document.getElementById("run-workers").value,
+      mock_dss: document.getElementById("run-mock-dss").checked ? "true" : "",
+      reset_db: document.getElementById("run-reset-db").checked ? "true" : ""
+    };
+    Object.keys(fields).forEach(function (k) {
+      var inp = document.createElement("input");
+      inp.type = "hidden";
+      inp.name = k;
+      inp.value = fields[k];
+      form.appendChild(inp);
+    });
+    document.body.appendChild(form);
+    form.submit();
+  }
+
+  (function connectRunSSE() {
+    if (!window.EventSource) return;
+    var es = new EventSource("/ui/api/runs/stream");
+    var logBox = document.getElementById("live-log-console");
+    es.onmessage = function (ev) {
+      try {
+        var msg = JSON.parse(ev.data);
+        if (msg.run_id) {
+          document.getElementById("live-run-id").textContent = msg.run_id;
+          document.getElementById("live-run-link").innerHTML = '<a href="/ui/runs/' + msg.run_id + '">Inspect Run →</a>';
+        }
+        if (msg.total_steps > 0) {
+          document.getElementById("live-step-label").textContent = "Step " + msg.current_step + " / " + msg.total_steps;
+          var pct = Math.min(100, Math.round((msg.current_step / msg.total_steps) * 100));
+          document.getElementById("live-progress-fill").style.width = pct + "%";
+        }
+        if (msg.status) {
+          var badge = document.getElementById("live-status-badge");
+          badge.textContent = msg.status;
+          if (msg.status === "completed" || msg.status === "failed" || msg.status === "cancelled") {
+            setTimeout(function () { window.location.reload(); }, 600);
+          }
+        }
+        if (msg.line && logBox) {
+          logBox.textContent += msg.line + "\n";
+          logBox.scrollTop = logBox.scrollHeight;
+        }
+      } catch (e) {}
+    };
+  })();
+</script>
+{{end}}

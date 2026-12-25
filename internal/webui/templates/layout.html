@@ -1,0 +1,84 @@
+{{define "layout"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{.Title}} — EGoT IEEE 2030.5 Grid Services Workbench</title>
+  <meta name="description" content="{{.MetaDescription}}">
+  <link rel="stylesheet" href="/ui/static/workbench.css">
+  <script src="/ui/static/vendor/htmx.min.js"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="nav-rail" aria-label="Workbench navigation">
+      <div class="brand-block">
+        <div class="brand-title">EGoT Workbench</div>
+        <div class="brand-sub">IEEE 2030.5 · OpenDSS Co-Sim</div>
+      </div>
+
+      <div class="nav-group-label">Grid Services ESI</div>
+      <nav>
+        <ul class="nav-list">
+          <li>
+            <a id="nav-feeders" href="/ui/feeders" class="nav-link {{if eq .ActiveNav "feeders"}}active{{end}}">
+              <span>Network &amp; Feeders</span>
+            </a>
+          </li>
+          <li>
+            <a id="nav-ders" href="/ui/ders" class="nav-link {{if eq .ActiveNav "ders"}}active{{end}}">
+              <span>DER Fleet &amp; Schedules</span>
+            </a>
+          </li>
+          <li>
+            <a id="nav-scenarios" href="/ui/scenarios" class="nav-link {{if eq .ActiveNav "scenarios"}}active{{end}}">
+              <span>Scenario &amp; Run Control</span>
+              {{if .IsRunning}}<span class="badge badge-warn">LIVE</span>{{end}}
+            </a>
+          </li>
+          <li>
+            <a id="nav-traffic" href="/ui/traffic" class="nav-link {{if eq .ActiveNav "traffic"}}active{{end}}">
+              <span>Protocol Traffic</span>
+            </a>
+          </li>
+          <li>
+            <a id="nav-runs" href="/ui/runs" class="nav-link {{if eq .ActiveNav "runs"}}active{{end}}">
+              <span>Verification &amp; Settlement</span>
+            </a>
+          </li>
+          <li>
+            <a id="nav-compare" href="/ui/compare" class="nav-link {{if eq .ActiveNav "compare"}}active{{end}}">
+              <span>Baseline Comparison</span>
+            </a>
+          </li>
+        </ul>
+      </nav>
+
+      <div class="rail-footer">
+        <div class="rail-kv">
+          <span>mTLS Endpoint</span>
+          <span>{{.MTLSAddr}}</span>
+        </div>
+        <div class="rail-kv">
+          <span>Workbench HTTP</span>
+          <span>{{.UIAddr}}</span>
+        </div>
+        <div class="rail-kv">
+          <span>SimClock</span>
+          <span>{{if .ClockSimulated}}SIM{{else}}WALL{{end}} · {{.ClockISO}}</span>
+        </div>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      {{if .FlashMessage}}
+      <div style="padding: 12px 28px 0;">
+        <div class="notice {{if .FlashIsError}}notice-warn{{else}}notice-ok{{end}}" id="flash-banner">
+          {{.FlashMessage}}
+        </div>
+      </div>
+      {{end}}
+      {{template "content" .}}
+    </main>
+  </div>
+</body>
+</html>{{end}}

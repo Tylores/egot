@@ -1,0 +1,13 @@
+{
+  "id": "eim_5m",
+  "label": "Regulation — 5-Min EIM FlowReservation (12x5m)",
+  "description": "5-minute real-time Energy Imbalance Market bidirectional FlowReservation scheduling and MUP FlowDirection settlement.",
+  "scenario": "eim",
+  "feeder_dss": "model/IEEE13Nodeckt.dss",
+  "topology_path": "",
+  "step_seconds": 300,
+  "steps": 12,
+  "workers": 5,
+  "mock_dss": false,
+  "reset_db": true
+}

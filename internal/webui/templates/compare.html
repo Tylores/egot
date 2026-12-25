@@ -1,0 +1,172 @@
+{{define "content"}}
+<header class="page-header">
+  <div>
+    <h1>Baseline vs. Grid Service Comparison</h1>
+    <p class="page-subtitle">Quantify voltage regulation improvements, feeder loss reductions, MUP compliance, HTTP p95 latency, and settled IEEE 2030.5 credits.</p>
+  </div>
+  <div class="header-actions">
+    {{if .Report}}
+      <a id="btn-export-compare-csv"
+         href="/ui/api/compare/export.csv?runA={{.Report.RunA.RunID}}&runB={{.Report.RunB.RunID}}"
+         class="btn btn-primary btn-sm">Export Aligned Diff CSV</a>
+    {{end}}
+  </div>
+</header>
+
+<div class="page-body">
+  <section class="panel" aria-label="Select runs to compare">
+    <div class="panel-body">
+      <form method="get" action="/ui/compare" style="display:grid;grid-template-columns:1fr 1fr auto;gap:14px;align-items:end;">
+        <div class="field">
+          <label for="compare-run-a">Run A — Reference / Baseline</label>
+          <select id="compare-run-a" name="runA">
+            <option value="">Select Run A...</option>
+            {{range .Runs}}
+              <option value="{{.RunID}}" {{if eq .RunID $.RunAID}}selected{{end}}>
+                [{{.Scenario}}] {{.Label}} ({{.RunID}})
+              </option>
+            {{end}}
+          </select>
+        </div>
+        <div class="field">
+          <label for="compare-run-b">Run B — Active Grid Service</label>
+          <select id="compare-run-b" name="runB">
+            <option value="">Select Run B...</option>
+            {{range .Runs}}
+              <option value="{{.RunID}}" {{if eq .RunID $.RunBID}}selected{{end}}>
+                [{{.Scenario}}] {{.Label}} ({{.RunID}})
+              </option>
+            {{end}}
+          </select>
+        </div>
+        <div>
+          <button type="submit" id="btn-run-comparison" class="btn btn-primary">Compare Runs</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  {{if .CompareError}}
+    <div class="notice notice-warn">{{.CompareError}}</div>
+  {{end}}
+
+  {{if .Report}}
+    <div class="kpi-strip">
+      <div class="kpi-card">
+        <div class="kpi-label">Min Voltage (A → B)</div>
+        <div class="kpi-value">{{fmtFloat .Report.MinPUB 4}} <span style="font-size:13px;">pu</span></div>
+        <div class="kpi-sub">Δ {{fmtSigned .Report.DeltaMinPU 4}} pu (Base {{fmtFloat .Report.MinPUA 4}})</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">ANSI Excursion Steps</div>
+        <div class="kpi-value">{{.Report.ExcursionStepsA}} → {{.Report.ExcursionStepsB}}</div>
+        <div class="kpi-sub">Outside [0.95, 1.05] pu</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Mean Loss Change</div>
+        <div class="kpi-value">{{fmtSigned .Report.DeltaMeanLossKW 2}} kW</div>
+        <div class="kpi-sub">{{fmtFloat .Report.MeanLossReductionPct 1}}% reduction (Peak {{fmtFloat .Report.PeakLossReductionPct 1}}%)</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Verified Energy &amp; Compliance</div>
+        <div class="kpi-value">{{fmtFloat .Report.VerifiedKWhB 3}} kWh</div>
+        <div class="kpi-sub">Compliance {{fmtPct .Report.ComplianceRatioB}} · Q={{fmtFloat .Report.VerifiedKVarhB 3}} kvarh</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Protocol p95 &amp; Credit</div>
+        <div class="kpi-value">${{fmtFloat .Report.SettledCreditUSDB 3}}</div>
+        <div class="kpi-sub">Mean HTTP p95: {{fmtFloat .Report.MeanHTTPP95MsB 1}} ms</div>
+      </div>
+    </div>
+
+    <div class="split-equal">
+      <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">Overlaid Bus Voltage Envelope (Baseline vs. Service)</h2></div>
+        <div class="panel-body"><div class="chart-box"><canvas id="chart-cmp-voltage"></canvas></div></div>
+      </section>
+      <section class="panel">
+        <div class="panel-header"><h2 class="panel-title">Overlaid Feeder Losses (kW)</h2></div>
+        <div class="panel-body"><div class="chart-box"><canvas id="chart-cmp-losses"></canvas></div></div>
+      </section>
+    </div>
+
+    <section class="panel" aria-label="Aligned step-by-step diff table">
+      <div class="panel-header">
+        <h2 class="panel-title">Aligned Step-by-Step Comparison ({{len .Report.AlignedSteps}} Steps)</h2>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table" id="compare-aligned-table">
+          <thead>
+            <tr>
+              <th>Step</th>
+              <th class="right">Base Min/Max (pu)</th>
+              <th class="right">Svc Min/Max (pu)</th>
+              <th class="right">Δ Min pu</th>
+              <th class="right">Base Loss (kW)</th>
+              <th class="right">Svc Loss (kW)</th>
+              <th class="right">Δ Loss (kW)</th>
+              <th class="right">Svc Ver. (kWh / kvarh)</th>
+              <th class="right">HTTP p95 (ms)</th>
+              <th class="right">Settled ($)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range .Report.AlignedSteps}}
+            <tr>
+              <td class="mono">S{{.Step}}</td>
+              <td class="right mono">{{fmtFloat .MinPUA 4}} / {{fmtFloat .MaxPUA 4}}</td>
+              <td class="right mono">{{fmtFloat .MinPUB 4}} / {{fmtFloat .MaxPUB 4}}</td>
+              <td class="right mono">{{fmtSigned .DeltaMinPU 4}}</td>
+              <td class="right mono">{{fmtFloat .LossesKWA 2}}</td>
+              <td class="right mono">{{fmtFloat .LossesKWB 2}}</td>
+              <td class="right mono">{{fmtSigned .DeltaLossesKW 2}}</td>
+              <td class="right mono">{{fmtFloat .VerifiedKWhB 3}} / {{fmtFloat .VerifiedKVarhB 3}}</td>
+              <td class="right mono">{{fmtFloat .HTTPP95MsB 1}}</td>
+              <td class="right mono" style="font-weight:600;">${{fmtFloat .CreditUSDB 3}}</td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <script src="/ui/static/charts.js"></script>
+    <script>
+      (function () {
+        var rows = {{toJSON .Report.AlignedSteps}} || [];
+        var labels = rows.map(function (r) { return "S" + (r.step + 1); });
+        window.EGoTCharts.drawLineChart("chart-cmp-voltage", {
+          labels: labels,
+          decimals: 4,
+          refLines: [
+            { value: 0.95, color: "#d97706", label: "0.95 pu" },
+            { value: 1.05, color: "#dc2626", label: "1.05 pu" }
+          ],
+          series: [
+            { name: "Base Min pu", color: "#94a3b8", dashed: true, values: rows.map(function (r) { return r.min_pu_a; }) },
+            { name: "Svc Min pu", color: "#0d9488", values: rows.map(function (r) { return r.min_pu_b; }) },
+            { name: "Base Max pu", color: "#64748b", dashed: true, values: rows.map(function (r) { return r.max_pu_a; }) },
+            { name: "Svc Max pu", color: "#0284c7", values: rows.map(function (r) { return r.max_pu_b; }) }
+          ]
+        });
+        window.EGoTCharts.drawLineChart("chart-cmp-losses", {
+          labels: labels,
+          decimals: 2,
+          series: [
+            { name: "Baseline Losses (kW)", color: "#64748b", dashed: true, values: rows.map(function (r) { return r.losses_kw_a; }) },
+            { name: "Service Losses (kW)", color: "#0d9488", values: rows.map(function (r) { return r.losses_kw_b; }) }
+          ]
+        });
+      })();
+    </script>
+  {{else}}
+    <div class="panel">
+      <div class="panel-body">
+        <div class="notice">
+          Run a <strong>Baseline</strong> (<code>--scenario baseline</code>) and a <strong>Grid Service</strong> (e.g., <code>volt-var</code>, <code>eim</code>, or <code>day-ahead</code>) from <a href="/ui/scenarios">Scenario &amp; Run Control</a> to compare voltage, losses, compliance, and settled IEEE 2030.5 credits side-by-side.
+        </div>
+      </div>
+    </div>
+  {{end}}
+</div>
+{{end}}

@@ -1,0 +1,13 @@
+{
+  "id": "day_ahead_24h",
+  "label": "Energy Scheduling — 24-Hour Day-Ahead (24x1h)",
+  "description": "Hourly Day-Ahead FlowReservation energy scheduling across a 24-hour simulated clock window.",
+  "scenario": "day-ahead",
+  "feeder_dss": "model/IEEE13Nodeckt.dss",
+  "topology_path": "",
+  "step_seconds": 3600,
+  "steps": 24,
+  "workers": 5,
+  "mock_dss": false,
+  "reset_db": true
+}
