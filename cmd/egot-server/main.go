@@ -8,17 +8,20 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Tylores/egot/internal/egotserver"
 	"github.com/Tylores/egot/internal/registry"
 	"github.com/Tylores/egot/internal/store"
+	"github.com/Tylores/egot/internal/webui"
 )
 
 func main() {
 	cfg := egotserver.DefaultConfig()
-	flag.StringVar(&cfg.Addr, "addr", cfg.Addr, "HTTPS listen address (host:port)")
+	flag.StringVar(&cfg.Addr, "addr", cfg.Addr, "HTTPS mTLS IEEE 2030.5 listen address (host:port)")
+	flag.StringVar(&cfg.UIAddr, "ui-addr", cfg.UIAddr, "Localhost HTTP listen address for Workbench Web UI (empty disables UI)")
 	flag.StringVar(&cfg.DBPath, "db", cfg.DBPath, "Path to unified SQLite database")
 	flag.StringVar(&cfg.SSLDir, "ssl", cfg.SSLDir, "Directory containing ca.crt and client certs")
 	flag.StringVar(&cfg.CertFile, "cert", "", "Path to server TLS certificate (defaults to <ssl>/server.crt)")
@@ -59,7 +62,27 @@ func main() {
 		log.Fatalf("seed default tariff: %v", err)
 	}
 
-	srv, err := egotserver.NewHTTPServer(cfg.Addr, cfg.SSLDir, mux)
+	var handler http.Handler = mux
+	var wb *webui.Workbench
+	var uiSrv *http.Server
+
+	if uiAddr := strings.TrimSpace(cfg.UIAddr); uiAddr != "" {
+		var err error
+		wb, err = webui.New(webui.Options{
+			SSLDir:   cfg.SSLDir,
+			MTLSAddr: cfg.Addr,
+			UIAddr:   uiAddr,
+			Operator: opSvc,
+			Registry: reg,
+		})
+		if err != nil {
+			log.Fatalf("init workbench webui: %v", err)
+		}
+		handler = wb.Traffic.Middleware(mux)
+		uiSrv = wb.NewHTTPServer()
+	}
+
+	srv, err := egotserver.NewHTTPServer(cfg.Addr, cfg.SSLDir, handler)
 	if err != nil {
 		log.Fatalf("init mTLS server: %v", err)
 	}
@@ -70,16 +93,33 @@ func main() {
 	go func() {
 		log.Printf("Starting unified egot-server (mTLS) on https://%s (db=%s)", cfg.Addr, cfg.DBPath)
 		if err := srv.ListenAndServeTLS(cfg.CertFile, cfg.KeyFile); err != nil && err != http.ErrServerClosed {
-			log.Fatalf("egot-server failed: %v", err)
+			log.Fatalf("egot-server mTLS listener failed: %v", err)
 		}
 	}()
 
+	if uiSrv != nil {
+		go func() {
+			log.Printf("Starting EGoT Workbench Web UI (HTTP) on http://%s/ui/", cfg.UIAddr)
+			if err := uiSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("egot-server UI listener failed: %v", err)
+			}
+		}()
+	}
+
 	<-sigChan
 	log.Println("Shutting down egot-server...")
+	if wb != nil {
+		wb.Runs.StopRun()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if uiSrv != nil {
+		if err := uiSrv.Shutdown(ctx); err != nil {
+			log.Printf("UI server shutdown error: %v", err)
+		}
+	}
 	if err := srv.Shutdown(ctx); err != nil {
-		log.Printf("egot-server shutdown error: %v", err)
+		log.Printf("mTLS server shutdown error: %v", err)
 	}
 	log.Println("egot-server stopped cleanly.")
 }

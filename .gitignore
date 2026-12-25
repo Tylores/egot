@@ -30,7 +30,10 @@ logs/
 *.db-wal
 *.db-shm
 
-# Python & simulation runtime artifacts
+# Python, SMART-DS feeder downloads & simulation runtime artifacts
 __pycache__/
 *.py[cod]
+feeders/
 data/runs/
+data/scenarios/
+data/topologies/

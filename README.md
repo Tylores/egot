@@ -36,20 +36,73 @@ All active IEEE 2030.5 function sets and the operator scheduler/settlement engin
    ```
    `scripts/gen-ssl.sh` issues `ssl/server.crt` with SANs `DNS:egot.internal.com,DNS:localhost,IP:127.0.0.1` so Python clients connecting to `https://localhost:8443` verify the server certificate cleanly.
 
-2. **Build and run `egot-server`:**
+2. **Build and run `egot-server` (mTLS protocol + embedded Workbench Web UI):**
    ```shell
    make build-server
    make run-server
-   # Optional overrides:
-   # make run-server EGOT_ADDR=localhost:8443 EGOT_DB=data/egot.db EGOT_SSL=./ssl
+   # Starts:
+   #   mTLS IEEE 2030.5 server:  https://localhost:8443
+   #   Local HTTP Workbench UI:  http://127.0.0.1:8080/ui/
+   #
+   # Optional overrides (pass EGOT_UI_ADDR="" or -ui-addr "" to disable the UI):
+   # make run-server EGOT_ADDR=localhost:8443 EGOT_UI_ADDR=127.0.0.1:8080 EGOT_DB=data/egot.db EGOT_SSL=./ssl
    ```
 
 3. **Run tests:**
    ```shell
    go vet ./...
    go test -race ./...
+   python3 -m py_compile scripts/egot_sim.py scripts/export_feeder_graph.py scripts/gen_topology.py scripts/test_egot_sim_live.py
    python3 -m unittest -v scripts/test_egot_sim_live.py
    ```
+
+## Embedded Workbench Web UI (`internal/webui`)
+
+`egot-server` embeds a zero-build Go `html/template` + vendored HTMX + HTML5 `<canvas>` workbench on `-ui-addr` (default `127.0.0.1:8080`), strictly separated from the mTLS-only IEEE 2030.5 listener on `-addr` (`localhost:8443`):
+
+- **`/ui/feeders` — Network & Feeder Manager:**
+  - Select local feeders (`model/IEEE13Nodeckt.dss` or downloaded `feeders/**/Master.dss`), overlay solved per-unit (`pu`) bus voltages from any saved run, pan/zoom an HTML5 `<canvas>` topology graph (1,000–5,000+ SMART-DS buses with spatial hit-testing and primary/secondary filtering), and click any bus to place or move a DER before running.
+  - Browse `s3://oedi-data-lake/SMART-DS/v1.0/` over unsigned HTTPS (`2016/`, `2017/`, `2018/` → region → subregion → `scenarios/base_timeseries/opendss/` → feeder), read the cached `SMART-DS/v1.0/User_Guide/Readme.md` model selection guide, and download individual feeder prefixes (+ required parent `Master.dss`, `Buscoords.dss`, `LoadShapes.dss`) into gitignored `feeders/<region>/<subregion>/<feeder>/`.
+- **`/ui/ders` — DER Fleet & Schedules:**
+  - Edit the active DER topology JSON (`bus`, `kv` defaulting to `0.24`, `phases`, `der_type`, `rated_kw`/`rated_kvar`, custom `[[v_pu, q_pu], ...]` Volt-Var curves, and `FlowReservation` schedule windows), or mint client certs and sync canonical `LFDI` / 12-digit §6.3.3 `SFDI` identities directly into the SQLite `authorized_devices` registry.
+- **`/ui/scenarios` — Scenario Builder & Run Controls:**
+  - Launch or stop managed runs (`baseline`, `volt-var`, `eim`, `day-ahead`, `reserve`, `blackstart`) with seeded presets (`config/scenarios/*.json`), `--mock-dss` toggle, **pre-run clean-slate DB reset** (clears operational `kv`, resets `SimClock`, preserves `authorized_devices`, and re-seeds `TariffProfile`), and live SSE step/log streaming into `data/runs/<runID>/`.
+- **`/ui/traffic` — Protocol Traffic & Latency Inspector:**
+  - Bounded 2,000-entry ring buffer capturing **metadata and allowlisted HTTP headers only** (timestamp, method, path, status, latency `ms`, wire byte counts, peer `LFDI`/`SFDI`, inferred ESI phase, and `Content-Type`/`Accept`/`Location`/`User-Agent` — XML/JSON bodies are never buffered or logged).
+- **`/ui/runs` & `/ui/runs/{runID}` — Measurements, Verification & Settlement:**
+  - Time-series voltage envelope, feeder losses, scheduled vs. `MUP`-verified `kWh`/`kvarh`, per-DER compliance & `TariffProfile` → `Bill` → `PPY` credit ledger, and CSV/JSON exports.
+- **`/ui/compare` — Baseline vs. Grid Service Comparison:**
+  - Side-by-side KPI deltas (voltage envelope & ANSI `[0.95, 1.05]` excursion steps, peak/mean loss reduction `kW`/`%`, compliance ratio, HTTP p95 latency, settled USD credits), overlaid charts, and aligned step-by-step CSV diff export.
+
+### End-to-End Workbench Workflow (SMART-DS Feeder + Baseline vs. Service Pair)
+
+1. **Start `egot-server` with the Workbench UI:**
+   ```shell
+   make ssl-refresh && make ssl-clients N=5
+   ./bin/egot-server -addr localhost:8443 -ui-addr 127.0.0.1:8080 -db data/egot.db -ssl ./ssl
+   ```
+   Open `http://127.0.0.1:8080/ui/` locally.
+
+2. **Browse & Download a SMART-DS Feeder (Optional):**
+   - Navigate to **Network & Feeders** (`/ui/feeders`) → click **Model Selection Guide (Readme.md)** or **Browse OEDI S3**.
+   - Drill down (e.g., `2018/` → `AUS/` → `P1R/` → `scenarios/` → `base_timeseries/` → `opendss/` → `p1rhs0_1247/` → `p1rhs0_1247--p1rdt5663/`) and click **Download Feeder**.
+   - Once completed, select the feeder in the top dropdown, filter to **Secondary Only (≤ 0.65 kV)** on the Canvas, and click buses to assign DERs at `0.24 kV`.
+
+3. **Run a Baseline + Grid Service Pair (UI or CLI):**
+   - **In the UI (`/ui/scenarios`):** Click the **Baseline (Zero DER Dispatch, 12x5m)** preset → ensure **Clean-slate DB reset before run** is checked → click **Start Live mTLS Run**. After completion, select **Voltage Management — Closed-Loop Volt-Var (12x5m)** (or **EIM**) and click **Start Live mTLS Run**.
+   - **Or via CLI into distinct run folders:**
+     ```shell
+     python3 scripts/egot_sim.py --mode live --dss model/IEEE13Nodeckt.dss \
+       --server https://localhost:8443 --ca ssl/ca.crt --topology config/der_topology.json \
+       --scenario baseline --step-seconds 300 --steps 12 --workers 5 --out-dir data/runs/manual-baseline
+
+     python3 scripts/egot_sim.py --mode live --dss model/IEEE13Nodeckt.dss \
+       --server https://localhost:8443 --ca ssl/ca.crt --topology config/der_topology.json \
+       --scenario volt-var --step-seconds 300 --steps 12 --workers 5 --out-dir data/runs/manual-volt-var
+     ```
+
+4. **Compare Baseline vs. Grid Service:**
+   - Open **Baseline Comparison** (`/ui/compare`), select Run A (`baseline`) and Run B (`volt-var`), inspect voltage excursion and feeder loss reductions alongside settled `Bill`/`PPY` credits, and click **Export Aligned Diff CSV**.
 
 ### Host Entry (Optional)
 
@@ -80,7 +133,7 @@ The 6 GMLC common grid services are documented across all 5 ESI phases in `lifec
 
 ## OpenDSS Live Co-Simulation (`scripts/egot_sim.py`)
 
-`scripts/egot_sim.py` couples OpenDSS (`model/IEEE13Nodeckt.dss` or any OEDISI / SMART-DS circuit) to `egot-server` over live, concurrent, per-DER mTLS across all 5 ESI lifecycle phases (`Registration → Scheduling → Operation → Verify → Settlement`).
+`scripts/egot_sim.py` couples OpenDSS (`model/IEEE13Nodeckt.dss` or any OEDISI / SMART-DS circuit) to `egot-server` over live, concurrent, per-DER mTLS across all 5 ESI lifecycle phases (`Registration → Scheduling → Operation → Verify → Settlement`), plus `--scenario baseline` for zero-dispatch reference runs (`scripts/export_feeder_graph.py` extracts feeder buses, coordinates, secondary flags, branches, and solved `pu` voltages to JSON).
 
 ### 1. Generate Client Certs and Feeder-Agnostic Topology JSON
 

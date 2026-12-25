@@ -7,9 +7,10 @@
 .PHONY: cleanup-services cleanup-services-dry-run cleanup-services-list
 
 BIN_DIR := ./bin
-EGOT_ADDR ?= localhost:8443
-EGOT_DB   ?= data/egot.db
-EGOT_SSL  ?= ./ssl
+EGOT_ADDR    ?= localhost:8443
+EGOT_UI_ADDR ?= 127.0.0.1:8080
+EGOT_DB      ?= data/egot.db
+EGOT_SSL     ?= ./ssl
 
 # ─── Build Targets ────────────────────────────────────────────────────────────
 
@@ -19,9 +20,9 @@ build-server:
 	@mkdir -p $(BIN_DIR)
 	@go build -o $(BIN_DIR)/egot-server ./cmd/egot-server
 
-# Build and run the unified egot-server (direct mTLS, single SQLite DB)
+# Build and run the unified egot-server (direct mTLS + localhost Workbench UI)
 run-server: build-server
-	@$(BIN_DIR)/egot-server -addr $(EGOT_ADDR) -db $(EGOT_DB) -ssl $(EGOT_SSL)
+	@$(BIN_DIR)/egot-server -addr $(EGOT_ADDR) -ui-addr "$(EGOT_UI_ADDR)" -db $(EGOT_DB) -ssl $(EGOT_SSL)
 
 build-FlowReservation:
 	@echo "Building FlowReservation..."
