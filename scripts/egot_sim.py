@@ -1,143 +1,1766 @@
-import opendssdirect as dss
-import pandas as pd
-import matplotlib.pyplot as plt
-import os
+#!/usr/bin/env python3
+"""EGoT OpenDSS Co-Simulation Driver (Offline CSV & Live Concurrent mTLS).
+
+Couples OpenDSS (``model/IEEE13Nodeckt.dss`` or OEDISI / SMART-DS feeders) to
+the unified IEEE 2030.5 mTLS server (``cmd/egot-server``) across all 5 ESI
+lifecycle phases:
+
+    Registration -> Scheduling -> Operation -> Verify -> Settlement
+
+Sign-Convention Table (IEEE 2030.5 MUP <-> internal/operator <-> OpenDSS)
+========================================================================
+IEEE 2030.5 uses IEC 61968-9 FlowDirectionType in the Generator/Producer frame:
+
+  Service Mode       | IEEE 2030.5 MUP (ReadingType + Reading)         | internal/operator | OpenDSS Generator
+  -------------------+-------------------------------------------------+-------------------+--------------------
+  Generation/Inject  | FlowDirection=19 (Reverse), value >= 0, Uom=72  | +kW / +kWh        | Generator.kW > 0
+  Load/Charge/Absorb | FlowDirection=1  (Forward), value >= 0, Uom=72  | -kW / -kWh        | Generator.kW < 0
+  Net (Signed)       | FlowDirection=4  (Net = |Fwd| - |Rev|)          | -value            | -value
+  Reactive Inject    | FlowDirection=19 (Reverse), value >= 0, Uom=73  | +kvar / +kvarh    | Generator.kvar > 0
+  Reactive Absorb    | FlowDirection=1  (Forward), value >= 0, Uom=73  | -kvar / -kvarh    | Generator.kvar < 0
+  Bus Voltage        | FlowDirection=0  (N/A),     value = V,  Uom=29  | Ignored for kWh   | AllBusMagPu * kV * 1e3
+
+Scope Notes
+===========
+- Volt-Var (``CurveType=11``) runs closed-loop in OpenDSS: read bus voltage pu
+  from ``AllBusMagPu``, evaluate piecewise-linear curve locally in Python,
+  apply ``Generator.<dev>.kvar``, solve single-threaded, and post ``MUP``.
+- Frequency Response (``CurveType=14``) is intentionally out of scope for
+  transient simulation (no ParaEMT or synthetic frequency sweeps); ``CurveType=14``
+  remains readable/configurable via IEEE 2030.5 ``DER``/``DERCurve`` routes only.
+- Default DER base voltage is ``0.24 kV`` (secondary), overridable per DER in
+  the topology JSON. On primary-only feeders like ``IEEE13Nodeckt.dss`` where
+  bus ``671`` is 4.16 kV L-L (2.4 kV L-N), either attach DERs to secondary
+  buses behind a service transformer (OEDISI / SMART-DS) or explicitly set
+  ``kv`` per DER in the topology JSON; this script never silently overrides
+  ``0.24`` to ``2.4``.
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import csv
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import json
 import logging
+import math
+import os
+import sys
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
+import xml.etree.ElementTree as ET
 
-# Configure logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
-logger = logging.getLogger(__name__)
+# Allow sibling import of gen_topology helpers regardless of CWD.
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+from gen_topology import derive_ids_from_cert  # noqa: E402
+
+try:
+    import requests
+    from requests.adapters import HTTPAdapter
+
+    _HAS_REQUESTS = True
+except ImportError:  # pragma: no cover - fallback uses urllib3
+    requests = None  # type: ignore[assignment]
+    HTTPAdapter = None  # type: ignore[assignment]
+    _HAS_REQUESTS = False
+
+try:
+    import urllib3
+    from urllib3.util import Timeout as Urllib3Timeout
+
+    _HAS_URLLIB3 = True
+except ImportError:  # pragma: no cover
+    urllib3 = None  # type: ignore[assignment]
+    Urllib3Timeout = None  # type: ignore[assignment]
+    _HAS_URLLIB3 = False
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s",
+)
+logger = logging.getLogger("egot_sim")
+
+SEP_CONTENT_TYPE = "application/sep+xml"
+
+# IEEE 2030.5 FlowDirectionType & UomType constants (matching internal/operator/settlement.go)
+FLOW_DIRECTION_NA = 0
+FLOW_DIRECTION_FORWARD = 1  # Grid -> premises (load / absorption)
+FLOW_DIRECTION_NET = 4      # |Forward| - |Reverse|
+FLOW_DIRECTION_REVERSE = 19 # DER -> grid (generation / injection)
+
+UOM_VOLTAGE_V = 29
+UOM_REAL_POWER_W = 38
+UOM_REACTIVE_POWER_VAR = 63
+UOM_REAL_ENERGY_WH = 72
+UOM_REACTIVE_ENERGY_VARH = 73
+
+# Default IEEE 1547 Category B Volt-Var curve (% Vnom -> % Qmax) fallback
+DEFAULT_VOLT_VAR_POINTS: List[Tuple[float, float]] = [
+    (92.0, 44.0),
+    (98.0, 0.0),
+    (102.0, 0.0),
+    (108.0, -44.0),
+]
+
+
+# ---------------------------------------------------------------------------
+# Topology Schema & Loading
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DERConfig:
+    der_id: str
+    bus: str
+    kv: float
+    phases: int
+    cert: str
+    key: str
+    lfdi: str
+    sfdi: str
+    rated_kw: float = 10.0
+    rated_kvar: float = 5.0
+
+    @property
+    def sfdi_numeric(self) -> str:
+        """Numeric SFDI string matching Go's fmt.Sprintf('%d', sfdi) route IDs."""
+        return str(int(self.sfdi))
+
+
+@dataclass
+class TopologyConfig:
+    feeder: str
+    default_kv: float
+    node_capacities: Dict[str, float]
+    ders: Dict[str, DERConfig]
+
+    def to_operator_feeder_topology(self) -> Dict[str, Any]:
+        """Build JSON payload matching internal/operator.FeederTopology."""
+        capacities = [
+            {"NodeID": node, "CapacityKW": float(cap)}
+            for node, cap in sorted(self.node_capacities.items())
+        ]
+        # Ensure every bus referenced by a DER has a capacity entry.
+        known_nodes = set(self.node_capacities.keys())
+        for der in self.ders.values():
+            if der.bus not in known_nodes:
+                capacities.append({"NodeID": der.bus, "CapacityKW": 50.0})
+                known_nodes.add(der.bus)
+
+        mappings = [
+            {"DeviceLFDI": der.lfdi, "NodeID": der.bus}
+            for der in self.ders.values()
+        ]
+        return {"Capacities": capacities, "Mappings": mappings}
+
+
+def _resolve_path(path: str, topo_dir: str) -> str:
+    if os.path.isabs(path) or os.path.exists(path):
+        return os.path.abspath(path)
+    candidate = os.path.join(topo_dir, path)
+    if os.path.exists(candidate):
+        return os.path.abspath(candidate)
+    return os.path.abspath(path)
+
+
+def load_topology(topology_path: str) -> TopologyConfig:
+    """Load feeder-agnostic DER topology JSON (see config/der_topology.example.json)."""
+    abs_path = os.path.abspath(topology_path)
+    topo_dir = os.path.dirname(abs_path)
+    with open(abs_path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
+
+    feeder = str(raw.get("feeder", "unknown-feeder"))
+    default_kv = float(raw.get("default_kv", 0.24))
+    node_capacities = {
+        str(k): float(v) for k, v in raw.get("node_capacities", {}).items()
+    }
+
+    raw_ders = raw.get("ders", {})
+    if not isinstance(raw_ders, dict) or not raw_ders:
+        raise ValueError(f"Topology file {topology_path} contains no 'ders' entries")
+
+    ders: Dict[str, DERConfig] = {}
+    for der_id, cfg in raw_ders.items():
+        if "bus" not in cfg or not str(cfg["bus"]).strip():
+            raise ValueError(f"DER {der_id} in {topology_path} is missing required 'bus'")
+        cert_path = _resolve_path(str(cfg["cert"]), topo_dir)
+        key_path = _resolve_path(str(cfg["key"]), topo_dir)
+        lfdi = str(cfg.get("lfdi", "")).strip().upper()
+        sfdi = str(cfg.get("sfdi", "")).strip()
+        if not lfdi or not sfdi:
+            derived_lfdi, derived_sfdi = derive_ids_from_cert(cert_path)
+            lfdi = lfdi or derived_lfdi
+            sfdi = sfdi or derived_sfdi
+
+        # Respect default_kv (0.24 kV secondary) unless explicitly overridden per DER.
+        kv = float(cfg.get("kv", default_kv))
+        ders[der_id] = DERConfig(
+            der_id=str(der_id),
+            bus=str(cfg["bus"]).strip(),
+            kv=kv,
+            phases=int(cfg.get("phases", 1)),
+            cert=cert_path,
+            key=key_path,
+            lfdi=lfdi,
+            sfdi=sfdi,
+            rated_kw=float(cfg.get("rated_kw", 10.0)),
+            rated_kvar=float(cfg.get("rated_kvar", 5.0)),
+        )
+
+    return TopologyConfig(
+        feeder=feeder,
+        default_kv=default_kv,
+        node_capacities=node_capacities,
+        ders=ders,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Latency Tracking & Persistent Per-DER mTLS HTTP Session
+# ---------------------------------------------------------------------------
+
+
+class LatencyTracker:
+    """Thread-safe HTTP status count and latency percentile tracker."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._latencies_ms: List[float] = []
+        self._status_counts: Dict[str, int] = {}
+        self._errors: int = 0
+
+    def record(self, status_code: Optional[int], latency_ms: float) -> None:
+        with self._lock:
+            self._latencies_ms.append(latency_ms)
+            if status_code is None:
+                self._errors += 1
+                self._status_counts["ERR"] = self._status_counts.get("ERR", 0) + 1
+            else:
+                key = str(status_code)
+                self._status_counts[key] = self._status_counts.get(key, 0) + 1
+                if status_code >= 400:
+                    self._errors += 1
+
+    def snapshot_and_reset(self) -> Dict[str, Any]:
+        with self._lock:
+            lats = list(self._latencies_ms)
+            counts = dict(self._status_counts)
+            errs = self._errors
+            self._latencies_ms.clear()
+            self._status_counts.clear()
+            self._errors = 0
+        return self._summarize(lats, counts, errs)
+
+    @staticmethod
+    def _percentile(sorted_vals: List[float], pct: float) -> float:
+        if not sorted_vals:
+            return 0.0
+        idx = int(math.ceil((pct / 100.0) * len(sorted_vals))) - 1
+        idx = max(0, min(idx, len(sorted_vals) - 1))
+        return round(sorted_vals[idx], 3)
+
+    @classmethod
+    def _summarize(
+        cls,
+        lats: List[float],
+        counts: Dict[str, int],
+        errs: int,
+    ) -> Dict[str, Any]:
+        ordered = sorted(lats)
+        return {
+            "requests": len(ordered),
+            "errors": errs,
+            "status_counts": counts,
+            "p50_ms": cls._percentile(ordered, 50.0),
+            "p95_ms": cls._percentile(ordered, 95.0),
+            "max_ms": round(ordered[-1], 3) if ordered else 0.0,
+        }
+
+
+@dataclass
+class HTTPResult:
+    status_code: int
+    headers: Dict[str, str]
+    content: bytes
+
+    @property
+    def text(self) -> str:
+        return self.content.decode("utf-8", errors="replace")
+
+    def json(self) -> Any:
+        return json.loads(self.text)
+
+
+class MTLSSession:
+    """Persistent per-DER mTLS HTTP client.
+
+    Uses ``requests.Session()`` with ``session.cert = (cert, key)`` and
+    ``session.verify = ca`` when ``requests`` is installed; falls back cleanly
+    to ``urllib3.PoolManager`` with equivalent persistent TLS 1.2+ mTLS
+    keep-alive pooling when ``requests`` is unavailable.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        cert_path: str,
+        key_path: str,
+        ca_path: str,
+        timeout: float = 10.0,
+        retries: int = 2,
+        tracker: Optional[LatencyTracker] = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.cert_path = cert_path
+        self.key_path = key_path
+        self.ca_path = ca_path
+        self.timeout = timeout
+        self.retries = max(0, retries)
+        self.tracker = tracker
+
+        if _HAS_REQUESTS:
+            self._backend = "requests"
+            sess = requests.Session()
+            sess.cert = (cert_path, key_path)
+            sess.verify = ca_path
+            adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4)
+            sess.mount("https://", adapter)
+            self._session = sess
+            self._pool = None
+        elif _HAS_URLLIB3:
+            self._backend = "urllib3"
+            self._session = None
+            self._pool = urllib3.PoolManager(
+                num_pools=4,
+                maxsize=4,
+                cert_file=cert_path,
+                key_file=key_path,
+                ca_certs=ca_path,
+                cert_reqs="CERT_REQUIRED",
+            )
+        else:  # pragma: no cover
+            raise RuntimeError("Neither 'requests' nor 'urllib3' is installed")
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: Optional[bytes | str] = None,
+        headers: Optional[Dict[str, str]] = None,
+    ) -> HTTPResult:
+        url = path if path.startswith("https://") else f"{self.base_url}{path}"
+        req_headers = dict(headers or {})
+        payload = body.encode("utf-8") if isinstance(body, str) else body
+
+        last_exc: Optional[Exception] = None
+        for attempt in range(self.retries + 1):
+            t0 = time.perf_counter()
+            try:
+                if self._backend == "requests":
+                    resp = self._session.request(
+                        method=method,
+                        url=url,
+                        data=payload,
+                        headers=req_headers,
+                        timeout=self.timeout,
+                    )
+                    res = HTTPResult(
+                        status_code=resp.status_code,
+                        headers={k.lower(): v for k, v in resp.headers.items()},
+                        content=resp.content,
+                    )
+                else:
+                    resp = self._pool.request(
+                        method=method,
+                        url=url,
+                        body=payload,
+                        headers=req_headers,
+                        timeout=Urllib3Timeout(connect=self.timeout, read=self.timeout),
+                        retries=False,
+                    )
+                    res = HTTPResult(
+                        status_code=int(resp.status),
+                        headers={k.lower(): v for k, v in resp.headers.items()},
+                        content=bytes(resp.data),
+                    )
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                if self.tracker is not None:
+                    self.tracker.record(res.status_code, elapsed_ms)
+
+                if res.status_code in (502, 503, 504) and attempt < self.retries:
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                return res
+            except Exception as exc:  # noqa: BLE001
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                if self.tracker is not None:
+                    self.tracker.record(None, elapsed_ms)
+                last_exc = exc
+                if attempt < self.retries:
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                raise
+
+        raise RuntimeError(f"HTTP {method} {url} failed: {last_exc}")
+
+    def get(self, path: str, headers: Optional[Dict[str, str]] = None) -> HTTPResult:
+        return self.request("GET", path, headers=headers)
+
+    def post_xml(self, path: str, xml_body: str) -> HTTPResult:
+        return self.request(
+            "POST",
+            path,
+            body=xml_body,
+            headers={"Content-Type": SEP_CONTENT_TYPE},
+        )
+
+    def post_json(self, path: str, payload: Dict[str, Any]) -> HTTPResult:
+        return self.request(
+            "POST",
+            path,
+            body=json.dumps(payload),
+            headers={"Content-Type": "application/json"},
+        )
+
+    def close(self) -> None:
+        if self._session is not None:
+            self._session.close()
+        if self._pool is not None:
+            self._pool.clear()
+
+
+# ---------------------------------------------------------------------------
+# IEEE 2030.5 XML Builders & Parsers
+# ---------------------------------------------------------------------------
+
+
+def _local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _find_child_text(elem: ET.Element, name: str) -> Optional[str]:
+    for child in elem.iter():
+        if _local_tag(child.tag) == name and child.text is not None:
+            return child.text.strip()
+    return None
+
+
+def encode_active_power(power_kw: float) -> Tuple[int, int]:
+    """Encode signed kW into IEEE 2030.5 ActivePower (int16 value, multiplier).
+
+    Uses multiplier=0 (Watts) for |kW| <= 32.0, multiplier=1 (10 W) up to
+    320 kW, and multiplier=3 (kW) beyond that so int16 never overflows.
+    """
+    watts = power_kw * 1000.0
+    if abs(watts) <= 32000.0:
+        return int(round(watts)), 0
+    if abs(watts) <= 320000.0:
+        return int(round(watts / 10.0)), 1
+    return int(round(power_kw)), 3
+
+
+def build_end_device_xml(der: DERConfig) -> str:
+    return (
+        "<EndDevice>"
+        f"<lFDI>{der.lfdi}</lFDI>"
+        f"<sFDI>{der.sfdi_numeric}</sFDI>"
+        "<enabled>true</enabled>"
+        "</EndDevice>"
+    )
+
+
+def build_registration_xml(pin: int = 111115) -> str:
+    return f"<Registration><pIN>{pin}</pIN></Registration>"
+
+
+def build_load_shed_availability_xml(rated_kw: float, duration_s: int) -> str:
+    val, mult = encode_active_power(abs(rated_kw))
+    return (
+        "<LoadShedAvailability>"
+        f"<availabilityDuration>{int(duration_s)}</availabilityDuration>"
+        "<sheddablePower>"
+        f"<multiplier>{mult}</multiplier>"
+        f"<value>{val}</value>"
+        "</sheddablePower>"
+        "</LoadShedAvailability>"
+    )
+
+
+def build_mup_xml(mup_id: str, der: DERConfig) -> str:
+    return (
+        "<MirrorUsagePoint>"
+        f"<mRID>{mup_id}</mRID>"
+        f"<description>{der.der_id} ({der.bus})</description>"
+        f"<deviceLFDI>{der.lfdi}</deviceLFDI>"
+        "</MirrorUsagePoint>"
+    )
+
+
+def normalize_frq_duration(step_seconds: int) -> int:
+    """Return a valid IEEE 2030.5 FlowReservation duration (300, 900, or hourly)."""
+    if step_seconds in (300, 900):
+        return step_seconds
+    if step_seconds >= 3600 and step_seconds % 3600 == 0:
+        return step_seconds
+    if step_seconds < 600:
+        return 300
+    if step_seconds < 1800:
+        return 900
+    return int(math.ceil(step_seconds / 3600.0)) * 3600
+
+
+def build_frq_xml(
+    mrid: str,
+    start_epoch: int,
+    duration_s: int,
+    power_kw: float,
+) -> str:
+    val, mult = encode_active_power(power_kw)
+    energy_wh = int(round(power_kw * 1000.0 * (duration_s / 3600.0)))
+    return (
+        "<FlowReservationRequest>"
+        f"<mRID>{mrid}</mRID>"
+        f"<creationTime>{int(start_epoch)}</creationTime>"
+        f"<durationRequested>{int(duration_s)}</durationRequested>"
+        "<energyRequested>"
+        "<multiplier>0</multiplier>"
+        f"<value>{energy_wh}</value>"
+        "</energyRequested>"
+        "<intervalRequested>"
+        f"<duration>{int(duration_s)}</duration>"
+        f"<start>{int(start_epoch)}</start>"
+        "</intervalRequested>"
+        "<powerRequested>"
+        f"<multiplier>{mult}</multiplier>"
+        f"<value>{val}</value>"
+        "</powerRequested>"
+        "</FlowReservationRequest>"
+    )
+
+
+def build_mup_readings_xml(
+    step_epoch: int,
+    step_seconds: int,
+    actual_kw: float,
+    actual_kvar: float,
+    bus_v_pu: float,
+    base_kv: float,
+) -> str:
+    """Build MirrorMeterReadingList XML with explicit FlowDirection and Uom.
+
+    Sign-convention mapping:
+      - actual_kw >= 0 (injection): FlowDirection=19 (Reverse), Wh = round(|Wh|)
+      - actual_kw <  0 (load):      FlowDirection=1  (Forward), Wh = round(|Wh|)
+      - actual_kvar >= 0 (inject):  FlowDirection=19 (Reverse), varh = round(|varh|)
+      - actual_kvar <  0 (absorb):  FlowDirection=1  (Forward), varh = round(|varh|)
+      - bus voltage (V):            FlowDirection=0  (N/A),     Uom=29
+    """
+    dt_hours = step_seconds / 3600.0
+    wh_dir = FLOW_DIRECTION_REVERSE if actual_kw >= 0 else FLOW_DIRECTION_FORWARD
+    wh_val = int(round(abs(actual_kw * 1000.0 * dt_hours)))
+
+    varh_dir = FLOW_DIRECTION_REVERSE if actual_kvar >= 0 else FLOW_DIRECTION_FORWARD
+    varh_val = int(round(abs(actual_kvar * 1000.0 * dt_hours)))
+
+    volts = int(round(bus_v_pu * base_kv * 1000.0))
+
+    return (
+        "<MirrorMeterReadingList>"
+        "<MirrorMeterReading>"
+        "<Reading>"
+        f"<timePeriod><duration>{int(step_seconds)}</duration><start>{int(step_epoch)}</start></timePeriod>"
+        f"<value>{wh_val}</value>"
+        "</Reading>"
+        "<ReadingType>"
+        f"<flowDirection>{wh_dir}</flowDirection>"
+        "<powerOfTenMultiplier>0</powerOfTenMultiplier>"
+        f"<uom>{UOM_REAL_ENERGY_WH}</uom>"
+        "</ReadingType>"
+        "</MirrorMeterReading>"
+        "<MirrorMeterReading>"
+        "<Reading>"
+        f"<timePeriod><duration>{int(step_seconds)}</duration><start>{int(step_epoch)}</start></timePeriod>"
+        f"<value>{varh_val}</value>"
+        "</Reading>"
+        "<ReadingType>"
+        f"<flowDirection>{varh_dir}</flowDirection>"
+        "<powerOfTenMultiplier>0</powerOfTenMultiplier>"
+        f"<uom>{UOM_REACTIVE_ENERGY_VARH}</uom>"
+        "</ReadingType>"
+        "</MirrorMeterReading>"
+        "<MirrorMeterReading>"
+        "<Reading>"
+        f"<timePeriod><duration>{int(step_seconds)}</duration><start>{int(step_epoch)}</start></timePeriod>"
+        f"<value>{volts}</value>"
+        "</Reading>"
+        "<ReadingType>"
+        f"<flowDirection>{FLOW_DIRECTION_NA}</flowDirection>"
+        "<powerOfTenMultiplier>0</powerOfTenMultiplier>"
+        f"<uom>{UOM_VOLTAGE_V}</uom>"
+        "</ReadingType>"
+        "</MirrorMeterReading>"
+        "</MirrorMeterReadingList>"
+    )
+
+
+def build_response_xml(lfdi: str, subject_mrid: str, status: int = 3) -> str:
+    return (
+        "<Response>"
+        f"<endDeviceLFDI>{lfdi}</endDeviceLFDI>"
+        f"<status>{int(status)}</status>"
+        f"<subject>{subject_mrid}</subject>"
+        "</Response>"
+    )
+
+
+def parse_time_xml(xml_text: str) -> Optional[int]:
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    val = _find_child_text(root, "currentTime")
+    return int(val) if val is not None else None
+
+
+def parse_volt_var_curve_xml(xml_text: str) -> List[Tuple[float, float]]:
+    """Extract CurveType=11 (Volt-Var) points from a DERCurveList XML payload."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return list(DEFAULT_VOLT_VAR_POINTS)
+
+    for elem in root.iter():
+        if _local_tag(elem.tag) != "DERCurve":
+            continue
+        ct_text = _find_child_text(elem, "curveType")
+        if ct_text is None or int(ct_text) != 11:
+            continue
+        x_mult = int(_find_child_text(elem, "xMultiplier") or "0")
+        y_mult = int(_find_child_text(elem, "yMultiplier") or "0")
+        x_scale = 10.0 ** x_mult
+        y_scale = 10.0 ** y_mult
+
+        pts: List[Tuple[float, float]] = []
+        for child in elem:
+            if _local_tag(child.tag) == "CurveData":
+                xv = _find_child_text(child, "xvalue")
+                yv = _find_child_text(child, "yvalue")
+                if xv is not None and yv is not None:
+                    pts.append((float(xv) * x_scale, float(yv) * y_scale))
+        if pts:
+            pts.sort(key=lambda p: p[0])
+            return pts
+
+    return list(DEFAULT_VOLT_VAR_POINTS)
+
+
+def eval_volt_var_curve(
+    v_pu: float,
+    curve_points: List[Tuple[float, float]],
+    rated_kvar: float,
+) -> float:
+    """Evaluate IEEE 2030.5 Volt-Var curve (CurveType=11) locally.
+
+    ``curve_points`` are ``(x_pct_vnom, y_pct_qmax)`` pairs sorted by X.
+    Returns signed reactive power in ``kvar`` (+ = capacitive injection,
+    - = inductive absorption), clamped outside the curve endpoints.
+    """
+    pts = sorted(curve_points or DEFAULT_VOLT_VAR_POINTS, key=lambda p: p[0])
+    v_pct = v_pu * 100.0
+    if v_pct <= pts[0][0]:
+        y_pct = pts[0][1]
+    elif v_pct >= pts[-1][0]:
+        y_pct = pts[-1][1]
+    else:
+        y_pct = 0.0
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            if x0 <= v_pct <= x1:
+                if abs(x1 - x0) < 1e-9:
+                    y_pct = y1
+                else:
+                    frac = (v_pct - x0) / (x1 - x0)
+                    y_pct = y0 + frac * (y1 - y0)
+                break
+    return float(rated_kvar) * (y_pct / 100.0)
+
+
+def parse_scheduled_kw_from_derc(
+    xml_text: str,
+    target_mrid: Optional[str],
+    step_epoch: int,
+) -> Optional[float]:
+    """Extract scheduled OpModTargetW (kW) for the current step from DERControlList XML."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+
+    matched: Optional[float] = None
+    for elem in root.iter():
+        if _local_tag(elem.tag) != "DERControl":
+            continue
+        mrid = _find_child_text(elem, "mRID")
+        start_s = _find_child_text(elem, "start")
+        dur_s = _find_child_text(elem, "duration")
+        interval_matches = False
+        if start_s is not None and dur_s is not None:
+            st = int(start_s)
+            en = st + int(dur_s)
+            interval_matches = st <= step_epoch < en
+
+        if target_mrid and mrid == target_mrid:
+            pass
+        elif not interval_matches:
+            continue
+
+        # Locate opModTargetW element
+        for sub in elem.iter():
+            if _local_tag(sub.tag) == "opModTargetW":
+                val_s = _find_child_text(sub, "value")
+                mult_s = _find_child_text(sub, "multiplier")
+                if val_s is not None:
+                    mult = int(mult_s) if mult_s is not None else 0
+                    kw = float(int(val_s)) * (10.0 ** mult) * 1e-3
+                    if target_mrid and mrid == target_mrid:
+                        return kw
+                    matched = kw
+    return matched
+
+
+def parse_scheduled_kw_from_frp(
+    xml_text: str,
+    target_mrid: Optional[str],
+    step_epoch: int,
+) -> Optional[float]:
+    """Extract powerAvailable (kW) for the current step from FlowReservationResponseList XML."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+
+    matched: Optional[float] = None
+    for elem in root.iter():
+        if _local_tag(elem.tag) != "FlowReservationResponse":
+            continue
+        subj = _find_child_text(elem, "subject")
+        start_s = _find_child_text(elem, "start")
+        dur_s = _find_child_text(elem, "duration")
+        interval_matches = False
+        if start_s is not None and dur_s is not None:
+            st = int(start_s)
+            en = st + int(dur_s)
+            interval_matches = st <= step_epoch < en
+
+        if target_mrid and subj == target_mrid:
+            pass
+        elif not interval_matches:
+            continue
+
+        for sub in elem.iter():
+            if _local_tag(sub.tag) == "powerAvailable":
+                val_s = _find_child_text(sub, "value")
+                mult_s = _find_child_text(sub, "multiplier")
+                if val_s is not None:
+                    mult = int(mult_s) if mult_s is not None else 0
+                    kw = float(int(val_s)) * (10.0 ** mult) * 1e-3
+                    if target_mrid and subj == target_mrid:
+                        return kw
+                    matched = kw
+    return matched
+
+
+def parse_active_dr_event(xml_text: str, step_epoch: int) -> Optional[str]:
+    """Return active EndDeviceControl mRID covering step_epoch, if any."""
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+
+    for elem in root.iter():
+        if _local_tag(elem.tag) != "EndDeviceControl":
+            continue
+        mrid = _find_child_text(elem, "mRID") or "dr-event"
+        start_s = _find_child_text(elem, "start")
+        dur_s = _find_child_text(elem, "duration")
+        if start_s is not None and dur_s is not None:
+            st = int(start_s)
+            en = st + int(dur_s)
+            if st <= step_epoch < en:
+                return mrid
+        else:
+            return mrid
+    return None
+
+
+def parse_bill_to_date(xml_text: str) -> Optional[int]:
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    val = _find_child_text(root, "billToDate")
+    return int(val) if val is not None else None
+
+
+def parse_account_balance(xml_text: str) -> Optional[int]:
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    for elem in root.iter():
+        if _local_tag(elem.tag) == "availableCredit":
+            val = _find_child_text(elem, "value")
+            if val is not None:
+                return int(val)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Circuit Backends (OpenDSS & Deterministic Mock Surrogate)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class SolveSnapshot:
+    min_pu: float
+    avg_pu: float
+    max_pu: float
+    losses_kw: float
+    bus_pu: Dict[str, float]
+
+
+class CircuitBackend:
+    """Single-threaded circuit solver interface."""
+
+    def get_bus_voltages_pu(self) -> Dict[str, float]:
+        raise NotImplementedError
+
+    def set_der_power(self, der_id: str, kw: float, kvar: float) -> None:
+        raise NotImplementedError
+
+    def solve(self, step_idx: int) -> SolveSnapshot:
+        raise NotImplementedError
+
+
+class OpenDSSBackend(CircuitBackend):
+    """Real OpenDSSDirect backend. Must be called strictly single-threaded."""
+
+    def __init__(
+        self,
+        dss_file: str,
+        topology: TopologyConfig,
+        step_seconds: int,
+    ) -> None:
+        try:
+            import opendssdirect as dss
+        except ImportError as exc:
+            raise RuntimeError(
+                "opendssdirect is not installed. Install opendssdirect.py or pass --mock-dss."
+            ) from exc
+
+        self._dss = dss
+        abs_dss = os.path.abspath(dss_file)
+        logger.info("Compiling OpenDSS circuit: %s (feeder=%s)", abs_dss, topology.feeder)
+        dss.Basic.ClearAll()
+        dss.Text.Command(f"Compile ({abs_dss})")
+
+        self._bus_names = [b.lower() for b in dss.Circuit.AllBusNames()]
+        logger.info("Loaded OpenDSS circuit with %d buses.", len(self._bus_names))
+
+        for der in topology.ders.values():
+            # Respect topology kv (default 0.24 kV secondary); never silently override to 2.4 kV.
+            cmd = (
+                f"New Generator.{der.der_id} Bus1={der.bus} "
+                f"kW=0 kvar=0 kV={der.kv} Phases={der.phases}"
+            )
+            dss.Text.Command(cmd)
+            logger.debug("Added OpenDSS Generator: %s", cmd)
+
+        dss.Text.Command(f"Set mode=daily stepsize={int(step_seconds)}s number=1")
+        dss.Solution.Solve()
+
+    def get_bus_voltages_pu(self) -> Dict[str, float]:
+        dss = self._dss
+        node_names = dss.Circuit.AllNodeNames()
+        mags = dss.Circuit.AllBusMagPu()
+        grouped: Dict[str, List[float]] = {}
+        for node_name, mag in zip(node_names, mags):
+            bus_base = node_name.split(".", 1)[0].lower()
+            grouped.setdefault(bus_base, []).append(float(mag))
+        return {bus: sum(vals) / len(vals) for bus, vals in grouped.items() if vals}
+
+    def set_der_power(self, der_id: str, kw: float, kvar: float) -> None:
+        self._dss.Text.Command(f"Generator.{der_id}.kW={kw:.6f}")
+        self._dss.Text.Command(f"Generator.{der_id}.kvar={kvar:.6f}")
+
+    def solve(self, step_idx: int) -> SolveSnapshot:
+        del step_idx
+        dss = self._dss
+        dss.Solution.Solve()
+        mags = [float(v) for v in dss.Circuit.AllBusMagPu() if v > 0]
+        if not mags:
+            mags = [1.0]
+        losses_kw = float(dss.Circuit.Losses()[0]) / 1000.0
+        bus_pu = self.get_bus_voltages_pu()
+        return SolveSnapshot(
+            min_pu=min(mags),
+            avg_pu=sum(mags) / len(mags),
+            max_pu=max(mags),
+            losses_kw=losses_kw,
+            bus_pu=bus_pu,
+        )
+
+
+class MockOpenDSSBackend(CircuitBackend):
+    """Deterministic linear power-flow surrogate for testing without OpenDSSDirect.
+
+    Supports arbitrary bus names from ``--topology`` and introduces an explicit
+    off-nominal voltage profile in ``volt-var`` scenarios so closed-loop
+    ``CurveType=11`` reactive power dispatch is actively verified.
+    """
+
+    def __init__(self, topology: TopologyConfig, scenario: str) -> None:
+        self._topology = topology
+        self._scenario = scenario
+        self._buses = sorted({der.bus.lower() for der in topology.ders.values()})
+        self._der_power: Dict[str, Tuple[float, float]] = {
+            der_id: (0.0, 0.0) for der_id in topology.ders
+        }
+        self._bus_pu: Dict[str, float] = {}
+        self._init_base_voltages(step_idx=0)
+
+    def _base_v_for_step(self, step_idx: int) -> float:
+        if self._scenario == "volt-var":
+            # Alternate high-voltage (1.055 pu) and low-voltage (0.945 pu) conditions
+            # outside the [0.98, 1.02] IEEE 1547 Category B deadband.
+            return 1.055 if step_idx % 2 == 0 else 0.945
+        return 1.000
+
+    def _init_base_voltages(self, step_idx: int) -> None:
+        base_v = self._base_v_for_step(step_idx)
+        for bus in self._buses:
+            self._bus_pu[bus] = base_v
+
+    def get_bus_voltages_pu(self) -> Dict[str, float]:
+        return dict(self._bus_pu)
+
+    def set_der_power(self, der_id: str, kw: float, kvar: float) -> None:
+        self._der_power[der_id] = (float(kw), float(kvar))
+
+    def solve(self, step_idx: int) -> SolveSnapshot:
+        base_v = self._base_v_for_step(step_idx)
+        bus_p: Dict[str, float] = {b: 0.0 for b in self._buses}
+        bus_q: Dict[str, float] = {b: 0.0 for b in self._buses}
+        sq_sum = 0.0
+
+        for der_id, der in self._topology.ders.items():
+            p_kw, q_kvar = self._der_power.get(der_id, (0.0, 0.0))
+            b = der.bus.lower()
+            bus_p[b] = bus_p.get(b, 0.0) + p_kw
+            bus_q[b] = bus_q.get(b, 0.0) + q_kvar
+            sq_sum += p_kw * p_kw + q_kvar * q_kvar
+
+        for b in self._buses:
+            # Linearized LinDistFlow sensitivity: positive P/Q raises bus voltage pu.
+            self._bus_pu[b] = round(base_v + 0.0015 * bus_p[b] + 0.0035 * bus_q[b], 5)
+
+        vals = list(self._bus_pu.values()) or [1.0]
+        losses_kw = round(12.5 + 0.004 * sq_sum, 4)
+        # Prepare next step's pre-dispatch base excursion for volt-var sensing
+        next_base = self._base_v_for_step(step_idx + 1)
+        snap = SolveSnapshot(
+            min_pu=min(vals),
+            avg_pu=sum(vals) / len(vals),
+            max_pu=max(vals),
+            losses_kw=losses_kw,
+            bus_pu=dict(self._bus_pu),
+        )
+        if self._scenario == "volt-var":
+            for b in self._buses:
+                self._bus_pu[b] = next_base
+        return snap
+
+
+# ---------------------------------------------------------------------------
+# Live Concurrent 5-Phase ESI Co-Simulator
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DERRuntimeState:
+    config: DERConfig
+    session: MTLSSession
+    edev_href: str = ""
+    mup_id: str = ""
+    volt_var_points: List[Tuple[float, float]] = field(
+        default_factory=lambda: list(DEFAULT_VOLT_VAR_POINTS)
+    )
+    last_frq_mrid: Optional[str] = None
+    last_dr_mrid: Optional[str] = None
+
+
+class LiveCoSimulator:
+    """Runs the 5-phase IEEE 2030.5 ESI loop concurrently over per-DER mTLS."""
+
+    def __init__(
+        self,
+        topology: TopologyConfig,
+        circuit: CircuitBackend,
+        server_url: str,
+        ca_path: str,
+        scenario: str,
+        step_seconds: int,
+        steps: int,
+        workers: int,
+        out_dir: str,
+        start_epoch: Optional[int] = None,
+        power_kw_override: Optional[float] = None,
+        timeout: float = 10.0,
+        retries: int = 2,
+    ) -> None:
+        self.topology = topology
+        self.circuit = circuit
+        self.server_url = server_url.rstrip("/")
+        self.ca_path = os.path.abspath(ca_path)
+        self.scenario = scenario
+        self.step_seconds = int(step_seconds)
+        self.steps = int(steps)
+        self.workers = max(1, int(workers))
+        self.out_dir = os.path.abspath(out_dir)
+        self.power_kw_override = power_kw_override
+        self.tracker = LatencyTracker()
+
+        if start_epoch is not None:
+            self.start_epoch = int(start_epoch)
+        else:
+            # Align to a clean boundary divisible by step_seconds.
+            now_s = int(time.time())
+            self.start_epoch = now_s - (now_s % max(60, self.step_seconds))
+
+        # One persistent MTLSSession per DER.
+        self.states: Dict[str, DERRuntimeState] = {}
+        for der_id, der_cfg in topology.ders.items():
+            sess = MTLSSession(
+                base_url=self.server_url,
+                cert_path=der_cfg.cert,
+                key_path=der_cfg.key,
+                ca_path=self.ca_path,
+                timeout=timeout,
+                retries=retries,
+                tracker=self.tracker,
+            )
+            self.states[der_id] = DERRuntimeState(
+                config=der_cfg,
+                session=sess,
+                edev_href=f"/edev/{der_cfg.sfdi_numeric}",
+                mup_id=f"mup-{der_id}",
+            )
+
+        # Coordinator uses its own persistent mTLS session (using first DER's client cert)
+        # for /operator/* endpoints.
+        first_der = next(iter(topology.ders.values()))
+        self.coord_session = MTLSSession(
+            base_url=self.server_url,
+            cert_path=first_der.cert,
+            key_path=first_der.key,
+            ca_path=self.ca_path,
+            timeout=timeout,
+            retries=retries,
+            tracker=self.tracker,
+        )
+
+    def close(self) -> None:
+        for st in self.states.values():
+            st.session.close()
+        self.coord_session.close()
+
+    def _run_concurrent(self, fn) -> Dict[str, Any]:
+        results: Dict[str, Any] = {}
+        with ThreadPoolExecutor(max_workers=self.workers) as pool:
+            futures = {
+                pool.submit(fn, st): der_id
+                for der_id, st in self.states.items()
+            }
+            for fut in as_completed(futures):
+                der_id = futures[fut]
+                results[der_id] = fut.result()
+        return results
+
+    # ── Phase 1 (Boot): Initial Clock Pin & Concurrent Registration ──
+
+    def _register_der(self, st: DERRuntimeState) -> Dict[str, Any]:
+        sess = st.session
+        der = st.config
+
+        r_dcap = sess.get("/dcap")
+        r_tm = sess.get("/tm")
+        r_edev = sess.post_xml("/edev", build_end_device_xml(der))
+        loc = r_edev.headers.get("location")
+        if loc:
+            st.edev_href = loc
+
+        r_rg = sess.post_xml(f"{st.edev_href}/rg", build_registration_xml())
+        lsa_dur = max(self.step_seconds * max(1, self.steps), 3600)
+        r_lsl = sess.post_xml(
+            f"{st.edev_href}/lsl",
+            build_load_shed_availability_xml(der.rated_kw, lsa_dur),
+        )
+        r_der = sess.get(f"{st.edev_href}/der")
+        r_mup = sess.post_xml("/mup", build_mup_xml(st.mup_id, der))
+
+        return {
+            "dcap": r_dcap.status_code,
+            "tm": r_tm.status_code,
+            "edev": r_edev.status_code,
+            "rg": r_rg.status_code,
+            "lsl": r_lsl.status_code,
+            "der": r_der.status_code,
+            "mup": r_mup.status_code,
+        }
+
+    # ── Scenario Power Profile Helper ──
+
+    def _der_bid_kw(self, der: DERConfig, step_idx: int) -> float:
+        """Return signed per-DER bid power (kW; + injection, - load/absorption)."""
+        if self.scenario == "eim":
+            # Alternate injection (+) and charging/load (-) across steps to verify both FlowDirections.
+            return 0.8 * der.rated_kw if (step_idx % 2 == 0) else -0.6 * der.rated_kw
+        if self.scenario == "day-ahead":
+            # Smooth diurnal-style positive injection curve.
+            frac = 0.6 + 0.3 * math.sin(math.pi * (step_idx + 1) / max(2, self.steps + 1))
+            return round(frac * der.rated_kw, 3)
+        if self.scenario == "volt-var":
+            return round(0.5 * der.rated_kw, 3)
+        if self.scenario == "reserve":
+            return round(0.75 * der.rated_kw, 3)
+        # blackstart (cold-load pickup / DR load shed)
+        return round(der.rated_kw, 3)
+
+    def _operator_target_kw(self, step_idx: int) -> float:
+        if self.power_kw_override is not None:
+            return float(self.power_kw_override)
+        return sum(self._der_bid_kw(st.config, step_idx) for st in self.states.values())
+
+    # ── Main Run Loop ──
+
+    def run(self) -> Dict[str, Any]:
+        os.makedirs(self.out_dir, exist_ok=True)
+        logger.info(
+            "Starting live mTLS co-simulation: scenario=%s feeder=%s ders=%d steps=%d step=%ds workers=%d",
+            self.scenario,
+            self.topology.feeder,
+            len(self.states),
+            self.steps,
+            self.step_seconds,
+            self.workers,
+        )
+
+        # Pin simulated clock to (start_epoch - step_seconds) so step 0 advances cleanly to start_epoch.
+        boot_epoch = self.start_epoch - self.step_seconds
+        clk_boot = self.coord_session.post_json(
+            "/operator/clock", {"epoch_seconds": boot_epoch}
+        )
+        if clk_boot.status_code != 200:
+            raise RuntimeError(f"POST /operator/clock failed: {clk_boot.status_code} {clk_boot.text}")
+
+        # Boot registration across all DERs concurrently.
+        reg_results = self._run_concurrent(self._register_der)
+        boot_latency = self.tracker.snapshot_and_reset()
+        logger.info(
+            "Boot registration complete for %d DER(s): requests=%d errors=%d p50=%.2fms p95=%.2fms",
+            len(reg_results),
+            boot_latency["requests"],
+            boot_latency["errors"],
+            boot_latency["p50_ms"],
+            boot_latency["p95_ms"],
+        )
+
+        feeder_topo = self.topology.to_operator_feeder_topology()
+        frq_dur = normalize_frq_duration(self.step_seconds)
+        step_records: List[Dict[str, Any]] = []
+
+        for step_idx in range(self.steps):
+            # ── Phase 1: Advance Simulated Clock & Sync /tm ──
+            clk_res = self.coord_session.post_json(
+                "/operator/clock", {"advance_seconds": self.step_seconds}
+            )
+            if clk_res.status_code != 200:
+                raise RuntimeError(f"Clock advance failed on step {step_idx}: {clk_res.text}")
+            step_epoch = int(clk_res.json()["unix"])
+            step_iso = datetime.fromtimestamp(step_epoch, tz=timezone.utc).isoformat()
+
+            self._run_concurrent(lambda st: parse_time_xml(st.session.get("/tm").text))
+
+            # ── Phase 2: Scheduling ──
+            target_kw = self._operator_target_kw(step_idx)
+            dr_scheduled_count = 0
+            sched_count = 0
+
+            if self.scenario in ("blackstart", "reserve"):
+                dr_payload = {
+                    "start_time": step_iso,
+                    "duration_seconds": frq_dur,
+                    "power_kw": abs(target_kw),
+                    "topology": feeder_topo,
+                }
+                r_dr = self.coord_session.post_json("/operator/dr", dr_payload)
+                if r_dr.status_code == 200:
+                    dr_scheduled_count = int(r_dr.json().get("scheduled_count", 0))
+                else:
+                    logger.warning("POST /operator/dr status=%d body=%s", r_dr.status_code, r_dr.text)
+
+            if self.scenario in ("volt-var", "blackstart"):
+                # Fetch active DERP Volt-Var / DER curves concurrently.
+                def _fetch_curves(st: DERRuntimeState) -> int:
+                    r_dc = st.session.get("/derp/1/dc")
+                    if r_dc.status_code == 200:
+                        st.volt_var_points = parse_volt_var_curve_xml(r_dc.text)
+                    return r_dc.status_code
+
+                self._run_concurrent(_fetch_curves)
+
+            if self.scenario in ("day-ahead", "eim", "volt-var", "reserve"):
+                def _post_frq(st: DERRuntimeState) -> Tuple[str, int]:
+                    bid_kw = self._der_bid_kw(st.config, step_idx)
+                    mrid = f"frq-{st.config.der_id}-s{step_idx}"
+                    st.last_frq_mrid = mrid
+                    r = st.session.post_xml(
+                        f"{st.edev_href}/frq",
+                        build_frq_xml(mrid, step_epoch, frq_dur, bid_kw),
+                    )
+                    return mrid, r.status_code
+
+                self._run_concurrent(_post_frq)
+
+                sched_payload: Dict[str, Any] = {
+                    "start_time": step_iso,
+                    "duration_seconds": frq_dur,
+                    "power_kw": target_kw,
+                    "topology": feeder_topo,
+                }
+                if self.scenario == "day-ahead" and frq_dur >= 3600:
+                    sched_payload["window"] = "day_ahead"
+
+                r_sched = self.coord_session.post_json("/operator/schedule", sched_payload)
+                if r_sched.status_code == 200:
+                    sched_count = int(r_sched.json().get("scheduled_count", 0))
+                else:
+                    logger.warning(
+                        "POST /operator/schedule status=%d body=%s",
+                        r_sched.status_code,
+                        r_sched.text,
+                    )
+
+            # ── Phase 3: Operation (Concurrent Fetch + Single-Threaded Volt-Var & OpenDSS Solve) ──
+            def _fetch_controls(st: DERRuntimeState) -> Dict[str, Any]:
+                scheduled_kw = 0.0
+                active_dr_mrid: Optional[str] = None
+
+                if self.scenario in ("day-ahead", "eim", "volt-var", "reserve"):
+                    r_frp = st.session.get(f"{st.edev_href}/frp")
+                    r_derc = st.session.get("/derp/1/actderc")
+                    kw_from_derc = (
+                        parse_scheduled_kw_from_derc(r_derc.text, st.last_frq_mrid, step_epoch)
+                        if r_derc.status_code == 200
+                        else None
+                    )
+                    kw_from_frp = (
+                        parse_scheduled_kw_from_frp(r_frp.text, st.last_frq_mrid, step_epoch)
+                        if r_frp.status_code == 200
+                        else None
+                    )
+                    if kw_from_derc is not None:
+                        scheduled_kw = kw_from_derc
+                    elif kw_from_frp is not None:
+                        scheduled_kw = kw_from_frp
+
+                if self.scenario in ("blackstart", "reserve"):
+                    r_edc = st.session.get("/dr/1/actedc")
+                    if r_edc.status_code == 200:
+                        active_dr_mrid = parse_active_dr_event(r_edc.text, step_epoch)
+                        st.last_dr_mrid = active_dr_mrid
+                        if self.scenario == "blackstart" and active_dr_mrid is not None:
+                            # Cold-load shed reduces net load by rated_kw (positive relief).
+                            scheduled_kw = st.config.rated_kw
+
+                return {
+                    "scheduled_kw": scheduled_kw,
+                    "active_dr_mrid": active_dr_mrid,
+                }
+
+            ctrl_by_der = self._run_concurrent(_fetch_controls)
+
+            # Strictly single-threaded OpenDSS Volt-Var evaluation & power-flow solve.
+            pre_bus_pu = self.circuit.get_bus_voltages_pu()
+            der_dispatch: Dict[str, Tuple[float, float, float]] = {}  # (sched_kw, actual_kw, q_kvar)
+            for der_id, st in self.states.items():
+                sched_kw = float(ctrl_by_der[der_id]["scheduled_kw"])
+                actual_kw = sched_kw
+                bus_v_pu = pre_bus_pu.get(st.config.bus.lower(), 1.0)
+                if self.scenario == "volt-var":
+                    q_kvar = eval_volt_var_curve(
+                        bus_v_pu, st.volt_var_points, st.config.rated_kvar
+                    )
+                else:
+                    q_kvar = 0.0
+                self.circuit.set_der_power(der_id, kw=actual_kw, kvar=q_kvar)
+                der_dispatch[der_id] = (sched_kw, actual_kw, q_kvar)
+
+            snap = self.circuit.solve(step_idx)
+
+            # ── Phase 4: Verify (Concurrent MUP Meter Postings + Response) ──
+            def _post_verify(st: DERRuntimeState) -> Dict[str, Any]:
+                _, actual_kw, q_kvar = der_dispatch[st.config.der_id]
+                v_pu = snap.bus_pu.get(st.config.bus.lower(), snap.avg_pu)
+                mr_xml = build_mup_readings_xml(
+                    step_epoch=step_epoch,
+                    step_seconds=self.step_seconds,
+                    actual_kw=actual_kw,
+                    actual_kvar=q_kvar,
+                    bus_v_pu=v_pu,
+                    base_kv=st.config.kv,
+                )
+                r_mr = st.session.post_xml(f"/mup/{st.mup_id}/mr", mr_xml)
+                subj = st.last_frq_mrid or st.last_dr_mrid or f"step-{step_idx}"
+                r_rsp = st.session.post_xml(
+                    "/rsps/1/rsp",
+                    build_response_xml(st.config.lfdi, subj, status=3),
+                )
+                return {
+                    "mr_status": r_mr.status_code,
+                    "rsp_status": r_rsp.status_code,
+                    "v_pu": v_pu,
+                }
+
+            self._run_concurrent(_post_verify)
+
+            # ── Phase 5: Settlement (POST /operator/settlement + Concurrent Bill/PPY Readback) ──
+            r_settle = self.coord_session.post_json("/operator/settlement", {})
+            settle_by_sfdi: Dict[str, Dict[str, Any]] = {}
+            if r_settle.status_code == 200:
+                for rec in r_settle.json().get("records", []):
+                    settle_by_sfdi[str(rec.get("device_sfdi", ""))] = rec
+            else:
+                logger.warning(
+                    "POST /operator/settlement status=%d body=%s",
+                    r_settle.status_code,
+                    r_settle.text,
+                )
+
+            def _fetch_settlement(st: DERRuntimeState) -> Dict[str, Any]:
+                rec = settle_by_sfdi.get(st.config.sfdi)
+                sfdi_num = st.config.sfdi_numeric
+                actbp_href = (
+                    rec["active_billing_href"]
+                    if rec and rec.get("active_billing_href")
+                    else f"/bill/{sfdi_num}/ca/1/actbp"
+                )
+                ver_href = (
+                    rec["historical_reading_href"]
+                    if rec and rec.get("historical_reading_href")
+                    else f"/bill/{sfdi_num}/ca/1/ver"
+                )
+                ab_href = (
+                    rec["account_balance_href"]
+                    if rec and rec.get("account_balance_href")
+                    else f"/ppy/{sfdi_num}/ab"
+                )
+
+                r_bp = st.session.get(actbp_href)
+                r_ver = st.session.get(ver_href)
+                r_ab = st.session.get(ab_href)
+
+                bill_milli = parse_bill_to_date(r_bp.text) if r_bp.status_code == 200 else 0
+                ppy_milli = parse_account_balance(r_ab.text) if r_ab.status_code == 200 else 0
+                return {
+                    "bill_status": r_bp.status_code,
+                    "ver_status": r_ver.status_code,
+                    "ppy_status": r_ab.status_code,
+                    "bill_milli_usd": bill_milli or 0,
+                    "ppy_milli_usd": ppy_milli or 0,
+                }
+
+            settle_readbacks = self._run_concurrent(_fetch_settlement)
+            step_latency = self.tracker.snapshot_and_reset()
+
+            dt_hours = self.step_seconds / 3600.0
+            scheduled_kwh = sum(v[0] * dt_hours for v in der_dispatch.values())
+            verified_kwh = sum(v[1] * dt_hours for v in der_dispatch.values())
+            verified_kvarh = sum(v[2] * dt_hours for v in der_dispatch.values())
+            total_q_kvar = sum(v[2] for v in der_dispatch.values())
+            total_bill_milli = sum(v["bill_milli_usd"] for v in settle_readbacks.values())
+            total_ppy_milli = sum(v["ppy_milli_usd"] for v in settle_readbacks.values())
+
+            row = {
+                "step": step_idx,
+                "epoch": step_epoch,
+                "iso_time": step_iso,
+                "scenario": self.scenario,
+                "feeder": self.topology.feeder,
+                "scheduled_events": sched_count,
+                "dr_events": dr_scheduled_count,
+                "bus_min_pu": round(snap.min_pu, 5),
+                "bus_avg_pu": round(snap.avg_pu, 5),
+                "bus_max_pu": round(snap.max_pu, 5),
+                "losses_kw": round(snap.losses_kw, 4),
+                "scheduled_kwh": round(scheduled_kwh, 6),
+                "verified_kwh": round(verified_kwh, 6),
+                "verified_kvarh": round(verified_kvarh, 6),
+                "total_q_kvar": round(total_q_kvar, 4),
+                "cumulative_bill_credit_usd": round(total_bill_milli / 1000.0, 4),
+                "cumulative_ppy_credit_usd": round(total_ppy_milli / 1000.0, 4),
+                "http_requests": step_latency["requests"],
+                "http_errors": step_latency["errors"],
+                "http_p50_ms": step_latency["p50_ms"],
+                "http_p95_ms": step_latency["p95_ms"],
+                "http_max_ms": step_latency["max_ms"],
+                "http_status_counts": json.dumps(step_latency["status_counts"], sort_keys=True),
+            }
+            step_records.append(row)
+            logger.info(
+                "Step %d/%d | V=[%.4f, %.4f, %.4f] pu | loss=%.2f kW | sched=%.4f kWh | MUP=%.4f kWh / %.4f kvarh | credit=$%.3f | HTTP n=%d err=%d p50=%.1fms p95=%.1fms",
+                step_idx + 1,
+                self.steps,
+                row["bus_min_pu"],
+                row["bus_avg_pu"],
+                row["bus_max_pu"],
+                row["losses_kw"],
+                row["scheduled_kwh"],
+                row["verified_kwh"],
+                row["verified_kvarh"],
+                row["cumulative_bill_credit_usd"],
+                row["http_requests"],
+                row["http_errors"],
+                row["http_p50_ms"],
+                row["http_p95_ms"],
+            )
+
+        # Export step-level CSV and JSON summary to --out-dir.
+        csv_path = os.path.join(self.out_dir, f"{self.scenario}_steps.csv")
+        json_path = os.path.join(self.out_dir, f"{self.scenario}_summary.json")
+
+        if step_records:
+            with open(csv_path, "w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=list(step_records[0].keys()))
+                writer.writeheader()
+                writer.writerows(step_records)
+
+        summary = {
+            "mode": "live",
+            "scenario": self.scenario,
+            "feeder": self.topology.feeder,
+            "default_kv": self.topology.default_kv,
+            "der_count": len(self.states),
+            "steps": self.steps,
+            "step_seconds": self.step_seconds,
+            "workers": self.workers,
+            "boot_latency": boot_latency,
+            "csv_path": csv_path,
+            "json_path": json_path,
+            "step_records": step_records,
+        }
+        with open(json_path, "w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2)
+            f.write("\n")
+
+        logger.info("Exported live results: %s and %s", csv_path, json_path)
+        return summary
+
+
+# ---------------------------------------------------------------------------
+# Offline CSV Mode (Backward-Compatible EGoTGridSim)
+# ---------------------------------------------------------------------------
+
 
 class EGoTGridSim:
-    def __init__(self, dss_file, mapping_file=None):
+    """Backward-compatible offline OpenDSS time-series simulator for CSV logs."""
+
+    def __init__(self, dss_file: str, mapping_file: Optional[str] = None) -> None:
+        import opendssdirect as dss  # Lazy import so live/mock mode works without it
+
+        self._dss = dss
         self.dss_file = os.path.abspath(dss_file)
         self.mapping_file = os.path.abspath(mapping_file) if mapping_file else None
-        self.der_mapping = {}
-        self.results = []
-        
+        self.der_mapping: Dict[str, Any] = {}
+        self.default_kv: float = 0.24
+        self.results: List[Dict[str, Any]] = []
+
         self._initialize_dss()
         if self.mapping_file:
             self._load_mapping()
 
-    def _initialize_dss(self):
-        logger.info(f"Loading OpenDSS model: {self.dss_file}")
-        dss.Basic.ClearAll()
-        dss.Text.Command(f"Compile ({self.dss_file})")
-        self.nodes = dss.Circuit.AllBusNames()
-        logger.info(f"Model loaded with {len(self.nodes)} nodes.")
+    def _initialize_dss(self) -> None:
+        logger.info("Loading OpenDSS model: %s", self.dss_file)
+        self._dss.Basic.ClearAll()
+        self._dss.Text.Command(f"Compile ({self.dss_file})")
+        self.nodes = self._dss.Circuit.AllBusNames()
+        logger.info("Model loaded with %d nodes.", len(self.nodes))
 
-    def _load_mapping(self):
-        if os.path.exists(self.mapping_file):
-            with open(self.mapping_file, 'r') as f:
-                self.der_mapping = json.load(f)
-            logger.info(f"Loaded mapping for {len(self.der_mapping)} DERs.")
+    def _load_mapping(self) -> None:
+        if self.mapping_file and os.path.exists(self.mapping_file):
+            with open(self.mapping_file, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict) and "ders" in raw:
+                self.default_kv = float(raw.get("default_kv", 0.24))
+                self.der_mapping = raw["ders"]
+            else:
+                self.der_mapping = raw
+            logger.info("Loaded mapping for %d DERs.", len(self.der_mapping))
         else:
-            logger.warning(f"Mapping file {self.mapping_file} not found. Will use fallback mapping.")
+            logger.warning("Mapping file %s not found. Will use fallback mapping.", self.mapping_file)
 
-    def add_der(self, device_id, bus, kw=0, kv=0.24):
+    def add_der(
+        self,
+        device_id: str,
+        bus: str,
+        kw: float = 0.0,
+        kv: float = 0.24,
+        phases: int = 1,
+    ) -> None:
         """Dynamically add a DER to the OpenDSS circuit."""
-        dss.Text.Command(f"New Generator.{device_id} Bus1={bus} kW={kw} kV={kv} Phases=1")
-        logger.debug(f"Added DER {device_id} at bus {bus}")
+        self._dss.Text.Command(
+            f"New Generator.{device_id} Bus1={bus} kW={kw} kV={kv} Phases={phases}"
+        )
+        logger.debug("Added DER %s at bus %s (kV=%s)", device_id, bus, kv)
 
-    def run_time_series(self, telemetry_csv):
+    def run_time_series(self, telemetry_csv: str, step_seconds: int = 60):
+        import pandas as pd
+
         telemetry_csv = os.path.abspath(telemetry_csv)
         if not os.path.exists(telemetry_csv):
-            logger.error(f"Telemetry file {telemetry_csv} not found.")
-            return
-        
+            logger.error("Telemetry file %s not found.", telemetry_csv)
+            return None
+
         df = pd.read_csv(telemetry_csv)
-        devices = df['Device'].unique()
-        
-        # Ensure all devices are in the circuit
+        devices = df["Device"].unique()
+
         for dev in devices:
-            if dev not in self.der_mapping:
-                # Map to the end of the feeder (node 671) to highlight voltage drop/rise
-                target_node = '671'
-                self.der_mapping[dev] = target_node
-                logger.info(f"Mapping device: {dev} -> {target_node}")
-            
-            self.add_der(dev, self.der_mapping[dev], kv=2.4)
+            entry = self.der_mapping.get(dev)
+            if isinstance(entry, dict):
+                bus = str(entry["bus"])
+                kv = float(entry.get("kv", self.default_kv))
+                phases = int(entry.get("phases", 1))
+            elif isinstance(entry, str):
+                bus = entry
+                kv = self.default_kv
+                phases = 1
+            else:
+                # Fallback only when no topology mapping was supplied.
+                bus = "671"
+                kv = self.default_kv
+                phases = 1
+                self.der_mapping[dev] = bus
+                logger.info("No topology entry for %s; falling back to bus %s (kV=%s)", dev, bus, kv)
 
-        logger.info("Starting time-series simulation...")
-        dss.Text.Command("Set mode=daily stepsize=1m number=1")
-        
-        # Sort by timestamp/step if available
-        if 'Step' not in df.columns:
-            df['Step'] = range(len(df)) # Fallback
+            self.add_der(dev, bus, kv=kv, phases=phases)
 
-        steps = df['Step'].unique()
-        for step in steps:
-            step_data = df[df['Step'] == step]
-            
+        logger.info("Starting offline time-series simulation...")
+        self._dss.Text.Command(f"Set mode=daily stepsize={int(step_seconds)}s number=1")
+
+        if "Step" not in df.columns:
+            df["Step"] = range(len(df))
+
+        for step in df["Step"].unique():
+            step_data = df[df["Step"] == step]
             for _, row in step_data.iterrows():
-                dev = row['Device']
-                # Go's Power(W) is positive for load, negative for generation.
-                # OpenDSS Generator.kW is positive for generation (injection), negative for load (absorption).
-                power_kw = -row['Power(W)'] / 1000.0
-                dss.Text.Command(f"Generator.{dev}.kW={power_kw}")
-            
-            dss.Solution.Solve()
-            
-            # Record metrics
-            self.results.append({
-                'Step': step,
-                'Losses_kW': dss.Circuit.Losses()[0] / 1000.0,
-                'Avg_Voltage_pu': sum(dss.Circuit.AllBusMagPu()) / len(dss.Circuit.AllBusMagPu()),
-                'Min_Voltage_pu': min(dss.Circuit.AllBusMagPu())
-            })
+                dev = row["Device"]
+                # Legacy CSV Power(W) is positive for load, negative for generation.
+                power_kw = -row["Power(W)"] / 1000.0
+                self._dss.Text.Command(f"Generator.{dev}.kW={power_kw}")
 
-        logger.info("Simulation complete.")
+            self._dss.Solution.Solve()
+            mags = self._dss.Circuit.AllBusMagPu()
+            self.results.append(
+                {
+                    "Step": step,
+                    "Losses_kW": self._dss.Circuit.Losses()[0] / 1000.0,
+                    "Avg_Voltage_pu": sum(mags) / len(mags),
+                    "Min_Voltage_pu": min(mags),
+                }
+            )
+
+        logger.info("Offline simulation complete.")
         return pd.DataFrame(self.results)
 
-    def plot_results(self, res_df, output_file='egot_results.png'):
+    def plot_results(self, res_df, output_file: str = "egot_results.png") -> None:
+        import matplotlib.pyplot as plt
+
         fig, ax1 = plt.subplots(figsize=(10, 6))
-        
-        ax1.plot(res_df['Step'], res_df['Avg_Voltage_pu'], color='blue', label='Avg Voltage')
-        ax1.plot(res_df['Step'], res_df['Min_Voltage_pu'], color='cyan', linestyle='--', label='Min Voltage')
-        ax1.set_xlabel('Time Step (min)')
-        ax1.set_ylabel('Voltage (pu)', color='blue')
+        ax1.plot(res_df["Step"], res_df["Avg_Voltage_pu"], color="blue", label="Avg Voltage")
+        ax1.plot(res_df["Step"], res_df["Min_Voltage_pu"], color="cyan", linestyle="--", label="Min Voltage")
+        ax1.set_xlabel("Time Step")
+        ax1.set_ylabel("Voltage (pu)", color="blue")
         ax1.grid(True, alpha=0.3)
-        
+
         ax2 = ax1.twinx()
-        ax2.plot(res_df['Step'], res_df['Losses_kW'], color='red', label='Losses')
-        ax2.set_ylabel('Losses (kW)', color='red')
-        
-        plt.title('EGoT Grid Impact Analysis')
+        ax2.plot(res_df["Step"], res_df["Losses_kW"], color="red", label="Losses")
+        ax2.set_ylabel("Losses (kW)", color="red")
+
+        plt.title("EGoT Grid Impact Analysis")
         fig.tight_layout()
         plt.savefig(output_file)
-        logger.info(f"Plot saved to {output_file}")
+        logger.info("Plot saved to %s", output_file)
+
+
+def run_offline_suite(dss_path: str, topology_path: Optional[str], base_dir: str) -> None:
+    """Backward-compatible offline CSV batch runner."""
+    scenarios = [
+        ("Coordinated EIM", "data/scenario_eim.csv", "data/scenario_eim_results.csv"),
+        ("Baseline EIM", "data/scenario_eim_baseline.csv", "data/scenario_eim_baseline_results.csv"),
+        ("Coordinated Blackstart", "data/scenario_blackstart.csv", "data/scenario_blackstart_results.csv"),
+        ("Baseline Blackstart", "data/scenario_blackstart_baseline.csv", "data/scenario_blackstart_baseline_results.csv"),
+    ]
+    for label, in_rel, out_rel in scenarios:
+        print(f"Running offline OpenDSS simulation for {label}...")
+        sim = EGoTGridSim(dss_path, mapping_file=topology_path)
+        res = sim.run_time_series(os.path.join(base_dir, in_rel))
+        if res is not None:
+            out_path = os.path.join(base_dir, out_rel)
+            res.to_csv(out_path, index=False)
+            print(f"Generated {out_rel}")
+
+
+# ---------------------------------------------------------------------------
+# CLI Entrypoint
+# ---------------------------------------------------------------------------
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    base_dir = os.path.dirname(_SCRIPT_DIR)
+    parser = argparse.ArgumentParser(
+        description="EGoT OpenDSS Co-Simulation Driver (offline CSV replay or live concurrent mTLS)."
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["offline", "live"],
+        default="offline",
+        help="Execution mode: 'offline' replays data/scenario_*.csv; 'live' runs concurrent mTLS against egot-server (default: offline).",
+    )
+    parser.add_argument(
+        "--dss",
+        default=os.path.join(base_dir, "model/IEEE13Nodeckt.dss"),
+        help="Path to OpenDSS master .dss circuit file (default: model/IEEE13Nodeckt.dss).",
+    )
+    parser.add_argument(
+        "--server",
+        default="https://localhost:8443",
+        help="Base HTTPS URL of egot-server in live mode (default: https://localhost:8443).",
+    )
+    parser.add_argument(
+        "--ca",
+        default=os.path.join(base_dir, "ssl/ca.crt"),
+        help="Path to CA certificate for server verification in live mode (default: ssl/ca.crt).",
+    )
+    parser.add_argument(
+        "--topology",
+        default=None,
+        help="Path to feeder-agnostic DER topology JSON (required for --mode live; see config/der_topology.example.json).",
+    )
+    parser.add_argument(
+        "--scenario",
+        choices=["day-ahead", "eim", "blackstart", "reserve", "volt-var"],
+        default="eim",
+        help="Grid service scenario for --mode live (default: eim).",
+    )
+    parser.add_argument(
+        "--step-seconds",
+        type=int,
+        default=300,
+        help="Simulation step size in seconds (default: 300 = 5m).",
+    )
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=4,
+        help="Number of simulation steps to execute in live mode (default: 4).",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=4,
+        help="ThreadPoolExecutor worker count for concurrent per-DER mTLS requests; use 1 for deterministic debugging (default: 4).",
+    )
+    parser.add_argument(
+        "--out-dir",
+        default=os.path.join(base_dir, "data/runs"),
+        help="Directory for live step-level CSV and JSON exports (default: data/runs).",
+    )
+    parser.add_argument(
+        "--start-epoch",
+        type=int,
+        default=None,
+        help="Optional initial Unix epoch timestamp for /operator/clock in live mode.",
+    )
+    parser.add_argument(
+        "--power-kw",
+        type=float,
+        default=None,
+        help="Optional aggregate operator target power (kW) override.",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=10.0,
+        help="Per-request HTTP timeout in seconds (default: 10.0).",
+    )
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=2,
+        help="Per-request transient retry count (default: 2).",
+    )
+    parser.add_argument(
+        "--mock-dss",
+        action="store_true",
+        help="Use deterministic mock circuit backend instead of opendssdirect (for CI/smoke tests without OpenDSS).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = parse_args(argv)
+    base_dir = os.path.dirname(_SCRIPT_DIR)
+
+    if args.mode == "offline":
+        run_offline_suite(args.dss, args.topology, base_dir)
+        return 0
+
+    if not args.topology:
+        raise SystemExit("--topology <path> is required when running --mode live")
+
+    topology = load_topology(args.topology)
+    if args.mock_dss:
+        circuit: CircuitBackend = MockOpenDSSBackend(topology, args.scenario)
+    else:
+        circuit = OpenDSSBackend(args.dss, topology, args.step_seconds)
+
+    sim = LiveCoSimulator(
+        topology=topology,
+        circuit=circuit,
+        server_url=args.server,
+        ca_path=args.ca,
+        scenario=args.scenario,
+        step_seconds=args.step_seconds,
+        steps=args.steps,
+        workers=args.workers,
+        out_dir=args.out_dir,
+        start_epoch=args.start_epoch,
+        power_kw_override=args.power_kw,
+        timeout=args.timeout,
+        retries=args.retries,
+    )
+    try:
+        sim.run()
+    finally:
+        sim.close()
+    return 0
+
 
 if __name__ == "__main__":
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    dss_path = os.path.join(base_dir, 'model/IEEE13Nodeckt.dss')
-
-    # EIM (Scenario 2.1)
-    print("⚡ Running OpenDSS simulation for Coordinated EIM...")
-    sim_eim = EGoTGridSim(dss_path)
-    res_eim = sim_eim.run_time_series(os.path.join(base_dir, 'data/scenario_eim.csv'))
-    if res_eim is not None:
-        res_eim.to_csv(os.path.join(base_dir, 'data/scenario_eim_results.csv'), index=False)
-        print("Generated data/scenario_eim_results.csv")
-        
-    print("⚡ Running OpenDSS simulation for Baseline EIM...")
-    sim_eim_base = EGoTGridSim(dss_path)
-    res_eim_base = sim_eim_base.run_time_series(os.path.join(base_dir, 'data/scenario_eim_baseline.csv'))
-    if res_eim_base is not None:
-        res_eim_base.to_csv(os.path.join(base_dir, 'data/scenario_eim_baseline_results.csv'), index=False)
-        print("Generated data/scenario_eim_baseline_results.csv")
-
-    # Blackstart (Scenario 2.2)
-    print("⚡ Running OpenDSS simulation for Coordinated Blackstart...")
-    sim_bs = EGoTGridSim(dss_path)
-    res_bs = sim_bs.run_time_series(os.path.join(base_dir, 'data/scenario_blackstart.csv'))
-    if res_bs is not None:
-        res_bs.to_csv(os.path.join(base_dir, 'data/scenario_blackstart_results.csv'), index=False)
-        print("Generated data/scenario_blackstart_results.csv")
-        
-    print("⚡ Running OpenDSS simulation for Baseline Blackstart...")
-    sim_bs_base = EGoTGridSim(dss_path)
-    res_bs_base = sim_bs_base.run_time_series(os.path.join(base_dir, 'data/scenario_blackstart_baseline.csv'))
-    if res_bs_base is not None:
-        res_bs_base.to_csv(os.path.join(base_dir, 'data/scenario_blackstart_baseline_results.csv'), index=False)
-        print("Generated data/scenario_blackstart_baseline_results.csv")
+    raise SystemExit(main())

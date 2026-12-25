@@ -29,3 +29,8 @@ logs/
 *.db
 *.db-wal
 *.db-shm
+
+# Python & simulation runtime artifacts
+__pycache__/
+*.py[cod]
+data/runs/

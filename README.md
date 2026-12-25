@@ -20,8 +20,10 @@ All active IEEE 2030.5 function sets and the operator scheduler/settlement engin
   - `Bill` (`/bill`, `/bill/{id1}/ca/{id2}/actbp`, `/bill/{id1}/ca/{id2}/bp`, `/bill/{id1}/ca/{id2}/ver`)
   - `PPY` (`/ppy`, `/ppy/{id1}/ab`, `/ppy/{id1}/cr`)
 - **Operator orchestration endpoints (same server, live SQLite store):**
-  - `POST /operator/schedule` — schedules live `FlowReservationRequest`s (EIM 5-min, Day-Ahead hourly, or feeder-aware) and persists `FlowReservationResponse` (`/frp`) + `DERControl` (`/derp/1/derc`, `/derp/1/actderc`) records.
-  - `POST /operator/settlement` — reconciles verified `MUP` telemetry against scheduled `DERControl` commitments using the active `TariffProfile` rate and writes settled credit records to `Bill` (`/bill/.../actbp`, `/bill/.../ver`) and `PPY` (`/ppy/.../ab`, `/ppy/.../cr`).
+  - `GET`/`POST /operator/clock` — reads, pins (`epoch_seconds`), advances (`advance_seconds`), or resets (`reset: true`) the server's simulated clock shared with `/tm` (`TimeOfUse`) and operator timestamps.
+  - `POST /operator/schedule` — schedules live `FlowReservationRequest`s (EIM 5-min, Day-Ahead hourly, or feeder-aware with optional `topology`) and persists `FlowReservationResponse` (`/frp`) + `DERControl` (`/derp/1/derc`, `/derp/1/actderc`) records.
+  - `POST /operator/dr` — reads live `LoadShedAvailability` (`/edev/{id}/lsl`) records, runs `DRScheduler` / `FeederAwareDispatcher.ScheduleDR` (with optional `topology`), and persists `EndDeviceControl` (`/dr/1/edc`, `/dr/1/actedc`) records for Blackstart cold-load pickup and Reserve dispatch.
+  - `POST /operator/settlement` — reconciles verified `MUP` telemetry (interpreting IEEE 2030.5 `ReadingType.FlowDirection` and `Uom`) against scheduled `DERControl` commitments using the active `TariffProfile` rate and writes settled credit records to `Bill` (`/bill/.../actbp`, `/bill/.../ver`) and `PPY` (`/ppy/.../ab`, `/ppy/.../cr`).
 - **Excluded from `egot-server`:** `File`, `BRS`, `SDevice`, and separate `DERP` services.
 - **Transport security:** Standard TLS 1.2+ mTLS directly on `egot-server` (peer certificates read directly from `r.TLS.PeerCertificates`, compatible with standard Go/Python TLS clients).
 
@@ -30,8 +32,9 @@ All active IEEE 2030.5 function sets and the operator scheduler/settlement engin
 1. **Generate local mTLS certificates** (requires `openssl`):
    ```shell
    make ssl-refresh
-   make ssl-clients N=5   # optional: ssl/client-0001.crt ... ssl/client-0005.crt
+   make ssl-clients N=5   # ssl/client-0001.crt ... ssl/client-0005.crt
    ```
+   `scripts/gen-ssl.sh` issues `ssl/server.crt` with SANs `DNS:egot.internal.com,DNS:localhost,IP:127.0.0.1` so Python clients connecting to `https://localhost:8443` verify the server certificate cleanly.
 
 2. **Build and run `egot-server`:**
    ```shell
@@ -43,8 +46,9 @@ All active IEEE 2030.5 function sets and the operator scheduler/settlement engin
 
 3. **Run tests:**
    ```shell
-   go test -race ./...
    go vet ./...
+   go test -race ./...
+   python3 -m unittest -v scripts/test_egot_sim_live.py
    ```
 
 ### Host Entry (Optional)
@@ -71,19 +75,88 @@ The 6 GMLC common grid services are documented across all 5 ESI phases in `lifec
 - `lifecycles/regulation.md` (5-min EIM `FlowReservation`)
 - `lifecycles/reserve.md` (`FlowReservation` + `EDevice` `/lsl`)
 - `lifecycles/blackstart.md` (DR `EndDeviceControl` cold-load pickup + DERP Frequency-Watt)
-- `lifecycles/frequency_response.md` (`DER`/`DERP` Frequency-Watt)
-- `lifecycles/voltage_management.md` (`DER`/`DERP` Volt-Var)
+- `lifecycles/frequency_response.md` (`DER`/`DERP` Frequency-Watt — readable/configurable via `DER`/`DERCurve` routes; transient dynamics are out of scope for OpenDSS steady-state simulation)
+- `lifecycles/voltage_management.md` (`DER`/`DERP` Volt-Var `CurveType=11` — closed-loop in OpenDSS)
 
-## OpenDSS Simulation
+## OpenDSS Live Co-Simulation (`scripts/egot_sim.py`)
 
-The platform includes an OpenDSS distribution feeder simulation script using the IEEE 13-node feeder model:
+`scripts/egot_sim.py` couples OpenDSS (`model/IEEE13Nodeckt.dss` or any OEDISI / SMART-DS circuit) to `egot-server` over live, concurrent, per-DER mTLS across all 5 ESI lifecycle phases (`Registration → Scheduling → Operation → Verify → Settlement`).
 
-- `scripts/egot_sim.py`: OpenDSS time-series feeder impact runner (currently reads CSV telemetry).
-- `model/IEEE13Nodeckt.dss`: Standard IEEE 13-node distribution feeder model.
+### 1. Generate Client Certs and Feeder-Agnostic Topology JSON
 
 ```shell
-python3 scripts/egot_sim.py
+make ssl-refresh
+make ssl-clients N=5
+
+python3 scripts/gen_topology.py \
+  --ssl-dir ssl \
+  --feeder IEEE13Nodeckt \
+  --default-kv 0.24 \
+  --buses 671,632,680 \
+  --capacity-kw 50 \
+  --output config/der_topology.json
 ```
+
+See [config/der_topology.example.json](config/der_topology.example.json) for the schema (`feeder`, `default_kv`, `node_capacities`, `ders` with `bus`, `kv`, `phases`, `cert`, `key`, `lfdi`, and 12-digit §6.3.3 `sfdi`).
+
+> **Swapping in OEDISI / SMART-DS Feeders & Secondary Base Voltage (`0.24 kV`):**
+> No IEEE 13-node bus name (`671`) is hardcoded in live mode — point `--dss` at your OEDISI / SMART-DS master `.dss` file and pass a matching `--topology` JSON mapping DERs to secondary bus names. `default_kv` defaults to `0.24` kV (standard secondary) and is never silently overridden to `2.4` kV. On primary-only models such as `model/IEEE13Nodeckt.dss` where bus `671` operates at 4.16 kV L-L (2.4 kV L-N), either attach DERs to secondary buses behind a service transformer or explicitly set per-DER `kv` in your topology JSON.
+
+### 2. Start `egot-server`
+
+```shell
+make run-server
+```
+
+### 3. Run Concurrent Live mTLS Co-Simulation
+
+```shell
+# 5-minute EIM (alternating injection / load absorption across steps)
+python3 scripts/egot_sim.py \
+  --mode live \
+  --dss model/IEEE13Nodeckt.dss \
+  --server https://localhost:8443 \
+  --ca ssl/ca.crt \
+  --topology config/der_topology.json \
+  --scenario eim \
+  --step-seconds 300 \
+  --steps 12 \
+  --workers 5 \
+  --out-dir data/runs
+
+# Closed-loop Volt-Var (CurveType=11: AllBusMagPu -> local curve eval -> kvar -> Solve -> MUP)
+python3 scripts/egot_sim.py \
+  --mode live \
+  --dss model/IEEE13Nodeckt.dss \
+  --server https://localhost:8443 \
+  --ca ssl/ca.crt \
+  --topology config/der_topology.json \
+  --scenario volt-var \
+  --step-seconds 300 \
+  --steps 12 \
+  --workers 5 \
+  --out-dir data/runs
+
+# Other scenarios: day-ahead (--step-seconds 3600), blackstart, reserve
+# Use --workers 1 for deterministic debugging, or --mock-dss to smoke-test without opendssdirect.
+```
+
+Each live run exports step-level metrics (bus min/avg/max `pu`, losses `kW`, scheduled vs. `MUP`-verified `kWh`/`kvarh`, settled `Bill`/`PPY` credit, and per-step HTTP status counts + p50/p95 latency) to `<out-dir>/<scenario>_steps.csv` and `<out-dir>/<scenario>_summary.json`.
+
+### Offline CSV Replay (Backward Compatible)
+
+```shell
+python3 scripts/egot_sim.py --mode offline --dss model/IEEE13Nodeckt.dss
+```
+
+### IEEE 2030.5 `FlowDirection` Sign Conventions
+
+| Service Mode | IEEE 2030.5 `MUP` (`ReadingType` + `Reading.value`) | `internal/operator` | OpenDSS `Generator` |
+|---|---|---|---|
+| Injection / Generation | `FlowDirection=19` (Reverse), `value >= 0`, `Uom=72` (Wh) | `+kW` / `+kWh` | `kW > 0` |
+| Load / Charging / Absorption | `FlowDirection=1` (Forward), `value >= 0`, `Uom=72` (Wh) | `-kW` / `-kWh` | `kW < 0` |
+| Reactive Injection / Absorption | `FlowDirection=19` / `1`, `value >= 0`, `Uom=73` (varh) | `+kvar` / `-kvar` | `kvar > 0` / `< 0` |
+| Bus Voltage | `FlowDirection=0` (N/A), `value = V`, `Uom=29` (V) | Ignored for `kWh` | `AllBusMagPu * kV * 1000` |
 
 ## Documentation
 

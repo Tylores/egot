@@ -1,0 +1,350 @@
+#!/usr/bin/env python3
+"""End-to-end live mTLS co-simulation tests for scripts/egot_sim.py and scripts/gen_topology.py.
+
+Spins up a real compiled ``cmd/egot-server`` binary with ephemeral ECDSA P-256
+PKI (CA + localhost server cert + 3 distinct DER client certs) and a temporary
+SQLite database, then runs ``egot_sim.py --mode live --mock-dss`` concurrently
+across multiple scenarios (eim, volt-var, blackstart, reserve) to verify all 5
+ESI lifecycle phases over real TLS 1.2+ mTLS.
+"""
+
+from __future__ import annotations
+
+import csv
+import datetime
+import ipaddress
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+import egot_sim  # noqa: E402
+import gen_topology  # noqa: E402
+
+
+def _free_tcp_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _write_key_and_cert(
+    cert: x509.Certificate,
+    key: ec.EllipticCurvePrivateKey,
+    cert_path: str,
+    key_path: str,
+) -> None:
+    with open(cert_path, "wb") as f:
+        f.write(cert.public_bytes(serialization.Encoding.PEM))
+    with open(key_path, "wb") as f:
+        f.write(
+            key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.TraditionalOpenSSL,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+        )
+
+
+def generate_ephemeral_pki(ssl_dir: str, num_clients: int = 3) -> None:
+    """Create ephemeral CA, localhost server cert, and N client certs in ssl_dir."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    ca_subj = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "EGoT Test CA")])
+    ca_cert = (
+        x509.CertificateBuilder()
+        .subject_name(ca_subj)
+        .issuer_name(ca_subj)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(hours=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=False,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    _write_key_and_cert(
+        ca_cert, ca_key, os.path.join(ssl_dir, "ca.crt"), os.path.join(ssl_dir, "ca.key")
+    )
+
+    srv_key = ec.generate_private_key(ec.SECP256R1())
+    srv_cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")]))
+        .issuer_name(ca_subj)
+        .public_key(srv_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(hours=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName(
+                [
+                    x509.DNSName("localhost"),
+                    x509.IPAddress(ipaddress.IPv4Address("127.0.0.1")),
+                ]
+            ),
+            critical=False,
+        )
+        .add_extension(
+            x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    _write_key_and_cert(
+        srv_cert,
+        srv_key,
+        os.path.join(ssl_dir, "server.crt"),
+        os.path.join(ssl_dir, "server.key"),
+    )
+
+    for idx in range(1, num_clients + 1):
+        cli_key = ec.generate_private_key(ec.SECP256R1())
+        cli_cert = (
+            x509.CertificateBuilder()
+            .subject_name(
+                x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, f"user-{idx:04d}")])
+            )
+            .issuer_name(ca_subj)
+            .public_key(cli_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - datetime.timedelta(hours=1))
+            .not_valid_after(now + datetime.timedelta(days=1))
+            .add_extension(
+                x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False
+            )
+            .sign(ca_key, hashes.SHA256())
+        )
+        _write_key_and_cert(
+            cli_cert,
+            cli_key,
+            os.path.join(ssl_dir, f"client-{idx:04d}.crt"),
+            os.path.join(ssl_dir, f"client-{idx:04d}.key"),
+        )
+
+
+def wait_for_port(host: str, port: int, timeout: float = 10.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=0.25):
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f"Server on {host}:{port} did not become ready within {timeout}s")
+
+
+class TestTopologyAndVoltVarMath(unittest.TestCase):
+    def test_sfdi_matches_ieee_2030_5_canonical_vectors(self) -> None:
+        # Must match sep/utils_test.go §6.3.3 test vectors verbatim.
+        self.assertEqual(
+            gen_topology.compute_sfdi("090B816C10000000000000000000000000000000"),
+            "024279835532",
+        )
+        self.assertEqual(
+            gen_topology.compute_sfdi("3E4F45AB30000000000000000000000000000000"),
+            "167261211391",
+        )
+
+    def test_volt_var_curve_evaluation(self) -> None:
+        pts = [(92.0, 44.0), (98.0, 0.0), (102.0, 0.0), (108.0, -44.0)]
+        # Inside deadband -> 0 kvar
+        self.assertAlmostEqual(egot_sim.eval_volt_var_curve(1.00, pts, 5.0), 0.0)
+        # High voltage (1.05 pu = halfway between 102% and 108%) -> -22% of 5 kvar = -1.1 kvar
+        self.assertAlmostEqual(egot_sim.eval_volt_var_curve(1.05, pts, 5.0), -1.1, places=4)
+        # Low voltage (0.95 pu = halfway between 92% and 98%) -> +22% of 5 kvar = +1.1 kvar
+        self.assertAlmostEqual(egot_sim.eval_volt_var_curve(0.95, pts, 5.0), 1.1, places=4)
+        # Clamped beyond 108% -> -44% of 5 kvar = -2.2 kvar
+        self.assertAlmostEqual(egot_sim.eval_volt_var_curve(1.12, pts, 5.0), -2.2, places=4)
+
+
+class TestLiveMTLSClosedLoop(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._tmpdir = tempfile.TemporaryDirectory(prefix="egot_live_test_")
+        cls.tmpdir = cls._tmpdir.name
+        cls.binary = os.path.join(cls.tmpdir, "egot-server")
+        subprocess.run(
+            ["go", "build", "-o", cls.binary, "./cmd/egot-server"],
+            cwd=REPO_ROOT,
+            check=True,
+        )
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._tmpdir.cleanup()
+
+    def _run_scenario(self, scenario: str, steps: int = 2, step_seconds: int = 300) -> dict:
+        run_dir = tempfile.mkdtemp(prefix=f"run_{scenario}_", dir=self.tmpdir)
+        ssl_dir = os.path.join(run_dir, "ssl")
+        out_dir = os.path.join(run_dir, "out")
+        os.makedirs(ssl_dir, exist_ok=True)
+        generate_ephemeral_pki(ssl_dir, num_clients=3)
+
+        # Use non-IEEE-13-node SMART-DS-style secondary bus names at 0.24 kV
+        # to prove zero hardcoded bus "671" or silent 2.4 kV overrides.
+        topo_path = os.path.join(run_dir, "topology.json")
+        topo_dict = gen_topology.build_topology(
+            ssl_dir=ssl_dir,
+            feeder="SMART-DS-Secondary-Test",
+            default_kv=0.24,
+            buses=["smartds_sec_101", "smartds_sec_202"],
+            phases=1,
+            capacity_kw=50.0,
+            rated_kw=10.0,
+            rated_kvar=5.0,
+        )
+        with open(topo_path, "w", encoding="utf-8") as f:
+            json.dump(topo_dict, f, indent=2)
+
+        port = _free_tcp_port()
+        db_path = os.path.join(run_dir, "egot.db")
+        proc = subprocess.Popen(
+            [
+                self.binary,
+                "-addr",
+                f"127.0.0.1:{port}",
+                "-db",
+                db_path,
+                "-ssl",
+                ssl_dir,
+                "-cert",
+                os.path.join(ssl_dir, "server.crt"),
+                "-key",
+                os.path.join(ssl_dir, "server.key"),
+            ],
+            cwd=REPO_ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            wait_for_port("127.0.0.1", port, timeout=10.0)
+            rc = egot_sim.main(
+                [
+                    "--mode",
+                    "live",
+                    "--mock-dss",
+                    "--server",
+                    f"https://127.0.0.1:{port}",
+                    "--ca",
+                    os.path.join(ssl_dir, "ca.crt"),
+                    "--topology",
+                    topo_path,
+                    "--scenario",
+                    scenario,
+                    "--step-seconds",
+                    str(step_seconds),
+                    "--steps",
+                    str(steps),
+                    "--workers",
+                    "3",
+                    "--start-epoch",
+                    "1735128000",
+                    "--out-dir",
+                    out_dir,
+                ]
+            )
+            self.assertEqual(rc, 0)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+            if proc.stdout is not None:
+                proc.stdout.close()
+            if proc.stderr is not None:
+                proc.stderr.close()
+
+        summary_path = os.path.join(out_dir, f"{scenario}_summary.json")
+        csv_path = os.path.join(out_dir, f"{scenario}_steps.csv")
+        self.assertTrue(os.path.exists(summary_path))
+        self.assertTrue(os.path.exists(csv_path))
+
+        with open(csv_path, "r", encoding="utf-8") as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual(len(rows), steps)
+
+        with open(summary_path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def test_eim_bidirectional_concurrent_mtls(self) -> None:
+        summary = self._run_scenario("eim", steps=2, step_seconds=300)
+        self.assertEqual(summary["feeder"], "SMART-DS-Secondary-Test")
+        self.assertAlmostEqual(summary["default_kv"], 0.24)
+        self.assertEqual(summary["boot_latency"]["errors"], 0)
+
+        s0, s1 = summary["step_records"]
+        self.assertEqual(s0["http_errors"], 0)
+        self.assertEqual(s1["http_errors"], 0)
+        # Step 0 injects (+2.0 kWh, FlowDirection=19 Reverse -> $0.300).
+        # Step 1 absorbs (-1.5 kWh, FlowDirection=1 Forward -> net +0.5 kWh -> $0.075).
+        self.assertEqual(s0["scheduled_events"], 3)
+        self.assertEqual(s1["scheduled_events"], 3)
+        self.assertAlmostEqual(s0["verified_kwh"], 2.0, places=4)
+        self.assertAlmostEqual(s1["verified_kwh"], -1.5, places=4)
+        self.assertAlmostEqual(s0["cumulative_bill_credit_usd"], 0.300, places=3)
+        self.assertAlmostEqual(s1["cumulative_bill_credit_usd"], 0.075, places=3)
+        self.assertEqual(s1["cumulative_bill_credit_usd"], s1["cumulative_ppy_credit_usd"])
+
+    def test_volt_var_closed_loop_curve_dispatch(self) -> None:
+        summary = self._run_scenario("volt-var", steps=2, step_seconds=300)
+        s0, s1 = summary["step_records"]
+        self.assertEqual(s0["http_errors"], 0)
+        self.assertEqual(s1["http_errors"], 0)
+        # Step 0 sees high voltage (1.055 pu) -> absorbs vars (Q < 0).
+        # Step 1 sees low voltage (0.945 pu) -> injects vars (Q > 0).
+        self.assertLess(s0["total_q_kvar"], 0.0)
+        self.assertGreater(s1["total_q_kvar"], 0.0)
+        self.assertLess(s0["verified_kvarh"], 0.0)
+        self.assertGreater(s1["verified_kvarh"], 0.0)
+        self.assertGreater(s1["cumulative_bill_credit_usd"], 0.0)
+
+    def test_blackstart_dr_dispatch(self) -> None:
+        summary = self._run_scenario("blackstart", steps=2, step_seconds=300)
+        s0, s1 = summary["step_records"]
+        self.assertEqual(s0["http_errors"], 0)
+        self.assertEqual(s1["http_errors"], 0)
+        self.assertEqual(s0["dr_events"], 3)
+        self.assertGreater(s0["verified_kwh"], 0.0)
+
+    def test_reserve_combined_dr_and_frq(self) -> None:
+        summary = self._run_scenario("reserve", steps=2, step_seconds=300)
+        s0, s1 = summary["step_records"]
+        self.assertEqual(s0["http_errors"], 0)
+        self.assertEqual(s1["http_errors"], 0)
+        self.assertEqual(s0["dr_events"], 3)
+        self.assertEqual(s0["scheduled_events"], 3)
+        self.assertGreater(s1["cumulative_bill_credit_usd"], 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
