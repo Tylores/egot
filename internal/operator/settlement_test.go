@@ -271,3 +271,168 @@ func TestDRScheduler_NegativePowerTargetAndShortLFDI(t *testing.T) {
 		t.Fatalf("expected 2 DR events for -12kW shed, got %d", len(scheduled))
 	}
 }
+
+func TestSettlementEngine_FlowDirectionAndUom(t *testing.T) {
+	e := &SettlementEngine{}
+	start := sep.TimeType(1700000000)
+	dirFwd := FlowDirectionForward // 1: grid -> premises (load/absorption) => negative in operator convention
+	dirRev := FlowDirectionReverse // 19: DER -> grid (generation/injection) => positive in operator convention
+	dirNet := FlowDirectionNet     // 4: |Forward| - |Reverse| => negated in operator convention
+	uomW := UomRealPowerW          // 38
+	uomWh := UomRealEnergyWh       // 72
+	uomVarh := UomReactiveVarh     // 73
+	uomV := UomVoltage             // 29
+
+	t.Run("reverse flowDirection (19) represents positive generation/injection in W and Wh", func(t *testing.T) {
+		// Scheduled: +10 kW for 300s (5m) = +0.8333... kWh
+		// Delivered via Wh (Uom=72, FlowDirection=19): +833.33... -> 833 Wh = 0.833 kWh
+		// Also include VARh (Uom=73) and Voltage (Uom=29) readings that must be ignored for active kWh.
+		controls := []*sep.DERControl{
+			{
+				RandomizableEvent: &sep.RandomizableEvent{
+					Event: &sep.Event{
+						Interval: &sep.DateTimeInterval{Start: &start, Duration: 3600},
+					},
+				},
+				DERControlBase: &sep.DERControlBase{
+					OpModTargetW: &sep.ActivePowerControlType{
+						ActivePower: &sep.ActivePower{Value: 10000}, // +10 kWh
+					},
+				},
+			},
+		}
+		readings := []*sep.MirrorUsagePoint{
+			{
+				MirrorMeterReading: []*sep.MirrorMeterReading{
+					{
+						ReadingType: &sep.ReadingType{FlowDirection: &dirRev, Uom: &uomWh},
+						Reading: &sep.Reading{
+							ReadingBase: &sep.ReadingBase{
+								Value:      10000, // 10,000 Wh reverse = +10.0 kWh injection
+								TimePeriod: &sep.DateTimeInterval{Start: &start, Duration: 3600},
+							},
+						},
+					},
+					{
+						ReadingType: &sep.ReadingType{FlowDirection: &dirRev, Uom: &uomVarh},
+						Reading: &sep.Reading{
+							ReadingBase: &sep.ReadingBase{
+								Value:      5000, // reactive varh must NOT be added to active kWh
+								TimePeriod: &sep.DateTimeInterval{Start: &start, Duration: 3600},
+							},
+						},
+					},
+					{
+						ReadingType: &sep.ReadingType{Uom: &uomV},
+						Reading: &sep.Reading{
+							ReadingBase: &sep.ReadingBase{
+								Value:      240, // voltage V must NOT be added to active kWh
+								TimePeriod: &sep.DateTimeInterval{Start: &start, Duration: 3600},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		rep := e.CalculateSettlement("LFDI-REV", controls, readings, 0.15)
+		if !almostEqual(rep.EnergyDelivered, 10.0, 1e-9) {
+			t.Errorf("EnergyDelivered = %.6f, want 10.0", rep.EnergyDelivered)
+		}
+		if !almostEqual(rep.Accuracy, 1.0, 1e-9) {
+			t.Errorf("Accuracy = %.6f, want 1.0", rep.Accuracy)
+		}
+		if !almostEqual(rep.CreditUSD, 1.50, 1e-9) {
+			t.Errorf("CreditUSD = %.6f, want 1.50", rep.CreditUSD)
+		}
+	})
+
+	t.Run("forward flowDirection (1) represents negative load/absorption in W and Wh", func(t *testing.T) {
+		// Scheduled: -6,000 W for 1800s (30m) = -3.0 kWh (load / charging commitment)
+		// Delivered via Forward (FlowDirection=1, Uom=38): positive 6,000 W => -3.0 kWh
+		controls := []*sep.DERControl{
+			{
+				RandomizableEvent: &sep.RandomizableEvent{
+					Event: &sep.Event{
+						Interval: &sep.DateTimeInterval{Start: &start, Duration: 1800},
+					},
+				},
+				DERControlBase: &sep.DERControlBase{
+					OpModTargetW: &sep.ActivePowerControlType{
+						ActivePower: &sep.ActivePower{Value: -6000},
+					},
+				},
+			},
+		}
+		readings := []*sep.MirrorUsagePoint{
+			{
+				MirrorMeterReading: []*sep.MirrorMeterReading{
+					{
+						ReadingType: &sep.ReadingType{FlowDirection: &dirFwd, Uom: &uomW},
+						Reading: &sep.Reading{
+							ReadingBase: &sep.ReadingBase{
+								Value:      6000, // positive per IEEE 2030.5 Forward rule -> -3.0 kWh in operator frame
+								TimePeriod: &sep.DateTimeInterval{Start: &start, Duration: 1800},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		rep := e.CalculateSettlement("LFDI-FWD", controls, readings, 0.20)
+		if !almostEqual(rep.EnergyScheduled, -3.0, 1e-9) {
+			t.Errorf("EnergyScheduled = %.6f, want -3.0", rep.EnergyScheduled)
+		}
+		if !almostEqual(rep.EnergyDelivered, -3.0, 1e-9) {
+			t.Errorf("EnergyDelivered = %.6f, want -3.0", rep.EnergyDelivered)
+		}
+		if !almostEqual(rep.Accuracy, 1.0, 1e-9) {
+			t.Errorf("Accuracy = %.6f, want 1.0", rep.Accuracy)
+		}
+		if !almostEqual(rep.CreditUSD, 0.60, 1e-9) {
+			t.Errorf("CreditUSD = %.6f, want 0.60", rep.CreditUSD)
+		}
+	})
+
+	t.Run("net flowDirection (4) negates grid-to-premises net load into operator convention", func(t *testing.T) {
+		// Net = -2000 Wh (net export of 2 kWh) => +2.0 kWh injection
+		controls := []*sep.DERControl{
+			{
+				RandomizableEvent: &sep.RandomizableEvent{
+					Event: &sep.Event{
+						Interval: &sep.DateTimeInterval{Start: &start, Duration: 3600},
+					},
+				},
+				DERControlBase: &sep.DERControlBase{
+					OpModTargetW: &sep.ActivePowerControlType{
+						ActivePower: &sep.ActivePower{Value: 2000},
+					},
+				},
+			},
+		}
+		readings := []*sep.MirrorUsagePoint{
+			{
+				MirrorMeterReading: []*sep.MirrorMeterReading{
+					{
+						ReadingType: &sep.ReadingType{FlowDirection: &dirNet, Uom: &uomWh},
+						Reading: &sep.Reading{
+							ReadingBase: &sep.ReadingBase{
+								Value:      -2000,
+								TimePeriod: &sep.DateTimeInterval{Start: &start, Duration: 3600},
+							},
+						},
+					},
+				},
+			},
+		}
+		rep := e.CalculatePerformance("LFDI-NET", controls, readings)
+		if !almostEqual(rep.EnergyDelivered, 2.0, 1e-9) {
+			t.Errorf("EnergyDelivered = %.6f, want 2.0", rep.EnergyDelivered)
+		}
+		if !almostEqual(rep.Accuracy, 1.0, 1e-9) {
+			t.Errorf("Accuracy = %.6f, want 1.0", rep.Accuracy)
+		}
+	})
+}
+

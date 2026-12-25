@@ -6,6 +6,42 @@ import (
 	"github.com/Tylores/egot/sep"
 )
 
+// IEEE 2030.5 FlowDirection & Sign-Convention Conversion Table
+// ============================================================
+// IEEE 2030.5 uses IEC 61968-9 FlowDirectionType (see sep/sep.go lines 2694–2720)
+// in the Generator/Producer frame of reference. At the utility-to-premises PCC
+// meter boundary, "Forward" is power delivered from the grid to the premises
+// (load / absorption), and "Reverse" is power backfed from the premises/DER to
+// the grid (generation / injection):
+//
+//   | IEEE 2030.5 MUP (ReadingType.FlowDirection) | Meaning (Grid->Premises PCC) | Reading.value | internal/operator (+ = inject, - = load) | OpenDSS Generator.kW |
+//   |---------------------------------------------|------------------------------|---------------|------------------------------------------|----------------------|
+//   | 1  (Forward)                                | Delivered to premises (load) | >= 0 (|val|)  | Negative (-|val|)                        | < 0 (load/charging)  |
+//   | 19 (Reverse)                                | Received from DER (inject)   | >= 0 (|val|)  | Positive (+|val|)                        | > 0 (injection)      |
+//   | 4  (Net = |Forward| - |Reverse|)            | Net load (+load, -inject)    | Signed        | Negated (-val)                           | -val                 |
+//   | 0 / omitted (Not Applicable)                | Legacy signed convention     | Signed        | Direct (+val: +inject, -load)            | +val                 |
+//
+// Supported ReadingType.Uom values (IEC 61968-9, sep/sep.go lines 2902–2935):
+//   - 38 (W) or 0 / omitted: Average real power in Watts over Reading.timePeriod.duration
+//     -> kWh = (signedW * dt) / (3600 * 1000)
+//   - 72 (Wh): Real energy in Watt-hours (already integrated over interval)
+//     -> kWh = signedWh / 1000
+//   - Other UOMs (e.g., 29 = V, 63 = var, 73 = varh, 33 = Hz): Ignored for active-energy
+//     kWh settlement so reactive power and voltage telemetry do not corrupt active kWh.
+const (
+	FlowDirectionNotApplicable sep.FlowDirectionType = 0
+	FlowDirectionForward       sep.FlowDirectionType = 1
+	FlowDirectionNet           sep.FlowDirectionType = 4
+	FlowDirectionReverse       sep.FlowDirectionType = 19
+
+	UomNotApplicable sep.UomType = 0
+	UomVoltage       sep.UomType = 29
+	UomRealPowerW    sep.UomType = 38
+	UomReactiveVar   sep.UomType = 63
+	UomRealEnergyWh  sep.UomType = 72
+	UomReactiveVarh  sep.UomType = 73
+)
+
 // PerformanceReport summarizes how well a DER followed its instructions
 // and the resulting monetary settlement credit.
 type PerformanceReport struct {
@@ -21,20 +57,60 @@ type PerformanceReport struct {
 // SettlementEngine compares schedules against actual telemetry.
 type SettlementEngine struct{}
 
-func readingEnergyKWh(rb *sep.ReadingBase, rt *sep.ReadingType) float64 {
+// applyFlowDirection converts a raw scaled Reading.value into the internal/operator
+// sign convention (+ = injection/generation, - = load/absorption) based on
+// ReadingType.FlowDirection.
+func applyFlowDirection(raw float64, rt *sep.ReadingType) float64 {
+	if rt == nil || rt.FlowDirection == nil {
+		return raw
+	}
+	switch *rt.FlowDirection {
+	case FlowDirectionForward:
+		// Forward (grid -> premises) values are positive magnitudes representing load/absorption.
+		return -math.Abs(raw)
+	case FlowDirectionReverse:
+		// Reverse (DER -> grid) values are positive magnitudes representing generation/injection.
+		return math.Abs(raw)
+	case FlowDirectionNet:
+		// Net = |Forward| - |Reverse| (positive = net load), so negate for injection-positive convention.
+		return -raw
+	default:
+		// 0 (Not Applicable) or unspecified: preserve legacy signed convention.
+		return raw
+	}
+}
+
+// readingEnergyKWh converts a MirrorMeterReading sample into signed active energy (kWh)
+// in internal/operator sign convention (+ = injection, - = load).
+// Returns (0, false) for non-active-energy UOMs (such as voltage V or reactive var/varh).
+func readingEnergyKWh(rb *sep.ReadingBase, rt *sep.ReadingType) (float64, bool) {
 	if rb == nil {
-		return 0
+		return 0, false
 	}
-	dt := 3600.0 // default to 1 hour (3600 seconds) if missing
-	if rb.TimePeriod != nil && rb.TimePeriod.Duration > 0 {
-		dt = float64(rb.TimePeriod.Duration)
+
+	uom := UomNotApplicable
+	if rt != nil && rt.Uom != nil {
+		uom = *rt.Uom
 	}
+	if uom != UomNotApplicable && uom != UomRealPowerW && uom != UomRealEnergyWh {
+		return 0, false
+	}
+
 	scale := 1.0
 	if rt != nil && rt.PowerOfTenMultiplier != nil {
 		scale = math.Pow10(int(*rt.PowerOfTenMultiplier))
 	}
-	watts := float64(rb.Value) * scale
-	return (watts * dt) / (3600.0 * 1000.0)
+	scaled := applyFlowDirection(float64(rb.Value)*scale, rt)
+
+	if uom == UomRealEnergyWh {
+		return scaled / 1000.0, true
+	}
+
+	dt := 3600.0 // default to 1 hour (3600 seconds) if missing
+	if rb.TimePeriod != nil && rb.TimePeriod.Duration > 0 {
+		dt = float64(rb.TimePeriod.Duration)
+	}
+	return (scaled * dt) / (3600.0 * 1000.0), true
 }
 
 // CalculatePerformance compares a list of controls against usage telemetry.
@@ -51,7 +127,9 @@ func (e *SettlementEngine) CalculatePerformance(lfdi string, controls []*sep.DER
 				continue
 			}
 			if mmr.Reading != nil && mmr.Reading.ReadingBase != nil {
-				totalDelivered += readingEnergyKWh(mmr.Reading.ReadingBase, mmr.ReadingType)
+				if kwh, ok := readingEnergyKWh(mmr.Reading.ReadingBase, mmr.ReadingType); ok {
+					totalDelivered += kwh
+				}
 			}
 			for _, rs := range mmr.MirrorReadingSet {
 				if rs == nil {
@@ -59,7 +137,9 @@ func (e *SettlementEngine) CalculatePerformance(lfdi string, controls []*sep.DER
 				}
 				for _, rd := range rs.Reading {
 					if rd != nil && rd.ReadingBase != nil {
-						totalDelivered += readingEnergyKWh(rd.ReadingBase, mmr.ReadingType)
+						if kwh, ok := readingEnergyKWh(rd.ReadingBase, mmr.ReadingType); ok {
+							totalDelivered += kwh
+						}
 					}
 				}
 			}
