@@ -1,0 +1,143 @@
+package sep
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"testing"
+)
+
+func TestFormatSFDI_IEEE2030_5_Section6_3_3(t *testing.T) {
+	tests := []struct {
+		name     string
+		lfdi     string
+		wantStr  string
+		wantUint SFDIType
+	}{
+		{
+			// IEEE 2030.5 §6.3.3 example:
+			// 0x090B816C1 = 2427983553 -> "02427983553"
+			// sum = 0+2+4+2+7+9+8+3+5+5+3 = 48 -> check digit = (10 - 8) % 10 = 2
+			name:     "leading zero 11-digit prefix preserves 12-digit zero padding",
+			lfdi:     "090B816C1A000000000000000000000000000000",
+			wantStr:  "024279835532",
+			wantUint: 24279835532,
+		},
+		{
+			// CSIP / IEEE 2030.5 test vector:
+			// 0x3E4F45AB3 = 16726121139 -> sum = 1+6+7+2+6+1+2+1+1+3+9 = 39 -> check = 1
+			name:     "11-digit prefix with plain sum check digit (not Luhn)",
+			lfdi:     "3E4F45AB31B5D123456789ABCDEF0123456789AB",
+			wantStr:  "167261211391",
+			wantUint: 167261211391,
+		},
+		{
+			// All zeros: 0x000000000 -> "00000000000" -> sum = 0 -> check = 0 -> "000000000000"
+			name:     "all zeros",
+			lfdi:     "0000000000000000000000000000000000000000",
+			wantStr:  "000000000000",
+			wantUint: 0,
+		},
+		{
+			// Max 36-bit value: 0xFFFFFFFFF = 68719476735
+			// sum = 6+8+7+1+9+4+7+6+7+3+5 = 63 -> check = (10 - 3) % 10 = 7
+			name:     "max 36-bit value",
+			lfdi:     "FFFFFFFFF0000000000000000000000000000000",
+			wantStr:  "687194767357",
+			wantUint: 687194767357,
+		},
+		{
+			// Sum already divisible by 10: 0x000000013 = 19 -> "00000000019" -> sum = 10 -> check = 0
+			name:     "sum divisible by 10 yields check digit 0",
+			lfdi:     "0000000130000000000000000000000000000000",
+			wantStr:  "000000000190",
+			wantUint: 190,
+		},
+		{
+			// Lowercase hex and colon-delimited fingerprint
+			name:     "colon-delimited lowercase hex",
+			lfdi:     "09:0b:81:6c:1a:00",
+			wantStr:  "024279835532",
+			wantUint: 24279835532,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotStr, err := FormatSFDI(tc.lfdi)
+			if err != nil {
+				t.Fatalf("FormatSFDI(%q) error: %v", tc.lfdi, err)
+			}
+			if len(gotStr) != 12 {
+				t.Fatalf("FormatSFDI(%q) length = %d, want 12 (%q)", tc.lfdi, len(gotStr), gotStr)
+			}
+			if gotStr != tc.wantStr {
+				t.Errorf("FormatSFDI(%q) = %q, want %q", tc.lfdi, gotStr, tc.wantStr)
+			}
+
+			// Verify plain sum of all 12 digits is divisible by 10.
+			total := 0
+			for i := 0; i < len(gotStr); i++ {
+				total += int(gotStr[i] - '0')
+			}
+			if total%10 != 0 {
+				t.Errorf("sum of all 12 SFDI digits (%d) not divisible by 10 for %q", total, gotStr)
+			}
+
+			gotUint, err := ToSFDI(tc.lfdi)
+			if err != nil {
+				t.Fatalf("ToSFDI(%q) error: %v", tc.lfdi, err)
+			}
+			if gotUint != tc.wantUint {
+				t.Errorf("ToSFDI(%q) = %d, want %d", tc.lfdi, gotUint, tc.wantUint)
+			}
+			if formatted := FormatSFDIValue(gotUint); formatted != tc.wantStr {
+				t.Errorf("FormatSFDIValue(%d) = %q, want %q", gotUint, formatted, tc.wantStr)
+			}
+		})
+	}
+}
+
+func TestSFDIFromDigestAndCertConsistency(t *testing.T) {
+	certBytes := []byte("sample-der-certificate-bytes-for-sfdi-test")
+	digest := sha256.Sum256(certBytes)
+
+	fromDigest, err := SFDIFromDigest(digest[:])
+	if err != nil {
+		t.Fatalf("SFDIFromDigest error: %v", err)
+	}
+	fromCert := SFDIFromCert(certBytes)
+	lfdi := ComputeLFDI(certBytes)
+	fromLFDI, err := FormatSFDI(lfdi)
+	if err != nil {
+		t.Fatalf("FormatSFDI(lfdi) error: %v", err)
+	}
+
+	if fromDigest != fromCert || fromCert != fromLFDI {
+		t.Fatalf("mismatch: digest=%q cert=%q lfdi=%q", fromDigest, fromCert, fromLFDI)
+	}
+	if len(fromCert) != 12 {
+		t.Fatalf("expected 12-digit SFDI, got %q", fromCert)
+	}
+
+	// Verify top 36 bits of 5 bytes matches 9 hex chars of LFDI.
+	raw5, _ := hex.DecodeString("090B816C1F")
+	got5, err := SFDIFromDigest(raw5)
+	if err != nil {
+		t.Fatalf("SFDIFromDigest(raw5) error: %v", err)
+	}
+	if got5 != "024279835532" {
+		t.Errorf("SFDIFromDigest(090B816C1F) = %q, want 024279835532", got5)
+	}
+}
+
+func TestFormatSFDI_Errors(t *testing.T) {
+	if _, err := FormatSFDI("12345678"); err == nil {
+		t.Error("expected error for short LFDI")
+	}
+	if _, err := FormatSFDI("ZZZZZZZZZ"); err == nil {
+		t.Error("expected error for invalid hex LFDI")
+	}
+	if _, err := SFDIFromDigest([]byte{1, 2, 3, 4}); err == nil {
+		t.Error("expected error for short digest (<5 bytes)")
+	}
+}
