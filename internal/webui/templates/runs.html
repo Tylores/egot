@@ -136,6 +136,96 @@
               </table>
             </div>
           </section>
+
+          {{if .SelectedRun.Privacy}}
+          <section class="panel" style="margin-bottom:16px;" id="privacy-esi-panel" aria-label="Privacy and ESI exposure analysis">
+            <div class="panel-header">
+              <div>
+                <h2 class="panel-title">Privacy &amp; ESI Boundary Exposure Analysis</h2>
+                <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">
+                  Post-process crowd-blending (k-anonymity) &amp; SEP2 schema exposure across all 5 ESI lifecycle phases vs. withheld behind-the-meter physical state.
+                </div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                {{if .SelectedRun.PrivacyReportPath}}
+                  <a id="btn-export-privacy-json" href="/ui/api/runs/{{.SelectedRun.Meta.RunID}}/privacy_report.json" class="btn btn-sm">Download privacy_report.json</a>
+                {{end}}
+                {{if .SelectedRun.PrivacyTableTexPath}}
+                  <a id="btn-export-privacy-tex" href="/ui/api/runs/{{.SelectedRun.Meta.RunID}}/privacy_table.tex" class="btn btn-primary btn-sm">Download privacy_table.tex</a>
+                {{end}}
+              </div>
+            </div>
+            <div class="panel-body">
+              <div class="kpi-strip" style="margin-bottom:14px;">
+                <div class="kpi-card">
+                  <div class="kpi-label">ESI Crowd-Blending (k-Anonymity)</div>
+                  <div class="kpi-value">k<sub>min</sub>={{.SelectedRun.Privacy.ESICrowdBlending.KMin}} · k<sub>med</sub>={{fmtFloat .SelectedRun.Privacy.ESICrowdBlending.KMedian 1}}</div>
+                  <div class="kpi-sub">{{.SelectedRun.Privacy.ESICrowdBlending.EquivalenceClassCount}} equivalence class(es) across {{.SelectedRun.Privacy.DERCount}} DER(s)</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">ESI vs. Raw Entropy (H)</div>
+                  <div class="kpi-value">{{fmtFloat .SelectedRun.Privacy.ESICrowdBlending.ShannonEntropyBits 2}} <span style="font-size:13px;">bits</span></div>
+                  <div class="kpi-sub">Raw physical trace: {{fmtFloat .SelectedRun.Privacy.RawPhysicalDistinguishability.ShannonEntropyBits 2}} bits (ΔH={{fmtSigned .SelectedRun.Privacy.RawVsESIComparison.EntropyReductionBits 2}})</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">Withheld State / PII Protection</div>
+                  <div class="kpi-value">{{fmtPct .SelectedRun.Privacy.Totals.OverallWithheldRatio}}</div>
+                  <div class="kpi-sub">{{.SelectedRun.Privacy.Totals.TotalExposedFields}} SEP2 fields exposed · {{.SelectedRun.Privacy.Totals.TotalWithheldFields}} local attributes withheld</div>
+                </div>
+                <div class="kpi-card">
+                  <div class="kpi-label">Scrutiny Outliers (ESI vs. Raw)</div>
+                  <div class="kpi-value">{{len .SelectedRun.Privacy.ESICrowdBlending.OutlierDERs}} <span style="font-size:13px;color:var(--text-muted);">/ {{len .SelectedRun.Privacy.RawPhysicalDistinguishability.OutlierDERs}} raw</span></div>
+                  <div class="kpi-sub">Blending score: {{fmtPct .SelectedRun.Privacy.ESICrowdBlending.CrowdBlendingScore}}</div>
+                </div>
+              </div>
+
+              {{if .SelectedRun.Privacy.ESICrowdBlending.OutlierDERs}}
+              <div class="notice" style="margin-bottom:14px;">
+                <strong>Outlier DERs Flagged Under Envelope Scrutiny:</strong>
+                {{range .SelectedRun.Privacy.ESICrowdBlending.OutlierDERs}}
+                  <span class="badge badge-warn mono" style="margin-left:6px;">{{.DERID}} ({{joinStrings .Reasons ", "}})</span>
+                {{end}}
+              </div>
+              {{end}}
+
+              <div class="table-wrap">
+                <table class="data-table" id="run-privacy-phase-table">
+                  <thead>
+                    <tr>
+                      <th>ESI Lifecycle Phase</th>
+                      <th>SEP2 Resources</th>
+                      <th class="right">Endpoints</th>
+                      <th class="right">Requests</th>
+                      <th class="right">Wire Volume</th>
+                      <th class="right">p95 (ms)</th>
+                      <th class="right">Exposed / Withheld</th>
+                      <th class="right">Withheld %</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {{range .SelectedRun.Privacy.PhaseExposure}}
+                    <tr>
+                      <td><span class="badge {{phaseBadge .Phase}}">{{.Phase}}</span></td>
+                      <td style="font-size:12px;">
+                        <div>{{joinStrings .SEPResources ", "}}</div>
+                        <div style="color:var(--text-muted);font-size:11px;margin-top:2px;">
+                          <strong>Withheld:</strong> {{joinStrings .WithheldFields "; "}}
+                        </div>
+                      </td>
+                      <td class="right mono">{{.EndpointCount}}</td>
+                      <td class="right mono">{{.RequestCount}}</td>
+                      <td class="right mono">{{humanBytes .TotalBytes}}</td>
+                      <td class="right mono">{{fmtFloat .P95Ms 2}}</td>
+                      <td class="right mono">{{.ExposedFieldCount}} / {{.WithheldFieldCount}}</td>
+                      <td class="right"><span class="badge badge-ok">{{fmtPct .WithheldProtectionRatio}}</span></td>
+                    </tr>
+                    {{end}}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </section>
+          {{end}}
         {{else}}
           <div class="notice">Run status is <strong>{{.SelectedRun.Meta.Status}}</strong>. Summary metrics will appear once execution completes.</div>
         {{end}}

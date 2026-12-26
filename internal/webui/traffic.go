@@ -320,6 +320,144 @@ func percentileSorted(sorted []float64, pct float64) float64 {
 	return math.Round(sorted[idx]*1000.0) / 1000.0
 }
 
+// RunPhaseTrafficSnapshot holds metadata-only request, byte, latency, and endpoint
+// aggregations for a single ESI lifecycle phase within a completed run.
+type RunPhaseTrafficSnapshot struct {
+	Phase           string         `json:"phase"`
+	Requests        int            `json:"requests"`
+	Errors          int            `json:"errors"`
+	P50Ms           float64        `json:"p50_ms"`
+	P95Ms           float64        `json:"p95_ms"`
+	P99Ms           float64        `json:"p99_ms"`
+	ReqBytes        int64          `json:"req_bytes"`
+	RespBytes       int64          `json:"resp_bytes"`
+	TotalBytes      int64          `json:"total_bytes"`
+	UniqueEndpoints int            `json:"unique_endpoints"`
+	Endpoints       map[string]int `json:"endpoints"`
+}
+
+// RunTrafficSnapshot is serialized to data/runs/<runID>/traffic_stats.json at the
+// end of a managed simulation run for post-process privacy and overhead analysis.
+type RunTrafficSnapshot struct {
+	RunID         string                             `json:"run_id"`
+	CapturedAt    string                             `json:"captured_at"`
+	TotalRequests int                                `json:"total_requests"`
+	TotalErrors   int                                `json:"total_errors"`
+	ErrorPct      float64                            `json:"error_pct"`
+	P50Ms         float64                            `json:"p50_ms"`
+	P95Ms         float64                            `json:"p95_ms"`
+	P99Ms         float64                            `json:"p99_ms"`
+	ReqBytes      int64                              `json:"req_bytes"`
+	RespBytes     int64                              `json:"resp_bytes"`
+	TotalBytes    int64                              `json:"total_bytes"`
+	ByPhase       map[string]RunPhaseTrafficSnapshot `json:"by_phase"`
+}
+
+// NormalizeEndpointPattern replaces per-device SFDI/MUP path segments with template
+// placeholders so endpoint hit counts reflect distinct SEP2 route patterns.
+func NormalizeEndpointPattern(rawPath string) string {
+	p := rawPath
+	if q := strings.IndexByte(p, '?'); q >= 0 {
+		p = p[:q]
+	}
+	p = strings.TrimSpace(p)
+	if p == "" || p == "/" {
+		return "/"
+	}
+	parts := strings.Split(strings.Trim(p, "/"), "/")
+	if len(parts) >= 2 {
+		switch strings.ToLower(parts[0]) {
+		case "edev", "bill", "ppy":
+			parts[1] = "{id}"
+		case "mup":
+			parts[1] = "{mup_id}"
+		}
+	}
+	return "/" + strings.Join(parts, "/")
+}
+
+// SnapshotSince aggregates all buffered traffic entries recorded at or after since
+// into a metadata-only RunTrafficSnapshot suitable for writing to traffic_stats.json.
+func (tb *TrafficBuffer) SnapshotSince(since time.Time, runID string) RunTrafficSnapshot {
+	tb.mu.RLock()
+	entries := make([]TrafficEntry, 0, tb.count)
+	for i := 0; i < tb.count; i++ {
+		idx := (tb.head - 1 - i + tb.cap) % tb.cap
+		e := tb.entries[idx]
+		if since.IsZero() || !e.Timestamp.Before(since) {
+			entries = append(entries, e)
+		}
+	}
+	tb.mu.RUnlock()
+
+	snap := RunTrafficSnapshot{
+		RunID:      runID,
+		CapturedAt: time.Now().UTC().Format(time.RFC3339),
+		ByPhase:    make(map[string]RunPhaseTrafficSnapshot, len(AllESIPhases)),
+	}
+
+	allLats := make([]float64, 0, len(entries))
+	phaseLats := make(map[string][]float64, len(AllESIPhases))
+	phaseEps := make(map[string]map[string]int, len(AllESIPhases))
+	phaseWork := make(map[string]*RunPhaseTrafficSnapshot, len(AllESIPhases))
+	for _, ph := range AllESIPhases {
+		phaseEps[ph] = make(map[string]int)
+		phaseWork[ph] = &RunPhaseTrafficSnapshot{
+			Phase:     ph,
+			Endpoints: phaseEps[ph],
+		}
+	}
+
+	for _, e := range entries {
+		ph := e.Phase
+		pw, ok := phaseWork[ph]
+		if !ok {
+			ph = PhaseRegistration
+			pw = phaseWork[ph]
+		}
+		isErr := e.Status >= 400
+		snap.TotalRequests++
+		if isErr {
+			snap.TotalErrors++
+			pw.Errors++
+		}
+		snap.ReqBytes += e.ReqBytes
+		snap.RespBytes += e.RespBytes
+		allLats = append(allLats, e.LatencyMs)
+
+		pw.Requests++
+		pw.ReqBytes += e.ReqBytes
+		pw.RespBytes += e.RespBytes
+		phaseLats[ph] = append(phaseLats[ph], e.LatencyMs)
+		epKey := strings.TrimSpace(e.Method + " " + NormalizeEndpointPattern(e.Path))
+		if epKey != "" {
+			phaseEps[ph][epKey]++
+		}
+	}
+
+	snap.TotalBytes = snap.ReqBytes + snap.RespBytes
+	if snap.TotalRequests > 0 {
+		snap.ErrorPct = math.Round((float64(snap.TotalErrors)/float64(snap.TotalRequests))*100000.0) / 1000.0
+	}
+	sort.Float64s(allLats)
+	snap.P50Ms = percentileSorted(allLats, 50)
+	snap.P95Ms = percentileSorted(allLats, 95)
+	snap.P99Ms = percentileSorted(allLats, 99)
+
+	for _, ph := range AllESIPhases {
+		pw := phaseWork[ph]
+		lats := phaseLats[ph]
+		sort.Float64s(lats)
+		pw.P50Ms = percentileSorted(lats, 50)
+		pw.P95Ms = percentileSorted(lats, 95)
+		pw.P99Ms = percentileSorted(lats, 99)
+		pw.TotalBytes = pw.ReqBytes + pw.RespBytes
+		pw.UniqueEndpoints = len(pw.Endpoints)
+		snap.ByPhase[ph] = *pw
+	}
+	return snap
+}
+
 // InferESIPhase maps an IEEE 2030.5 or operator HTTP method + path to one of the
 // 5 canonical ESI lifecycle phases (Registration, Scheduling, Operation, Verify, Settlement).
 func InferESIPhase(method, rawPath string) string {
