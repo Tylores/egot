@@ -1,6 +1,8 @@
 package webui_test
 
 import (
+	"archive/zip"
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -211,9 +213,45 @@ func TestSmartDSListParserAndAntiTraversal(t *testing.T) {
 		t.Fatalf("resolved path %q outside feedersDir %q", goodTarget, feedersDir)
 	}
 
-	// 2. Mock OEDI S3 server verifying ListObjectsV2 XML parsing, User_Guide cache, and feeder download.
+	// 1b. ParseLoadShapeProfileRefs extraction and anti-traversal validation.
+	sampleLoadShapes := `
+! Commented out reference must be ignored: file=../../../profiles/ignored.csv
+// Another comment: file=../../../profiles/ignored2.csv
+New Loadshape.res_1 npts=35040 interval=0.25 mult=(file=../../../../../profiles/res_kw_1.csv) qmult=(file=../../../profiles/res_kvar_1.csv)
+New Loadshape.com_2 npts=35040 interval=0.25 mult=(file="profiles/com_kw_2.csv") ! trailing comment file=../../../profiles/ignored3.csv
+New Loadshape.dup_1 npts=35040 interval=0.25 mult=(file=../../../profiles/res_kw_1.csv)
+`
+	profRefs, err := webui.ParseLoadShapeProfileRefs(sampleLoadShapes)
+	if err != nil {
+		t.Fatalf("ParseLoadShapeProfileRefs valid sample failed: %v", err)
+	}
+	wantRefs := []string{"com_kw_2.csv", "res_kvar_1.csv", "res_kw_1.csv"}
+	if len(profRefs) != len(wantRefs) {
+		t.Fatalf("ParseLoadShapeProfileRefs got %v, want %v", profRefs, wantRefs)
+	}
+	for i := range wantRefs {
+		if profRefs[i] != wantRefs[i] {
+			t.Errorf("profRefs[%d] = %q, want %q", i, profRefs[i], wantRefs[i])
+		}
+	}
+
+	badLoadShapes := []string{
+		`New Loadshape.bad1 mult=(file=../../../profiles/../../etc/passwd)`,
+		`New Loadshape.bad2 mult=(file=profiles/sub/evil.csv)`,
+		`New Loadshape.bad3 mult=(file=/etc/passwd)`,
+		`New Loadshape.bad4 mult=(file=..\..\..\profiles\win.csv)`,
+	}
+	for _, badLS := range badLoadShapes {
+		if _, err := webui.ParseLoadShapeProfileRefs(badLS); err == nil {
+			t.Errorf("ParseLoadShapeProfileRefs(%q) succeeded, expected traversal rejection", badLS)
+		}
+	}
+
+	// 2. Mock OEDI S3 server verifying ListObjectsV2 XML parsing, User_Guide cache,
+	// feeder download, and referenced LoadShapes.dss profile CSV downloads.
 	feederPrefix := "SMART-DS/v1.0/2018/AUS/P1R/scenarios/base_timeseries/opendss/p1rhs0_1247/"
 	parentPrefix := "SMART-DS/v1.0/2018/AUS/P1R/scenarios/base_timeseries/opendss/"
+	profilesPrefix := "SMART-DS/v1.0/2018/AUS/P1R/profiles/"
 
 	mockS3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("list-type") == "2" {
@@ -230,6 +268,7 @@ func TestSmartDSListParserAndAntiTraversal(t *testing.T) {
   <CommonPrefixes><Prefix>`+feederPrefix+`subfeeder_1/</Prefix></CommonPrefixes>
   <Contents><Key>`+feederPrefix+`Master.dss</Key><Size>42</Size></Contents>
   <Contents><Key>`+feederPrefix+`Lines.dss</Key><Size>64</Size></Contents>
+  <Contents><Key>`+feederPrefix+`LoadShapes.dss</Key><Size>180</Size></Contents>
 </ListBucketResult>`)
 			case pref == feederPrefix && delim == "":
 				_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?>
@@ -239,6 +278,7 @@ func TestSmartDSListParserAndAntiTraversal(t *testing.T) {
   <IsTruncated>false</IsTruncated>
   <Contents><Key>`+feederPrefix+`Master.dss</Key><Size>42</Size></Contents>
   <Contents><Key>`+feederPrefix+`Lines.dss</Key><Size>64</Size></Contents>
+  <Contents><Key>`+feederPrefix+`LoadShapes.dss</Key><Size>180</Size></Contents>
   <Contents><Key>`+feederPrefix+`analysis/plot.png</Key><Size>9999</Size></Contents>
 </ListBucketResult>`)
 			case pref == parentPrefix && delim == "/":
@@ -259,11 +299,19 @@ func TestSmartDSListParserAndAntiTraversal(t *testing.T) {
 		case "/" + webui.SmartDSUserGuideKey:
 			_, _ = fmt.Fprint(w, "# SMART-DS User Guide\nSelect P1R for rural or P1U for urban feeders.")
 		case "/" + feederPrefix + "Master.dss":
-			_, _ = fmt.Fprint(w, "Clear\nNew Circuit.test_smartds\nRedirect Lines.dss\n")
+			_, _ = fmt.Fprint(w, "Clear\nNew Circuit.test_smartds\nRedirect LoadShapes.dss\nRedirect Lines.dss\n")
 		case "/" + feederPrefix + "Lines.dss":
 			_, _ = fmt.Fprint(w, "New Line.L1 Bus1=A Bus2=B\n")
+		case "/" + feederPrefix + "LoadShapes.dss":
+			_, _ = fmt.Fprint(w, sampleLoadShapes)
 		case "/" + parentPrefix + "Buscoords.dss":
 			_, _ = fmt.Fprint(w, "A 10.0 20.0\nB 15.0 25.0\n")
+		case "/" + profilesPrefix + "res_kw_1.csv":
+			_, _ = fmt.Fprint(w, "0.45\n0.52\n0.61\n")
+		case "/" + profilesPrefix + "res_kvar_1.csv":
+			_, _ = fmt.Fprint(w, "0.11\n0.14\n0.16\n")
+		case "/" + profilesPrefix + "com_kw_2.csv":
+			_, _ = fmt.Fprint(w, "0.80\n0.85\n0.90\n")
 		default:
 			http.NotFound(w, r)
 		}
@@ -275,7 +323,7 @@ func TestSmartDSListParserAndAntiTraversal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListPrefix: %v", err)
 	}
-	if !browse.HasMasterDSS || len(browse.Folders) != 1 || len(browse.Files) != 2 {
+	if !browse.HasMasterDSS || len(browse.Folders) != 1 || len(browse.Files) != 3 {
 		t.Fatalf("unexpected browse result: %+v", browse)
 	}
 
@@ -301,15 +349,71 @@ func TestSmartDSListParserAndAntiTraversal(t *testing.T) {
 	if finalJob.Status != "completed" {
 		t.Fatalf("download job did not complete: %+v", finalJob)
 	}
-	// Verify Master.dss, Lines.dss, and parent Buscoords.dss downloaded, while analysis/plot.png was skipped.
-	destBase := filepath.Join(feedersDir, "AUS", "P1R", "p1rhs0_1247")
-	for _, fname := range []string{"Master.dss", "Lines.dss", "Buscoords.dss"} {
+	if finalJob.ProfilesTotal != 3 || finalJob.ProfilesCompleted != 3 {
+		t.Fatalf("expected 3/3 profile CSVs downloaded, got %d/%d", finalJob.ProfilesCompleted, finalJob.ProfilesTotal)
+	}
+
+	// Verify feeder .dss files downloaded into feeders/2018/AUS/P1R/scenarios/base_timeseries/opendss/p1rhs0_1247/
+	destBase := filepath.Join(feedersDir, "2018", "AUS", "P1R", "scenarios", "base_timeseries", "opendss", "p1rhs0_1247")
+	for _, fname := range []string{"Master.dss", "Lines.dss", "LoadShapes.dss", "Buscoords.dss"} {
 		if _, err := os.Stat(filepath.Join(destBase, fname)); err != nil {
 			t.Errorf("expected downloaded file %s: %v", fname, err)
 		}
 	}
+	// Verify all referenced profile CSVs downloaded into feeders/2018/AUS/P1R/profiles/<filename>
+	profilesDir := filepath.Join(feedersDir, "2018", "AUS", "P1R", "profiles")
+	for _, csvName := range wantRefs {
+		if _, err := os.Stat(filepath.Join(profilesDir, csvName)); err != nil {
+			t.Errorf("expected downloaded SMART-DS profile CSV %s: %v", csvName, err)
+		}
+	}
 	if _, err := os.Stat(filepath.Join(destBase, "analysis", "plot.png")); !os.IsNotExist(err) {
 		t.Errorf("expected analysis/plot.png to be skipped")
+	}
+}
+
+func TestTrafficSnapshotSince(t *testing.T) {
+	tb := webui.NewTrafficBuffer(32)
+	t0 := time.Now().UTC().Add(-10 * time.Second)
+	tb.Record(webui.TrafficEntry{
+		Timestamp: t0,
+		Method:    "GET",
+		Path:      "/dcap",
+		Status:    200,
+		LatencyMs: 1.0,
+		ReqBytes:  0,
+		RespBytes: 250,
+		Phase:     webui.PhaseRegistration,
+	})
+
+	runStart := time.Now().UTC()
+	sample := []webui.TrafficEntry{
+		{Timestamp: runStart, Method: "GET", Path: "/dcap", Status: 200, LatencyMs: 1.2, RespBytes: 300, Phase: webui.PhaseRegistration},
+		{Timestamp: runStart, Method: "POST", Path: "/edev/167261211391/frq", Status: 201, LatencyMs: 2.5, ReqBytes: 280, Phase: webui.PhaseScheduling},
+		{Timestamp: runStart, Method: "POST", Path: "/edev/024279835532/frq", Status: 201, LatencyMs: 3.1, ReqBytes: 280, Phase: webui.PhaseScheduling},
+		{Timestamp: runStart, Method: "GET", Path: "/derp/1/actderc", Status: 200, LatencyMs: 1.8, RespBytes: 410, Phase: webui.PhaseOperation},
+		{Timestamp: runStart, Method: "POST", Path: "/mup/mup-der1/mr", Status: 201, LatencyMs: 2.2, ReqBytes: 520, Phase: webui.PhaseVerify},
+		{Timestamp: runStart, Method: "GET", Path: "/bill/167261211391/ca/1/actbp", Status: 200, LatencyMs: 1.9, RespBytes: 360, Phase: webui.PhaseSettlement},
+	}
+	for _, e := range sample {
+		tb.Record(e)
+	}
+
+	snap := tb.SnapshotSince(runStart, "run-test-01")
+	if snap.TotalRequests != len(sample) {
+		t.Fatalf("SnapshotSince TotalRequests = %d, want %d", snap.TotalRequests, len(sample))
+	}
+	sched := snap.ByPhase[webui.PhaseScheduling]
+	if sched.Requests != 2 || sched.UniqueEndpoints != 1 || sched.Endpoints["POST /edev/{id}/frq"] != 2 {
+		t.Fatalf("unexpected Scheduling snapshot normalization: %+v", sched)
+	}
+	ver := snap.ByPhase[webui.PhaseVerify]
+	if ver.Requests != 1 || ver.Endpoints["POST /mup/{mup_id}/mr"] != 1 {
+		t.Fatalf("unexpected Verify snapshot normalization: %+v", ver)
+	}
+	set := snap.ByPhase[webui.PhaseSettlement]
+	if set.Requests != 1 || set.Endpoints["GET /bill/{id}/ca/1/actbp"] != 1 {
+		t.Fatalf("unexpected Settlement snapshot normalization: %+v", set)
 	}
 }
 
@@ -449,6 +553,9 @@ func TestWorkbenchAllSixViewsHTTP200(t *testing.T) {
 	// Stage minimal isolated workspace so test never mutates the git working tree.
 	copyFileForTest(t, filepath.Join(realRoot, "model", "IEEE13Nodeckt.dss"), filepath.Join(ws, "model", "IEEE13Nodeckt.dss"))
 	copyFileForTest(t, filepath.Join(realRoot, "scripts", "export_feeder_graph.py"), filepath.Join(ws, "scripts", "export_feeder_graph.py"))
+	copyFileForTest(t, filepath.Join(realRoot, "scripts", "der_models.py"), filepath.Join(ws, "scripts", "der_models.py"))
+	copyFileForTest(t, filepath.Join(realRoot, "scripts", "analyze_privacy.py"), filepath.Join(ws, "scripts", "analyze_privacy.py"))
+	copyFileForTest(t, filepath.Join(realRoot, "scripts", "generate_dissertation_plots.py"), filepath.Join(ws, "scripts", "generate_dissertation_plots.py"))
 	copyFileForTest(t, filepath.Join(realRoot, "scripts", "egot_sim.py"), filepath.Join(ws, "scripts", "egot_sim.py"))
 	copyFileForTest(t, filepath.Join(realRoot, "scripts", "gen_topology.py"), filepath.Join(ws, "scripts", "gen_topology.py"))
 	copyFileForTest(t, filepath.Join(realRoot, "config", "der_topology.example.json"), filepath.Join(ws, "config", "der_topology.example.json"))
@@ -461,7 +568,7 @@ func TestWorkbenchAllSixViewsHTTP200(t *testing.T) {
 	}
 	_, lfdi, sfdi := makeClientCert(t, sslDir)
 
-	// Seed two completed runs (baseline + volt-var) so /ui/runs/{runID} and /ui/compare exercise full chart/table templates.
+	// Seed two completed runs (baseline + volt-var) so /ui/runs/{runID} and /ui/compare exercise full chart/table/privacy/figure templates.
 	seedRun := func(runID, scenario string, credit float64) {
 		rdir := filepath.Join(ws, "data", "runs", runID)
 		if err := os.MkdirAll(rdir, 0o755); err != nil {
@@ -494,16 +601,20 @@ func TestWorkbenchAllSixViewsHTTP200(t *testing.T) {
 			StepSeconds:   300,
 			BusVoltagesPU: map[string]float64{"671": 1.005, "632": 1.002},
 			DERRecords: []webui.DERRecord{
-				{DERID: "der_0001", LFDI: lfdi, SFDI: sfdi, Bus: "671", DERType: "pv", KV: 0.24, ComplianceRatio: 1.0, BillCreditUSD: credit, PPYCreditUSD: credit},
+				{DERID: "der_0001", LFDI: lfdi, SFDI: sfdi, Bus: "671", DERType: "pv", KV: 0.24, RatedKW: 6.0, ComplianceRatio: 1.0, BillCreditUSD: credit, PPYCreditUSD: credit},
 			},
 			StepRecords: []webui.StepRecord{
-				{Step: 0, ISOTime: "2026-12-25T12:00:00Z", BusMinPU: 0.995, BusAvgPU: 1.001, BusMaxPU: 1.005, LossesKW: 9.2, CumulativeBillCreditUSD: credit / 2, CumulativePPYCreditUSD: credit / 2},
-				{Step: 1, ISOTime: "2026-12-25T12:05:00Z", BusMinPU: 0.996, BusAvgPU: 1.002, BusMaxPU: 1.006, LossesKW: 9.1, CumulativeBillCreditUSD: credit, CumulativePPYCreditUSD: credit},
+				{Step: 0, ISOTime: "2026-12-25T12:00:00Z", BusMinPU: 0.995, BusAvgPU: 1.001, BusMaxPU: 1.005, LossesKW: 9.2, ScheduledKWh: 0.5, VerifiedKWh: 0.5, HTTPP50Ms: 1.8, HTTPP95Ms: 3.4, CumulativeBillCreditUSD: credit / 2, CumulativePPYCreditUSD: credit / 2},
+				{Step: 1, ISOTime: "2026-12-25T12:05:00Z", BusMinPU: 0.996, BusAvgPU: 1.002, BusMaxPU: 1.006, LossesKW: 9.1, ScheduledKWh: 0.5, VerifiedKWh: 0.5, HTTPP50Ms: 1.9, HTTPP95Ms: 3.6, CumulativeBillCreditUSD: credit, CumulativePPYCreditUSD: credit},
 			},
 		}
 		sb, _ := json.Marshal(sum)
 		_ = os.WriteFile(filepath.Join(rdir, scenario+"_summary.json"), sb, 0o644)
-		_ = os.WriteFile(filepath.Join(rdir, scenario+"_steps.csv"), []byte("step,losses_kw\n0,9.2\n1,9.1\n"), 0o644)
+		_ = os.WriteFile(
+			filepath.Join(rdir, scenario+"_steps.csv"),
+			[]byte("step,bus_min_pu,bus_avg_pu,bus_max_pu,losses_kw,scheduled_kwh,verified_kwh,verified_kvarh,cumulative_bill_credit_usd,cumulative_ppy_credit_usd\n0,0.995,1.001,1.005,9.2,0.5,0.5,0.1,0.18,0.18\n1,0.996,1.002,1.006,9.1,0.5,0.5,0.1,0.375,0.375\n"),
+			0o644,
+		)
 	}
 	seedRun("20261225-120000-baseline-aa11", "baseline", 0.0)
 	seedRun("20261225-120500-volt-var-bb22", "volt-var", 0.375)
@@ -558,13 +669,15 @@ func TestWorkbenchAllSixViewsHTTP200(t *testing.T) {
 		{"/ui/scenarios", "Scenario Builder &amp; Run Controls"},
 		{"/ui/traffic", "Protocol Traffic &amp; Latency Inspector"},
 		{"/ui/runs", "Measurements, Verification &amp; Settlement"},
-		{"/ui/runs/20261225-120500-volt-var-bb22", "Per-DER Verification"},
-		{"/ui/compare", "Baseline vs. Grid Service Comparison"},
+		{"/ui/runs/20261225-120500-volt-var-bb22", "Privacy &amp; ESI Boundary Exposure Analysis"},
+		{"/ui/compare", "Export LaTeX Figures (PNG + EPS)"},
 		{"/ui/partials/traffic", "ESI Lifecycle Phase Telemetry Breakdown"},
 		{"/ui/static/vendor/htmx.min.js", "htmx"},
 		{"/ui/static/workbench.css", "--bg-rail"},
 		{"/ui/static/feeder_canvas.js", "EGoTFeederCanvas"},
 		{"/ui/static/charts.js", "EGoTCharts"},
+		{"/ui/api/runs/20261225-120500-volt-var-bb22/privacy_report.json", `"esi_crowd_blending"`},
+		{"/ui/api/runs/20261225-120500-volt-var-bb22/privacy_table.tex", `\begin{tabular}`},
 		{"/ui/api/compare/export.csv?runA=20261225-120000-baseline-aa11&runB=20261225-120500-volt-var-bb22", "delta_losses_kw"},
 	}
 
@@ -579,6 +692,42 @@ func TestWorkbenchAllSixViewsHTTP200(t *testing.T) {
 		body := rec.Body.String()
 		if !strings.Contains(body, rt.wantSubstr) {
 			t.Errorf("GET %s body missing expected %q", rt.path, rt.wantSubstr)
+		}
+	}
+
+	// Verify /ui/api/compare/figures.zip generates and zips all 4 PNG + EPS pairs + privacy_table.tex.
+	figReq := httptest.NewRequest(
+		http.MethodGet,
+		"/ui/api/compare/figures.zip?runA=20261225-120000-baseline-aa11&runB=20261225-120500-volt-var-bb22",
+		nil,
+	)
+	figRec := httptest.NewRecorder()
+	handler.ServeHTTP(figRec, figReq)
+	if figRec.Code != http.StatusOK {
+		t.Fatalf("GET figures.zip status = %d, body = %s", figRec.Code, figRec.Body.String())
+	}
+	zr, err := zip.NewReader(bytes.NewReader(figRec.Body.Bytes()), int64(figRec.Body.Len()))
+	if err != nil {
+		t.Fatalf("open figures.zip: %v", err)
+	}
+	zipFiles := make(map[string]uint64, len(zr.File))
+	for _, zf := range zr.File {
+		zipFiles[zf.Name] = zf.UncompressedSize64
+	}
+	expectedArtifacts := []string{
+		"voltage_losses_comparison.png",
+		"voltage_losses_comparison.eps",
+		"energy_settlement.png",
+		"energy_settlement.eps",
+		"protocol_overhead.png",
+		"protocol_overhead.eps",
+		"privacy_analysis.png",
+		"privacy_analysis.eps",
+		"privacy_table.tex",
+	}
+	for _, wantName := range expectedArtifacts {
+		if sz, ok := zipFiles[wantName]; !ok || sz == 0 {
+			t.Errorf("figures.zip missing non-empty %s (found=%v size=%d)", wantName, ok, sz)
 		}
 	}
 }
