@@ -1,96 +1,82 @@
 # ESI Lifecycle Sequence Diagrams: Voltage Management
 
-This document covers the client/server interactions and sequence diagrams for the **Voltage Management** grid service (Volt-Var control / reactive power adjustment based on local voltage deviations) across all 5 ESI lifecycle phases, aligned with IEEE 2030.5 CSIP test procedures.
+This document covers the client/server interactions and sequence diagrams for the **Voltage Management** grid service (closed-loop Volt-Var control `CurveType=11` / reactive power adjustment bounded by IEEE 1547-2018 apparent power $|Q| \le \sqrt{S_{\text{rated}}^2 - P^2}$) across all 5 ESI lifecycle phases on the unified `egot-server` mTLS architecture, aligned with IEEE 2030.5 CSIP test procedures.
 
 ---
 
 ## 1. Registration
 
-During Registration, the client performs discovery, synchronizes time, and registers its identity.
+During Registration, each DER client establishes a direct TLS 1.2+ mTLS session with `egot-server`, synchronizes with the simulated clock, registers its `EndDevice` and `MirrorUsagePoint`, and discovers assigned `DERProgram` instances.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant DCAP as "DCAP Service (:8012)"
-    participant TimeOfUse as "TimeOfUse Service (:8023)"
-    participant EDev as "EDevice Service (:8015)"
-    participant DER as "DER Service (:8026)"
+    participant Server as "egot-server (mTLS :8443)"
+    participant Operator as "Operator / OpenDSS"
 
-    Note over Client, GW: [CORE-001] mTLS Handshake initiated by Client
-    
-    Client->>GW: GET /dcap (Discover root capabilities)
-    GW->>DCAP: Forward GET /dcap
-    DCAP-->>GW: 200 OK (DeviceCapability List Links)
-    GW-->>Client: 200 OK
-    
-    Client->>GW: GET /tm (Retrieve Server Time for sync)
-    GW->>TimeOfUse: Forward GET /tm
-    Note over TimeOfUse: [CORE-005] Confirm quality metric = 7 (uncoordinated)
-    TimeOfUse-->>GW: 200 OK (Time resource with quality = 7)
-    GW-->>Client: 200 OK (Client synchronizes local clock)
+    Operator->>Server: POST /operator/clock (Pin or advance simulated clock)
+    Server-->>Operator: 200 OK (Current simulated epoch)
 
-    Client->>GW: POST /edev (SFDI / registration payload)
-    GW->>EDev: Forward POST /edev (with peer certificate metadata)
-    EDev-->>GW: 201 Created (Location: /edev/123)
-    GW-->>Client: 201 Created (Location: /edev/123)
+    Note over Client, Server: [CORE-001] Direct mTLS Handshake (LFDI & 12-digit §6.3.3 SFDI verified)
 
-    Client->>GW: POST /edev/123/rg (Registration PIN verification)
-    GW->>EDev: Forward POST /edev/123/rg (PIN validation)
-    Note over EDev: [CORE-003] / [BASIC-001] Verify LFDI matches and PIN is 111115
-    EDev-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Client->>Server: GET /dcap (Discover root DeviceCapability links)
+    Server-->>Client: 200 OK (DeviceCapability: /tm, /edev, /derp, /dr, /mup, /tp, /bill, /ppy)
 
-    Client->>GW: GET /der (Discover associated DER instances)
-    GW->>DER: Forward GET /der
-    Note over DER: [CORE-009] Retrieve DER capability registration links
-    DER-->>GW: 200 OK (DERList containing DER MRID)
-    GW-->>Client: 200 OK (DERList)
+    Client->>Server: GET /tm (Retrieve Server Time for sync)
+    Note over Server: [CORE-005] Confirm quality metric = 7 (SimClock / TimeOfUse)
+    Server-->>Client: 200 OK (Time resource with quality = 7)
 
-    Client->>GW: GET /derp (Discover available DER Programs)
-    GW->>DER: Forward GET /derp
-    Note over DER: [CORE-010] / [CORE-011] Query FSA assigned DER Programs
-    DER-->>GW: 200 OK (DERProgramList with pollRate=900)
-    GW-->>Client: 200 OK (DERProgramList)
+    Client->>Server: POST /edev (EndDevice LFDI / SFDI payload)
+    Server-->>Client: 201 Created (Location: /edev/{sfdi})
+
+    Client->>Server: POST /edev/{sfdi}/rg (Registration PIN verification)
+    Note over Server: [CORE-003] / [BASIC-001] Verify peer cert LFDI matches and PIN is 111115
+    Server-->>Client: 201 Created
+
+    Client->>Server: GET /edev/{sfdi}/der (Discover associated DER instances)
+    Note over Server: [CORE-009] Retrieve DER capability registration links
+    Server-->>Client: 200 OK (DERList containing DER MRID)
+
+    Client->>Server: GET /derp (Discover available DER Programs)
+    Note over Server: [CORE-010] / [CORE-011] Query FSA assigned DER Programs
+    Server-->>Client: 200 OK (DERProgramList with pollRate=900)
+
+    Client->>Server: POST /mup (Register MirrorUsagePoint for Wh, VARh, and V telemetry)
+    Server-->>Client: 201 Created (Location: /mup/{mup_id})
 ```
 
 ---
 
 ## 2. Scheduling
 
-In the Scheduling phase, the client monitors and parses future planned Volt-Var curves (`CurveType=11`) using either Polling or Subscriptions.
+In the Scheduling phase, the DER client fetches or subscribes to `DERProgram`, `DefaultDERControl`, and `DERCurve` (`CurveType=11` Volt-Var) resources, and submits any accompanying active-power `FlowReservationRequest` scheduled via `POST /operator/schedule`.
 
 ### Option A: Polling Interaction
 ```mermaid
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant DER as "DER Service (:8026)"
+    participant Server as "egot-server (mTLS :8443)"
+    participant Operator as "Operator / OpenDSS"
 
     Note over Client: [CORE-003] Client polls at interval defined by pollRate (e.g. 900s)
-    Client->>GW: GET /derp/1 (Fetch target DERProgram details)
-    GW->>DER: Forward GET /derp/1
-    DER-->>GW: 200 OK (DERProgram detailing DefaultDERControl & Curve links)
-    GW-->>Client: 200 OK (DERProgram)
+    Client->>Server: GET /derp/1 (Fetch target DERProgram details)
+    Server-->>Client: 200 OK (DERProgram detailing DefaultDERControl & Curve links)
 
-    Client->>GW: GET /derp/1/dderc (Fetch Default DER Control)
-    GW->>DER: Forward GET /derp/1/dderc
-    Note over DER: [CORE-012] Provide DefaultDERControl linking active curves
-    DER-->>GW: 200 OK (DefaultDERControl)
-    GW-->>Client: 200 OK (DefaultDERControl)
+    Client->>Server: GET /derp/1/dderc (Fetch DefaultDERControl)
+    Note over Server: [CORE-012] Provide DefaultDERControl linking active Volt-Var curves
+    Server-->>Client: 200 OK (DefaultDERControl)
 
-    Client->>GW: GET /derp/1/dc/990 (Fetch Volt-Var Curve)
-    GW->>DER: Forward GET /derp/1/dc/990
-    Note over DER: [CORE-012] Provide DERCurve: CurveType=11 (Volt-Var) & points
-    DER-->>GW: 200 OK (DERCurve containing 10 points mapping Volt to % Max reactive power)
-    GW-->>Client: 200 OK (DERCurve)
+    Client->>Server: GET /derp/1/dc (Fetch Volt-Var DERCurveList)
+    Note over Server: [CORE-012] Provide DERCurve: CurveType=11 (Volt-Var) %Vnom -> %Qmax points
+    Server-->>Client: 200 OK (DERCurveList)
 
-    Client->>GW: GET /derp/1/derc (Query scheduled controls list)
-    GW->>DER: Forward GET /derp/1/derc
-    DER-->>GW: 200 OK (DERControlList showing future active curve changes)
-    GW-->>Client: 200 OK (DERControlList)
+    Client->>Server: POST /edev/{sfdi}/frq (Submit active power FlowReservationRequest)
+    Server-->>Client: 201 Created (Location: /frq/{mrid})
+
+    Operator->>Server: POST /operator/schedule (Allocate feeder-safe active power & DERControls)
+    Server-->>Operator: 200 OK (scheduled_count)
 ```
 
 ### Option B: Subscription/Notification
@@ -98,122 +84,112 @@ sequenceDiagram
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant DER as "DER Service (:8026)"
+    participant Server as "egot-server (mTLS :8443)"
+    participant Operator as "Operator / OpenDSS"
 
-    Client->>GW: POST /derp/1/derc/sub (Subscribe to DERControlList changes)
-    GW->>DER: Forward POST /derp/1/derc/sub (Includes Client Notification URI)
-    DER-->>GW: 201 Created (Location: /derp/1/derc/sub/6)
-    GW-->>Client: 201 Created (Location: /derp/1/derc/sub/6)
+    Client->>Server: POST /ntfy (Subscribe to DERControlList changes)
+    Server-->>Client: 201 Created (Location: /ntfy/sub/6)
 
-    Note over DER: [CORE-018] / [CORE-019] Event curve is scheduled by Grid Operator
-    DER->>GW: POST /client/notification (Notify client of resource change)
-    GW->>Client: Forward POST /client/notification (Contains updated DERControlList)
-    Client-->>GW: 204 No Content
-    GW-->>DER: 204 No Content
+    Note over Operator, Server: [CORE-018] / [CORE-019] Updated Volt-Var curve scheduled by Grid Operator
+    Operator->>Server: POST /derp/1/derc (Schedule DERControl with opModVoltVar)
+    Server->>Client: POST /client/notification (Push updated DERControlList Notification)
+    Client-->>Server: 204 No Content
 ```
 
 ---
 
 ## 3. Operation
 
-During the Operation phase, the client tracks active controls, applies event randomization, manages priorities, and executes dynamic Volt-Var reactive power adjustments.
+During the Operation phase, the client fetches `/derp/1/actderc`, senses local OpenDSS secondary bus voltage (`AllBusMagPu()` at nominal `0.24 kV`), interpolates `CurveType=11` locally, clamps reactive output to inverter apparent-power headroom $|Q| \le \sqrt{S_{\text{rated}}^2 - P^2}$, and applies `Generator.{der}.kvar` before `Solution.Solve()`.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant DER as "DER Service (:8026)"
+    participant Server as "egot-server (mTLS :8443)"
+    participant Operator as "Operator / OpenDSS"
 
-    Client->>GW: GET /derp/1/actderc (Fetch Active DER Controls)
-    GW->>DER: Forward GET /derp/1/actderc
-    DER-->>GW: 200 OK (ActiveDERControl detailing active voltage control curves)
-    GW-->>Client: 200 OK (ActiveDERControl)
+    Client->>Server: GET /derp/1/actderc (Fetch Active DERControlList)
+    Server-->>Client: 200 OK (ActiveDERControl detailing Volt-Var & active power settings)
 
-    Note over Client: [CORE-021] Client applies randomizeStart / randomizeDuration values
+    Note over Client: [CORE-021] Apply randomizeStart / randomizeDuration values
     Note over Client: [BASIC-021] Priority Check: SP (Service Point) level supersedes SY (System) level
-    Note over Client: Client senses local grid voltage (e.g. 242V on a 240V nominal grid)
-    Note over Client: Client interpolates reactive power adjustment based on DERCurve (CurveType=11)
-    Note over Client: Client adjusts reactive power output (kVAr absorption/injection) dynamically
+    Operator-->>Client: Read local bus voltage magnitude (pu on 0.24 kV secondary base)
+    Note over Client: Evaluate CurveType=11 & clamp |Q| <= sqrt(S_rated^2 - P^2)
+    Client->>Operator: Set Generator.{der}.kW and Generator.{der}.kvar (-absorb / +inject)
+    Note over Operator: Single-threaded OpenDSS Solution.Solve() regulates feeder pu profile
 ```
 
 ---
 
 ## 4. Verify
 
-In the Verification phase, the client posts status confirmations, reports execution states, updates statuses, and logs alarms to verify curve enforcement.
+In the Verification phase, the client reports `Response` execution states, updates inverter `DERStatus`, logs out-of-bounds ANSI C84.1 voltage alarms, and uploads `Wh`, `VARh`, and bus `V` readings via `POST /mup/{mup_id}/mr`.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant RSPS as "Rsps Service (:8041)"
-    participant DER as "DER Service (:8026)"
-    participant EDev as "EDevice Service (:8015)"
+    participant Server as "egot-server (mTLS :8443)"
 
     Note over Client: [CORE-022] / [BASIC-017] Response State Reporting
-    Client->>GW: POST /rsps/123/rsp (Post Status = 1 [Received])
-    GW->>RSPS: Forward POST /rsps/123/rsp
-    RSPS-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Client->>Server: POST /rsps/1/rsp (Post Status = 1 [Received])
+    Server-->>Client: 201 Created
 
-    Note over Client: Event starts executing (Voltage management is active)
-    Client->>GW: POST /rsps/123/rsp (Post Status = 2 [Started])
-    GW->>RSPS: Forward POST /rsps/123/rsp
-    RSPS-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Note over Client: Event starts executing (Volt-Var regulation active)
+    Client->>Server: POST /rsps/1/rsp (Post Status = 2 [Started])
+    Server-->>Client: 201 Created
 
     Note over Client: [BASIC-028] Inverter Status Update
-    Client->>GW: PUT /der/1/ders (Periodically report device/inverter status)
-    GW->>DER: Forward PUT /der/1/ders
-    DER-->>GW: 204 No Content
-    GW-->>Client: 204 No Content
+    Client->>Server: PUT /der/1/ders (Periodically report device/inverter status)
+    Server-->>Client: 204 No Content
 
-    Note over Client: [BASIC-027] Alarm Logging (If grid voltage limits are exceeded)
-    Client->>GW: POST /edev/123/lel (POST LogEvent for out-of-bounds voltage alert)
-    GW->>EDev: Forward POST /edev/123/lel
-    EDev-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Note over Client: [BASIC-027] Alarm Logging (If local bus voltage exceeds ANSI C84.1 bounds)
+    Client->>Server: POST /edev/{sfdi}/lel (POST LogEvent for out-of-bounds voltage alert)
+    Server-->>Client: 201 Created
+
+    Note over Client: [BASIC-029] Post interval Wh (Uom=72), VARh (Uom=73), and V (Uom=29) readings
+    Client->>Server: POST /mup/{mup_id}/mr (MirrorMeterReadingList XML with FlowDirection)
+    Server-->>Client: 201 Created
 
     Note over Client: Event completes execution
-    Client->>GW: POST /rsps/123/rsp (Post Status = 3 [Completed])
-    GW->>RSPS: Forward POST /rsps/123/rsp
-    RSPS-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Client->>Server: POST /rsps/1/rsp (Post Status = 3 [Completed])
+    Server-->>Client: 201 Created
 ```
 
 ---
 
 ## 5. Settlement
 
-In the Settlement phase, telemetry data is evaluated by the Billing service to credit the customer for active/reactive voltage support.
+In the Settlement phase, `egot-server` evaluates `MUP` active/reactive support telemetry against the active `TariffProfile` service rate and persists settled credits to `Bill` and `PPY` for client readback over mTLS.
 
 > [!NOTE]
-> Unlike standard active-power billing, Voltage Management verification requires tracking reactive energy exchange. The client packages:
-> - **Reactive Energy (VARh)**: Captured using the standard IEEE 2030.5 `MirrorMeterReading` with the appropriate unit multiplier and type (Reactive Power).
-> - **Voltage Telemetry (V)**: Transmitted as part of the `MirrorMeterReading` readings or device status parameters to allow the settlement engine to correlate Volt-Var curve execution with local voltage levels.
+> Voltage Management verification packages three synchronized `MirrorMeterReading` channels per interval:
+> - **Active Energy (`Wh`, `Uom=72`)** and **Reactive Energy (`VARh`, `Uom=73`)** with explicit IEC 61968-9 `FlowDirection` (`19` Reverse injection / `1` Forward absorption).
+> - **Local Bus Voltage (`V`, `Uom=29`)** scaled against the DER's secondary nominal base (`0.24 kV`), enabling audit correlation between observed voltage excursions and delivered reactive support.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant MUP as "MUP Service (:8017)"
-    participant Bill as "Bill Service (:8011)"
+    participant Server as "egot-server (mTLS :8443)"
+    participant Operator as "Operator / OpenDSS"
 
-    Note over Client: [BASIC-029] Client periodically posts cumulative Wh, VARh, and V telemetry
-    Client->>GW: POST /mup/123 (Submit MirrorUsagePoint payload containing VARh and V readings)
-    GW->>MUP: Forward POST /mup/123 (XML payload validation)
-    MUP-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Operator->>Server: POST /operator/settlement (Reconcile verified delivery & Volt-Var support)
+    Note over Server: Read TariffProfile (/tp/1/rc/1/tti/1/cti) service rate
+    Note over Server: Reconcile MUP Wh / VARh / V readings against scheduled DERControl
+    Note over Server: Persist CustomerAccount Bill (/bill/{sfdi}/...) & Prepayment (/ppy/{sfdi}/ab)
+    Server-->>Operator: 200 OK (Per-DER settlement records & credit hrefs)
 
-    Note over Bill: Periodic billing process runs
-    Bill->>MUP: GET /mup/123 (Fetch delivered reactive support and local voltage readings)
-    MUP-->>Bill: 200 OK (UsagePoint readings list containing VARh/V)
-    
-    Bill->>Bill: Reconcile actual delivered active/reactive energy against Volt-Var curve expectations at observed voltages
-    Bill->>Bill: Fetch customer agreement active billing periods (/bill/123/ca/1/actbp)
-    Bill->>Bill: Reconcile & credit CustomerAccount
+    Client->>Server: GET /tp/1/rc/1/tti/1/cti (Inspect active TariffProfile service rate)
+    Server-->>Client: 200 OK (ConsumptionTariffIntervalList)
+
+    Client->>Server: GET /bill/{sfdi}/ca/1/actbp (Fetch active BillingPeriod settled credit)
+    Server-->>Client: 200 OK (BillingPeriodList with billToDate credit)
+
+    Client->>Server: GET /bill/{sfdi}/ca/1/ver (Fetch verified historical BillingReadingSet)
+    Server-->>Client: 200 OK (BillingReadingSetList)
+
+    Client->>Server: GET /ppy/{sfdi}/ab (Fetch Prepayment AccountBalance credit)
+    Server-->>Client: 200 OK (AccountBalance with availableCredit)
 ```

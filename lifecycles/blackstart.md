@@ -1,87 +1,84 @@
 # ESI Lifecycle Sequence Diagrams: Blackstart & Cold Load Pickup
 
-This document covers the client/server interactions and sequence diagrams for the **Blackstart** grid service (cold-start recovery, islanded grid-forming activation, and feeder cold load pickup) across all 5 ESI lifecycle phases, aligned with IEEE 2030.5 CSIP test procedures.
+This document covers the client/server interactions and sequence diagrams for the **Blackstart** grid service (cold-start recovery, islanded restoration, and staggered feeder cold load pickup) across all 5 ESI lifecycle phases on the unified `egot-server` mTLS architecture, aligned with IEEE 2030.5 CSIP test procedures.
 
 > [!NOTE]
 > Since IEEE Std 2030.5 lacks a native, dedicated 'Blackstart' resource, the ESI boundary maps this service to standard schemas:
-> 1. **Demand Response (DR) function set**: Used to coordinate the sequential, staggered reconnection of controllable loads (Cold Load Pickup) via `EndDeviceControls` to prevent feeder overloading.
-> 2. **DER Control (DERP) function set**: Used to dispatch local inverter frequency/voltage droop curves (`DERCurve` with `CurveType=12` Frequency-Watt) to provide transient balancing during island restoration.
+> 1. **Demand Response (DR) function set**: Coordinates staggered load shedding and sequential reconnection of controllable loads (Cold Load Pickup) via `LoadShedAvailability` (`/edev/{sfdi}/lsl`) and `EndDeviceControl` (`/dr/1/actedc`), preventing post-outage thermal rebound from overloading feeder transformers.
+> 2. **DER Control (DERP) function set**: Serves local inverter droop curves (`DERCurve` `/derp/1/dc`) over IEEE 2030.5 during restoration phases.
 
 ---
 
 ## 1. Registration
 
-During Registration, the client performs discovery, synchronizes time, and registers its identity.
+During Registration, each DER client connects directly to `egot-server` over TLS 1.2+ mTLS, synchronizes with the simulated clock, registers its `EndDevice`, posts its initial `LoadShedAvailability` (`/lsl`), discovers `DR` programs, and registers its `MirrorUsagePoint`.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant DCAP as "DCAP Service (:8012)"
-    participant TimeOfUse as "TimeOfUse Service (:8023)"
-    participant EDev as "EDevice Service (:8015)"
-    participant DR as "DR Service (:8014)"
+    participant Server as "egot-server (mTLS :8443)"
+    participant Operator as "Operator / OpenDSS"
 
-    Note over Client, GW: [CORE-001] mTLS Handshake initiated by Client
-    
-    Client->>GW: GET /dcap (Discover root capabilities)
-    GW->>DCAP: Forward GET /dcap
-    DCAP-->>GW: 200 OK (DeviceCapability List Links)
-    GW-->>Client: 200 OK
-    
-    Client->>GW: GET /tm (Retrieve Server Time for sync)
-    GW->>TimeOfUse: Forward GET /tm
-    Note over TimeOfUse: [CORE-005] Confirm quality metric = 7 (uncoordinated)
-    TimeOfUse-->>GW: 200 OK (Time resource with quality = 7)
-    GW-->>Client: 200 OK (Client synchronizes local clock)
+    Operator->>Server: POST /operator/clock (Pin or advance simulated clock)
+    Server-->>Operator: 200 OK (Current simulated epoch)
 
-    Client->>GW: POST /edev (SFDI / registration payload)
-    GW->>EDev: Forward POST /edev (with peer certificate metadata)
-    EDev-->>GW: 201 Created (Location: /edev/123)
-    GW-->>Client: 201 Created (Location: /edev/123)
+    Note over Client, Server: [CORE-001] Direct mTLS Handshake (LFDI & 12-digit §6.3.3 SFDI verified)
 
-    Client->>GW: POST /edev/123/rg (Registration PIN verification)
-    GW->>EDev: Forward POST /edev/123/rg (PIN validation)
-    Note over EDev: [CORE-003] / [BASIC-001] Verify LFDI matches and PIN is 111115
-    EDev-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Client->>Server: GET /dcap (Discover root DeviceCapability links)
+    Server-->>Client: 200 OK (DeviceCapability: /tm, /edev, /derp, /dr, /mup, /tp, /bill, /ppy)
 
-    Client->>GW: POST /edev/123/lsl (Register sheddable capacity baseline)
-    GW->>EDev: Forward POST /edev/123/lsl
-    EDev-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Client->>Server: GET /tm (Retrieve Server Time for sync)
+    Note over Server: [CORE-005] Confirm quality metric = 7 (SimClock / TimeOfUse)
+    Server-->>Client: 200 OK (Time resource with quality = 7)
 
-    Client->>GW: GET /dr (Discover available DR Programs)
-    GW->>DR: Forward GET /dr
-    DR-->>GW: 200 OK (DemandResponseProgramList with pollRate=900)
-    GW-->>Client: 200 OK (DemandResponseProgramList)
+    Client->>Server: POST /edev (EndDevice LFDI / SFDI payload)
+    Server-->>Client: 201 Created (Location: /edev/{sfdi})
+
+    Client->>Server: POST /edev/{sfdi}/rg (Registration PIN verification)
+    Note over Server: [CORE-003] / [BASIC-001] Verify peer cert LFDI matches and PIN is 111115
+    Server-->>Client: 201 Created
+
+    Client->>Server: POST /edev/{sfdi}/lsl (Register sheddable capacity & thermal headroom)
+    Server-->>Client: 201 Created
+
+    Client->>Server: GET /dr (Discover available DemandResponseProgramList)
+    Server-->>Client: 200 OK (DemandResponseProgramList with pollRate=900)
+
+    Client->>Server: POST /mup (Register MirrorUsagePoint for cold-load pickup telemetry)
+    Server-->>Client: 201 Created (Location: /mup/{mup_id})
 ```
 
 ---
 
 ## 2. Scheduling
 
-In the Scheduling phase, the client monitors and parses future planned load-shed events using either Polling or Subscriptions.
+In the Scheduling phase, TCL and deferrable-appliance clients update `/edev/{sfdi}/lsl` with their dynamic thermal/cycle headroom, the Operator dispatches feeder-aware cold-load pickup events via `POST /operator/dr`, and clients fetch or subscribe to scheduled `EndDeviceControl` lists and `DERCurve` resources.
 
 ### Option A: Polling Interaction
 ```mermaid
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant DR as "DR Service (:8014)"
+    participant Server as "egot-server (mTLS :8443)"
+    participant Operator as "Operator / OpenDSS"
+
+    Client->>Server: POST /edev/{sfdi}/lsl (Refresh dynamic sheddablePower & thermal duration)
+    Server-->>Client: 201 Created
+
+    Operator->>Server: POST /operator/dr (Schedule staggered cold-load pickup within FeederTopology)
+    Note over Server: Persist feeder-constrained EndDeviceControl events in unified store
+    Server-->>Operator: 200 OK (scheduled_count)
 
     Note over Client: [CORE-003] Client polls at interval defined by pollRate (e.g. 900s)
-    Client->>GW: GET /dr/1 (Fetch target DemandResponseProgram details)
-    GW->>DR: Forward GET /dr/1
-    DR-->>GW: 200 OK (DemandResponseProgram detailing event windows)
-    GW-->>Client: 200 OK (DemandResponseProgram)
+    Client->>Server: GET /dr/1 (Fetch target DemandResponseProgram details)
+    Server-->>Client: 200 OK (DemandResponseProgram)
 
-    Client->>GW: GET /dr/1/edc (Discover scheduled EndDeviceControl list)
-    GW->>DR: Forward GET /dr/1/edc
-    DR-->>GW: 200 OK (EndDeviceControlList showing future events)
-    GW-->>Client: 200 OK (EndDeviceControlList)
+    Client->>Server: GET /dr/1/edc (Discover scheduled EndDeviceControlList)
+    Server-->>Client: 200 OK (EndDeviceControlList)
+
+    Client->>Server: GET /derp/1/dc (Fetch active restoration DERCurveList)
+    Server-->>Client: 200 OK (DERCurveList)
 ```
 
 ### Option B: Subscription/Notification
@@ -89,114 +86,106 @@ sequenceDiagram
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant DR as "DR Service (:8014)"
+    participant Server as "egot-server (mTLS :8443)"
+    participant Operator as "Operator / OpenDSS"
 
-    Client->>GW: POST /dr/1/edc/sub (Subscribe to EndDeviceControlList changes)
-    GW->>DR: Forward POST /dr/1/edc/sub (Includes Client Notification URI)
-    DR-->>GW: 201 Created (Location: /dr/1/edc/sub/5)
-    GW-->>Client: 201 Created (Location: /dr/1/edc/sub/5)
+    Client->>Server: POST /ntfy (Subscribe to EndDeviceControlList changes)
+    Server-->>Client: 201 Created (Location: /ntfy/sub/5)
 
-    Note over DR: [CORE-018] / [CORE-019] Event is scheduled by Grid Operator
-    DR->>GW: POST /client/notification (Notify client of resource change)
-    GW->>Client: Forward POST /client/notification (Contains updated EndDeviceControlList)
-    Client-->>GW: 204 No Content
-    GW-->>DR: 204 No Content
+    Note over Operator, Server: [CORE-018] / [CORE-019] Cold-load pickup event scheduled via /operator/dr
+    Operator->>Server: POST /operator/dr (Target restoration kW & FeederTopology)
+    Server->>Client: POST /client/notification (Push updated EndDeviceControlList Notification)
+    Client-->>Server: 204 No Content
 ```
 
 ---
 
 ## 3. Operation
 
-During the Operation phase, the client tracks active controls, applies event randomization, manages priorities, and triggers shedding.
+During the Operation phase, each DER client fetches `/dr/1/actedc`, applies `randomizeStart` / `randomizeDuration` jitter so reconnecting loads do not slam the feeder simultaneously, enforces local ETP thermal comfort overrides (modeling post-DR thermal rebound after shed release), and OpenDSS solves feeder voltages and losses.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant DR as "DR Service (:8014)"
+    participant Server as "egot-server (mTLS :8443)"
+    participant Operator as "Operator / OpenDSS"
 
-    Client->>GW: GET /dr/1/actedc (Fetch Active End Device Controls)
-    GW->>DR: Forward GET /dr/1/actedc
-    DR-->>GW: 200 OK (ActiveEndDeviceControl detailing immediate load shed event)
-    GW-->>Client: 200 OK (ActiveEndDeviceControl)
+    Client->>Server: GET /dr/1/actedc (Fetch Active EndDeviceControlList)
+    Server-->>Client: 200 OK (ActiveEndDeviceControl detailing cold-load shed window)
 
-    Note over Client: [CORE-021] Client applies randomizeStart / randomizeDuration values
-    Note over Client: [BASIC-021] Priority Check: If overlapping events occur, SP (Service Point) level supersedes SY (System) level
-    Note over Client: Client executes emergency load-shed trigger at randomized start time
+    Note over Client: [CORE-021] Apply randomizeStart / randomizeDuration to stagger reconnection
+    Note over Client: [BASIC-021] Priority Check: SP (Service Point) level supersedes SY (System) level
+    Note over Client: Step ETP / appliance state (curtail load or trigger post-DR thermal rebound)
+    Client->>Operator: Apply net load relief / rebound demand (Generator.{der}.kW) at bus
+    Note over Operator: OpenDSS Solution.Solve() verifies feeder cold-load pickup stability
 ```
 
 ---
 
 ## 4. Verify
 
-In the Verification phase, the client posts status confirmations, reports execution states, updates statuses, and logs alarms.
+In the Verification phase, the client reports DR event lifecycle statuses, updates device status, logs fault/comfort-override alarms, and posts interval `MUP` energy and voltage readings.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant RSPS as "Rsps Service (:8041)"
-    participant EDev as "EDevice Service (:8015)"
+    participant Server as "egot-server (mTLS :8443)"
 
     Note over Client: [CORE-022] / [BASIC-017] Response State Reporting
-    Client->>GW: POST /rsps/123/rsp (Post Status = 1 [Received])
-    GW->>RSPS: Forward POST /rsps/123/rsp
-    RSPS-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Client->>Server: POST /rsps/1/rsp (Post Status = 1 [Received])
+    Server-->>Client: 201 Created
 
     Note over Client: Event starts executing
-    Client->>GW: POST /rsps/123/rsp (Post Status = 2 [Started])
-    GW->>RSPS: Forward POST /rsps/123/rsp
-    RSPS-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Client->>Server: POST /rsps/1/rsp (Post Status = 2 [Started])
+    Server-->>Client: 201 Created
 
-    Note over Client: [BASIC-028] Inverter Status Update
-    Client->>GW: PUT /edev/123/dstat (Periodically report device status)
-    GW->>EDev: Forward PUT /edev/123/dstat
-    EDev-->>GW: 204 No Content
-    GW-->>Client: 204 No Content
+    Note over Client: [BASIC-028] Device Status Update
+    Client->>Server: PUT /edev/{sfdi}/dstat (Periodically report EndDevice status)
+    Server-->>Client: 204 No Content
 
-    Note over Client: [BASIC-027] Alarm Logging (If fault occurs during event)
-    Client->>GW: POST /edev/123/lel (POST LogEvent for fault alarm)
-    GW->>EDev: Forward POST /edev/123/lel
-    EDev-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Note over Client: [BASIC-027] Alarm Logging (If fault or thermal safety override occurs)
+    Client->>Server: POST /edev/{sfdi}/lel (POST LogEvent for fault / comfort override alarm)
+    Server-->>Client: 201 Created
+
+    Note over Client: [BASIC-029] Post verified Wh, VARh, and bus V readings with FlowDirection
+    Client->>Server: POST /mup/{mup_id}/mr (MirrorMeterReadingList XML)
+    Server-->>Client: 201 Created
 
     Note over Client: Event completes execution
-    Client->>GW: POST /rsps/123/rsp (Post Status = 3 [Completed])
-    GW->>RSPS: Forward POST /rsps/123/rsp
-    RSPS-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Client->>Server: POST /rsps/1/rsp (Post Status = 3 [Completed])
+    Server-->>Client: 201 Created
 ```
 
 ---
 
 ## 5. Settlement
 
-In the Settlement phase, telemetry data is evaluated by the Billing service to reconcile consumption against sheddable capacity agreements.
+In the Settlement phase, `egot-server` reconciles `MUP`-verified cold-load curtailment delivery against `EndDeviceControl` commitments using the active `TariffProfile`, persisting settled credits to `Bill` and `PPY` for client retrieval over mTLS.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant MUP as "MUP Service (:8017)"
-    participant Bill as "Bill Service (:8011)"
+    participant Server as "egot-server (mTLS :8443)"
+    participant Operator as "Operator / OpenDSS"
 
-    Note over Client: [BASIC-029] Client periodically posts cumulative Wh readings
-    Client->>GW: POST /mup/123 (Submit telemetry meter readings payload)
-    GW->>MUP: Forward POST /mup/123 (XML payload validation)
-    MUP-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Operator->>Server: POST /operator/settlement (Reconcile DR curtailment against baseline/commitment)
+    Note over Server: Read TariffProfile (/tp/1/rc/1/tti/1/cti) service rate
+    Note over Server: Reconcile MUP verified Wh vs. active EndDeviceControl shed window
+    Note over Server: Persist CustomerAccount Bill (/bill/{sfdi}/...) & Prepayment (/ppy/{sfdi}/ab)
+    Server-->>Operator: 200 OK (Per-DER settlement records)
 
-    Note over Bill: Periodic billing process runs
-    Bill->>MUP: GET /mup/123 (Fetch delivered energy readings)
-    MUP-->>Bill: 200 OK (UsagePoint readings list)
-    
-    Bill->>Bill: Reconcile baseline sheddable energy vs actual consumption during event window
-    Bill->>Bill: Fetch customer agreement active billing periods (/bill/123/ca/1/actbp)
-    Bill->>Bill: Reconcile & credit CustomerAccount
+    Client->>Server: GET /tp/1/rc/1/tti/1/cti (Inspect active TariffProfile rate)
+    Server-->>Client: 200 OK (ConsumptionTariffIntervalList)
+
+    Client->>Server: GET /bill/{sfdi}/ca/1/actbp (Fetch active BillingPeriod settled credit)
+    Server-->>Client: 200 OK (BillingPeriodList with billToDate credit)
+
+    Client->>Server: GET /bill/{sfdi}/ca/1/ver (Fetch verified historical BillingReadingSet)
+    Server-->>Client: 200 OK (BillingReadingSetList)
+
+    Client->>Server: GET /ppy/{sfdi}/ab (Fetch Prepayment AccountBalance credit)
+    Server-->>Client: 200 OK (AccountBalance with availableCredit)
 ```

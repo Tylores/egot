@@ -1,79 +1,80 @@
 # ESI Lifecycle Sequence Diagrams: Reserve Capacity
 
-This document covers the client/server interactions and sequence diagrams for the **Reserve Capacity** grid service (capacity reservation / spinning and non-spinning reserves) across all 5 ESI lifecycle phases, aligned with IEEE 2030.5 CSIP test procedures.
+This document covers the client/server interactions and sequence diagrams for the **Reserve Capacity** grid service (capacity reservation / spinning and non-spinning reserves combining `EDevice` `/lsl`, `DR`, and `FlowReservation`) across all 5 ESI lifecycle phases on the unified `egot-server` mTLS architecture, aligned with IEEE 2030.5 CSIP test procedures.
 
 ---
 
 ## 1. Registration
 
-During Registration, the client performs discovery, synchronizes time, and registers its identity.
+During Registration, each DER client establishes a direct TLS 1.2+ mTLS session with `egot-server`, synchronizes time, registers its `EndDevice`, reports initial `LoadShedAvailability` (`/lsl`), and registers its `MirrorUsagePoint`.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant DCAP as "DCAP Service (:8012)"
-    participant TimeOfUse as "TimeOfUse Service (:8023)"
-    participant EDev as "EDevice Service (:8015)"
-    participant DER as "DER Service (:8026)"
+    participant Server as "egot-server (mTLS :8443)"
+    participant Operator as "Operator / OpenDSS"
 
-    Note over Client, GW: [CORE-001] mTLS Handshake initiated by Client
-    
-    Client->>GW: GET /dcap (Discover root capabilities)
-    GW->>DCAP: Forward GET /dcap
-    DCAP-->>GW: 200 OK (DeviceCapability List Links)
-    GW-->>Client: 200 OK
-    
-    Client->>GW: GET /tm (Retrieve Server Time for sync)
-    GW->>TimeOfUse: Forward GET /tm
-    Note over TimeOfUse: [CORE-005] Confirm quality metric = 7 (uncoordinated)
-    TimeOfUse-->>GW: 200 OK (Time resource with quality = 7)
-    GW-->>Client: 200 OK (Client synchronizes local clock)
+    Operator->>Server: POST /operator/clock (Pin or advance simulated clock)
+    Server-->>Operator: 200 OK (Current simulated epoch)
 
-    Client->>GW: POST /edev (SFDI / registration payload)
-    GW->>EDev: Forward POST /edev (with peer certificate metadata)
-    EDev-->>GW: 201 Created (Location: /edev/123)
-    GW-->>Client: 201 Created (Location: /edev/123)
+    Note over Client, Server: [CORE-001] Direct mTLS Handshake (LFDI & 12-digit §6.3.3 SFDI verified)
 
-    Client->>GW: POST /edev/123/rg (Registration PIN verification)
-    GW->>EDev: Forward POST /edev/123/rg (PIN validation)
-    Note over EDev: [CORE-003] / [BASIC-001] Verify LFDI matches and PIN is 111115
-    EDev-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Client->>Server: GET /dcap (Discover root DeviceCapability links)
+    Server-->>Client: 200 OK (DeviceCapability: /tm, /edev, /derp, /dr, /mup, /tp, /bill, /ppy)
 
-    Client->>GW: GET /der (Discover associated DER instances)
-    GW->>DER: Forward GET /der
-    Note over DER: [CORE-009] Retrieve DER capability registration links
-    DER-->>GW: 200 OK (DERList containing DER MRID)
-    GW-->>Client: 200 OK (DERList)
+    Client->>Server: GET /tm (Retrieve Server Time for sync)
+    Note over Server: [CORE-005] Confirm quality metric = 7 (SimClock / TimeOfUse)
+    Server-->>Client: 200 OK (Time resource with quality = 7)
+
+    Client->>Server: POST /edev (EndDevice LFDI / SFDI payload)
+    Server-->>Client: 201 Created (Location: /edev/{sfdi})
+
+    Client->>Server: POST /edev/{sfdi}/rg (Registration PIN verification)
+    Note over Server: [CORE-003] / [BASIC-001] Verify peer cert LFDI matches and PIN is 111115
+    Server-->>Client: 201 Created
+
+    Client->>Server: POST /edev/{sfdi}/lsl (Advertise physical LoadShedAvailability headroom)
+    Server-->>Client: 201 Created
+
+    Client->>Server: GET /edev/{sfdi}/der (Discover associated DER instances)
+    Note over Server: [CORE-009] Retrieve DER capability registration links
+    Server-->>Client: 200 OK (DERList)
+
+    Client->>Server: POST /mup (Register MirrorUsagePoint for reserve verification)
+    Server-->>Client: 201 Created (Location: /mup/{mup_id})
 ```
 
 ---
 
 ## 2. Scheduling
 
-In the Scheduling phase, the client requests a reserve capacity reservation by submitting a FlowReservationRequest, and fetches or subscribes to the approved FlowReservationResponse.
+In the Scheduling phase, each DER dynamically refreshes `/edev/{sfdi}/lsl` from its remaining thermal/SoC/cycle headroom, `POST /operator/dr` dispatches feeder-aware `EndDeviceControl` reserve windows, and DERs post matching `FlowReservationRequest` bids scheduled via `POST /operator/schedule`.
 
 ### Option A: Polling Interaction
 ```mermaid
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant FR as "FlowReservation Service (:8027)"
+    participant Server as "egot-server (mTLS :8443)"
+    participant Operator as "Operator / OpenDSS"
 
-    Client->>GW: POST /frq (Create FlowReservationRequest)
-    GW->>FR: Forward POST /frq (Contains requested reserve power & interval)
-    Note over FR: [CORE-009] FR checks transformer limits & active DR events
-    FR-->>GW: 201 Created (Location: /frp/5)
-    GW-->>Client: 201 Created (Location: /frp/5)
+    Client->>Server: POST /edev/{sfdi}/lsl (Update dynamic sheddablePower & availabilityDuration)
+    Server-->>Client: 201 Created
+
+    Operator->>Server: POST /operator/dr (Dispatch reserve EndDeviceControls within FeederTopology)
+    Server-->>Operator: 200 OK (DR scheduled_count)
+
+    Client->>Server: POST /edev/{sfdi}/frq (Create reserve FlowReservationRequest overlapping DR window)
+    Note over Server: [CORE-009] Verify PowerRequested <= SheddablePower & active DR window overlap
+    Server-->>Client: 201 Created (Location: /frq/{mrid})
+
+    Operator->>Server: POST /operator/schedule (Allocate reserve FlowReservationResponses)
+    Server-->>Operator: 200 OK (scheduled_count)
 
     Note over Client: [CORE-003] Client polls at interval defined by pollRate (e.g. 900s)
-    Client->>GW: GET /frp/5 (Fetch approved FlowReservationResponse)
-    GW->>FR: Forward GET /frp/5
-    FR-->>GW: 200 OK (FlowReservationResponse with status code [Accepted])
-    GW-->>Client: 200 OK (FlowReservationResponse)
+    Client->>Server: GET /edev/{sfdi}/frp (Fetch approved FlowReservationResponseList)
+    Server-->>Client: 200 OK (FlowReservationResponse with status [Accepted])
 ```
 
 ### Option B: Subscription/Notification
@@ -81,117 +82,109 @@ sequenceDiagram
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant FR as "FlowReservation Service (:8027)"
+    participant Server as "egot-server (mTLS :8443)"
+    participant Operator as "Operator / OpenDSS"
 
-    Client->>GW: POST /frp/sub (Subscribe to FlowReservationResponse list changes)
-    GW->>FR: Forward POST /frp/sub (Includes Client Notification URI)
-    FR-->>GW: 201 Created (Location: /frp/sub/9)
-    GW-->>Client: 201 Created (Location: /frp/sub/9)
+    Client->>Server: POST /ntfy (Subscribe to FlowReservationResponse & DR EndDeviceControl changes)
+    Server-->>Client: 201 Created (Location: /ntfy/sub/9)
 
-    Note over FR: [CORE-018] / [CORE-019] Schedule updates or emergency capacity blocks applied by Grid Operator
-    FR->>GW: POST /client/notification (Notify client of response updates)
-    GW->>Client: Forward POST /client/notification (Contains updated FlowReservationResponse)
-    Client-->>GW: 204 No Content
-    GW-->>FR: 204 No Content
+    Note over Operator, Server: [CORE-018] / [CORE-019] Emergency reserve capacity block dispatched by Operator
+    Operator->>Server: POST /operator/dr & POST /operator/schedule
+    Server->>Client: POST /client/notification (Push updated FlowReservationResponse / EndDeviceControl)
+    Client-->>Server: 204 No Content
 ```
 
 ---
 
 ## 3. Operation
 
-During the Operation phase, the client transitions to a standby state, holding the requested power capacity ready for grid injection, applies event randomization, manages priorities, and ensures it does not consume/discharge beyond the reserved baseline.
+During the Operation phase, the DER client fetches active `DERControl` and `EndDeviceControl` dispatches, applies randomization and priority checks, holds or delivers reserved headroom (with physical thermal safety / SoC clamping and post-DR thermal rebound tracking), and OpenDSS solves feeder power flow.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant DER as "DER Service (:8026)"
+    participant Server as "egot-server (mTLS :8443)"
+    participant Operator as "Operator / OpenDSS"
 
-    Client->>GW: GET /derp/1/actderc (Fetch Active DER Controls)
-    GW->>DER: Forward GET /derp/1/actderc
-    DER-->>GW: 200 OK (ActiveDERControl detailing active capacity reservation settings)
-    GW-->>Client: 200 OK (ActiveDERControl)
+    Client->>Server: GET /derp/1/actderc (Fetch Active DERControlList)
+    Server-->>Client: 200 OK (ActiveDERControl detailing reserve dispatch setpoint)
 
-    Note over Client: [CORE-021] Client applies randomizeStart / randomizeDuration values
+    Client->>Server: GET /dr/1/actedc (Fetch Active EndDeviceControlList)
+    Server-->>Client: 200 OK (ActiveEndDeviceControl reserve event)
+
+    Note over Client: [CORE-021] Apply randomizeStart / randomizeDuration values
     Note over Client: [BASIC-021] Priority Check: SP (Service Point) level supersedes SY (System) level
-    Note over Client: Client enters Standby Operational mode
-    Note over Client: Client holds battery capacity/power headroom online
-    Note over Client: Client limits auxiliary loads to maintain reservation power
+    Note over Client: Deliver reserve headroom / curtailment within BESS SoC or ETP comfort bounds
+    Client->>Operator: Apply delivered reserve power (Generator.{der}.kW) to feeder bus
+    Note over Operator: OpenDSS Solution.Solve() computes reserve voltage support & loss delta
 ```
 
 ---
 
 ## 4. Verify
 
-In the Verification phase, the client posts status confirmations, reports execution states, updates statuses, and logs alarms to verify exact availability and capability limits.
+In the Verification phase, the client reports response state transitions, logs low-reserve alarms if physical headroom approaches depletion, and uploads verified `MUP` energy/voltage telemetry.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant RSPS as "Rsps Service (:8041)"
-    participant DER as "DER Service (:8026)"
-    participant EDev as "EDevice Service (:8015)"
+    participant Server as "egot-server (mTLS :8443)"
 
     Note over Client: [CORE-022] / [BASIC-017] Response State Reporting
-    Client->>GW: POST /rsps/123/rsp (Post Status = 1 [Received])
-    GW->>RSPS: Forward POST /rsps/123/rsp
-    RSPS-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Client->>Server: POST /rsps/1/rsp (Post Status = 1 [Received])
+    Server-->>Client: 201 Created
 
-    Note over Client: Event starts executing (Standby capacity reserve is active)
-    Client->>GW: POST /rsps/123/rsp (Post Status = 2 [Started])
-    GW->>RSPS: Forward POST /rsps/123/rsp
-    RSPS-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Note over Client: Event starts executing (Standby / dispatched reserve is active)
+    Client->>Server: POST /rsps/1/rsp (Post Status = 2 [Started])
+    Server-->>Client: 201 Created
 
     Note over Client: [BASIC-028] Inverter Status Update
-    Client->>GW: PUT /der/1/ders (Periodically report device/inverter status)
-    GW->>DER: Forward PUT /der/1/ders
-    DER-->>GW: 204 No Content
-    GW-->>Client: 204 No Content
+    Client->>Server: PUT /der/1/ders (Periodically report device/inverter status)
+    Server-->>Client: 204 No Content
 
-    Note over Client: [BASIC-027] Alarm Logging (If battery state-of-charge drops below reserve limit)
-    Client->>GW: POST /edev/123/lel (POST LogEvent for low-reserve capacity alert)
-    GW->>EDev: Forward POST /edev/123/lel
-    EDev-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Note over Client: [BASIC-027] Alarm Logging (If SoC or thermal headroom drops below reserve limit)
+    Client->>Server: POST /edev/{sfdi}/lel (POST LogEvent for low-reserve capacity alert)
+    Server-->>Client: 201 Created
+
+    Note over Client: [BASIC-029] Post interval Wh, VARh, and V readings with FlowDirection
+    Client->>Server: POST /mup/{mup_id}/mr (MirrorMeterReadingList XML)
+    Server-->>Client: 201 Created
 
     Note over Client: Event completes execution
-    Client->>GW: POST /rsps/123/rsp (Post Status = 3 [Completed])
-    GW->>RSPS: Forward POST /rsps/123/rsp
-    RSPS-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Client->>Server: POST /rsps/1/rsp (Post Status = 3 [Completed])
+    Server-->>Client: 201 Created
 ```
 
 ---
 
 ## 5. Settlement
 
-In the Settlement phase, telemetry data is evaluated by the Billing service to credit the customer for reserve standby capacity.
+In the Settlement phase, `egot-server` reconciles `MUP`-verified reserve delivery against the reservation commitment using `TariffProfile` and persists settled credits to `Bill` and `PPY` for client retrieval over mTLS.
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Client as "End Device / DER Client"
-    participant GW as "Nginx API Gateway"
-    participant MUP as "MUP Service (:8017)"
-    participant Bill as "Bill Service (:8011)"
+    participant Server as "egot-server (mTLS :8443)"
+    participant Operator as "Operator / OpenDSS"
 
-    Note over Client: [BASIC-029] Client periodically posts cumulative Wh readings / availability metrics
-    Client->>GW: POST /mup/123 (Submit telemetry meter readings payload)
-    GW->>MUP: Forward POST /mup/123 (XML payload validation)
-    MUP-->>GW: 201 Created
-    GW-->>Client: 201 Created
+    Operator->>Server: POST /operator/settlement (Reconcile reserve delivery against commitment)
+    Note over Server: Read TariffProfile (/tp/1/rc/1/tti/1/cti) service rate
+    Note over Server: Reconcile MUP verified Wh vs. reserved FlowReservationResponse / EndDeviceControl
+    Note over Server: Persist CustomerAccount Bill (/bill/{sfdi}/...) & Prepayment (/ppy/{sfdi}/ab)
+    Server-->>Operator: 200 OK (Per-DER reserve settlement summary)
 
-    Note over Bill: Periodic billing process runs
-    Bill->>MUP: GET /mup/123 (Fetch delivered energy/availability readings)
-    MUP-->>Bill: 200 OK (UsagePoint readings list)
-    
-    Bill->>Bill: Reconcile actual reserve capacity availability against reservation agreement
-    Bill->>Bill: Fetch customer agreement active billing periods (/bill/123/ca/1/actbp)
-    Bill->>Bill: Reconcile & credit CustomerAccount
+    Client->>Server: GET /tp/1/rc/1/tti/1/cti (Inspect active TariffProfile rate)
+    Server-->>Client: 200 OK (ConsumptionTariffIntervalList)
+
+    Client->>Server: GET /bill/{sfdi}/ca/1/actbp (Fetch active BillingPeriod settled credit)
+    Server-->>Client: 200 OK (BillingPeriodList with billToDate credit)
+
+    Client->>Server: GET /bill/{sfdi}/ca/1/ver (Fetch verified historical BillingReadingSet)
+    Server-->>Client: 200 OK (BillingReadingSetList)
+
+    Client->>Server: GET /ppy/{sfdi}/ab (Fetch Prepayment AccountBalance credit)
+    Server-->>Client: 200 OK (AccountBalance with availableCredit)
 ```
