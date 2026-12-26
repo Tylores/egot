@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"archive/zip"
 	"bytes"
 	"embed"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -80,6 +82,7 @@ func New(opts Options) (*Workbench, error) {
 	}
 	caPath := filepath.Join(opts.SSLDir, "ca.crt")
 	runs := NewRunManager(opts.RepoRoot, serverURL, caPath, configs, resetFn)
+	runs.SetTrafficBuffer(traffic)
 
 	wb := &Workbench{
 		opts:    opts,
@@ -121,6 +124,9 @@ func (wb *Workbench) parseTemplates() error {
 				return template.JS("null")
 			}
 			return template.JS(b)
+		},
+		"joinStrings": func(items []string, sep string) string {
+			return strings.Join(items, sep)
 		},
 		"fmtFloat": func(v float64, prec int) string {
 			return strconv.FormatFloat(v, 'f', prec, 64)
@@ -241,11 +247,15 @@ func (wb *Workbench) registerRoutes() {
 	mux.HandleFunc("GET /ui/api/runs/stream", wb.handleRunStreamSSE)
 	mux.HandleFunc("GET /ui/api/runs/{runID}/steps.csv", wb.handleRunExportCSV)
 	mux.HandleFunc("GET /ui/api/runs/{runID}/summary.json", wb.handleRunExportJSON)
+	mux.HandleFunc("GET /ui/api/runs/{runID}/traffic_stats.json", wb.handleRunExportTrafficJSON)
+	mux.HandleFunc("GET /ui/api/runs/{runID}/privacy_report.json", wb.handleRunExportPrivacyJSON)
+	mux.HandleFunc("GET /ui/api/runs/{runID}/privacy_table.tex", wb.handleRunExportPrivacyTex)
 
 	mux.HandleFunc("GET /ui/api/traffic/stream", wb.handleTrafficStreamSSE)
 	mux.HandleFunc("POST /ui/api/traffic/clear", wb.handleTrafficClear)
 
 	mux.HandleFunc("GET /ui/api/compare/export.csv", wb.handleCompareExportCSV)
+	mux.HandleFunc("GET /ui/api/compare/figures.zip", wb.handleCompareExportFigures)
 
 	wb.mux = mux
 }
@@ -1037,6 +1047,42 @@ func (wb *Workbench) handleRunExportJSON(w http.ResponseWriter, r *http.Request)
 	http.ServeFile(w, r, rd.SummaryPath)
 }
 
+func (wb *Workbench) handleRunExportTrafficJSON(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("runID")
+	rd, err := wb.Runs.LoadRun(runID)
+	if err != nil || rd.TrafficStatsPath == "" {
+		http.Error(w, "run traffic_stats.json not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", runID+"_traffic_stats.json"))
+	http.ServeFile(w, r, rd.TrafficStatsPath)
+}
+
+func (wb *Workbench) handleRunExportPrivacyJSON(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("runID")
+	rd, err := wb.Runs.LoadRun(runID)
+	if err != nil || rd.PrivacyReportPath == "" {
+		http.Error(w, "run privacy_report.json not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", "privacy_report.json"))
+	http.ServeFile(w, r, rd.PrivacyReportPath)
+}
+
+func (wb *Workbench) handleRunExportPrivacyTex(w http.ResponseWriter, r *http.Request) {
+	runID := r.PathValue("runID")
+	rd, err := wb.Runs.LoadRun(runID)
+	if err != nil || rd.PrivacyTableTexPath == "" {
+		http.Error(w, "run privacy_table.tex not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-tex; charset=utf-8")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", "privacy_table.tex"))
+	http.ServeFile(w, r, rd.PrivacyTableTexPath)
+}
+
 // ---------------------------------------------------------------------------
 // 6. Baseline vs. Grid Service Comparison (/ui/compare)
 // ---------------------------------------------------------------------------
@@ -1133,4 +1179,82 @@ func (wb *Workbench) handleCompareExportCSV(w http.ResponseWriter, r *http.Reque
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(csvBytes)
+}
+
+func (wb *Workbench) handleCompareExportFigures(w http.ResponseWriter, r *http.Request) {
+	runAID := strings.TrimSpace(r.URL.Query().Get("runA"))
+	runBID := strings.TrimSpace(r.URL.Query().Get("runB"))
+	dirA, errA := wb.Runs.RunDir(runAID)
+	dirB, errB := wb.Runs.RunDir(runBID)
+	if errA != nil || errB != nil {
+		http.Error(w, "both runA and runB must be valid completed runs", http.StatusBadRequest)
+		return
+	}
+
+	figDir := filepath.Join(dirB, "latex_figures")
+	if err := os.MkdirAll(figDir, 0o755); err != nil {
+		http.Error(w, "create latex_figures dir: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	py := "python3"
+	if envPy := os.Getenv("EGOT_PYTHON"); envPy != "" {
+		py = envPy
+	}
+	scriptPath := filepath.Join(wb.opts.RepoRoot, "scripts", "generate_dissertation_plots.py")
+	cmd := exec.CommandContext(
+		r.Context(),
+		py,
+		scriptPath,
+		"--baseline", dirA,
+		"--service", dirB,
+		"--out-dir", figDir,
+	)
+	cmd.Dir = wb.opts.RepoRoot
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		http.Error(w, fmt.Sprintf("generate_dissertation_plots.py failed: %v\n%s", err, string(out)), http.StatusInternalServerError)
+		return
+	}
+
+	entries, err := os.ReadDir(figDir)
+	if err != nil {
+		http.Error(w, "read latex_figures dir: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		ext := strings.ToLower(filepath.Ext(ent.Name()))
+		if ext != ".png" && ext != ".eps" {
+			continue
+		}
+		data, rErr := os.ReadFile(filepath.Join(figDir, ent.Name()))
+		if rErr != nil {
+			continue
+		}
+		fw, zErr := zw.Create(ent.Name())
+		if zErr == nil {
+			_, _ = fw.Write(data)
+		}
+	}
+	if texData, tErr := os.ReadFile(filepath.Join(dirB, "privacy_table.tex")); tErr == nil {
+		if fw, zErr := zw.Create("privacy_table.tex"); zErr == nil {
+			_, _ = fw.Write(texData)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		http.Error(w, "finalize zip: "+err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	zipName := fmt.Sprintf("latex_figures_%s_vs_%s.zip", runAID, runBID)
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", zipName))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
 }

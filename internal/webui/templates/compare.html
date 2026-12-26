@@ -8,7 +8,10 @@
     {{if .Report}}
       <a id="btn-export-compare-csv"
          href="/ui/api/compare/export.csv?runA={{.Report.RunA.RunID}}&runB={{.Report.RunB.RunID}}"
-         class="btn btn-primary btn-sm">Export Aligned Diff CSV</a>
+         class="btn btn-sm">Export Aligned Diff CSV</a>
+      <a id="btn-export-latex-figures"
+         href="/ui/api/compare/figures.zip?runA={{.Report.RunA.RunID}}&runB={{.Report.RunB.RunID}}"
+         class="btn btn-primary btn-sm">Export LaTeX Figures (PNG + EPS)</a>
     {{end}}
   </div>
 </header>
