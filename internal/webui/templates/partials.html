@@ -192,7 +192,7 @@
       <div class="notice {{if eq .Status "failed"}}notice-warn{{else if eq .Status "completed"}}notice-ok{{end}}">
         <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;">
           <strong>{{.ID}} · {{.Prefix}}</strong>
-          <span class="badge">{{.Status}} ({{.FilesCompleted}}/{{.FilesTotal}} files · {{humanBytes .BytesDownloaded}})</span>
+          <span class="badge">{{.Status}} ({{.FilesCompleted}}/{{.FilesTotal}} files{{if gt .ProfilesTotal 0}} · {{.ProfilesCompleted}}/{{.ProfilesTotal}} profiles{{end}} · {{humanBytes .BytesDownloaded}})</span>
         </div>
         {{if .LocalMasterDSS}}
           <div style="margin-top:4px;font-size:12px;">

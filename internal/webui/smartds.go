@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"bufio"
 	"context"
 	"encoding/xml"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -25,6 +27,11 @@ const (
 	SmartDSRootPrefix = "SMART-DS/v1.0/"
 	// SmartDSUserGuideKey is the S3 key for the SMART-DS model selection README.
 	SmartDSUserGuideKey = "SMART-DS/v1.0/User_Guide/Readme.md"
+)
+
+var (
+	loadShapeFileRefRe = regexp.MustCompile(`(?i)\bfile\s*=\s*("[^"]+"|'[^']+'|[^\s\)\],;]+)`)
+	safeProfileCSVRe   = regexp.MustCompile(`(?i)^[a-z0-9._-]+\.csv$`)
 )
 
 // S3ListBucketResult models the standard AWS S3 ListObjectsV2 XML response.
@@ -85,20 +92,22 @@ type S3BrowseResult struct {
 	SuggestedLabel string         `json:"suggested_label"`
 }
 
-// DownloadJob tracks progress for an asynchronous SMART-DS feeder download.
+// DownloadJob tracks progress for an asynchronous SMART-DS feeder + profile download.
 type DownloadJob struct {
-	ID              string    `json:"id"`
-	Prefix          string    `json:"prefix"`
-	DestDir         string    `json:"dest_dir"`
-	LocalMasterDSS  string    `json:"local_master_dss"`
-	Status          string    `json:"status"` // "running", "completed", "failed"
-	Error           string    `json:"error,omitempty"`
-	FilesTotal      int       `json:"files_total"`
-	FilesCompleted  int       `json:"files_completed"`
-	BytesTotal      int64     `json:"bytes_total"`
-	BytesDownloaded int64     `json:"bytes_downloaded"`
-	StartedAt       time.Time `json:"started_at"`
-	FinishedAt      time.Time `json:"finished_at,omitempty"`
+	ID                string    `json:"id"`
+	Prefix            string    `json:"prefix"`
+	DestDir           string    `json:"dest_dir"`
+	LocalMasterDSS    string    `json:"local_master_dss"`
+	Status            string    `json:"status"` // "running", "completed", "failed"
+	Error             string    `json:"error,omitempty"`
+	FilesTotal        int       `json:"files_total"`
+	FilesCompleted    int       `json:"files_completed"`
+	ProfilesTotal     int       `json:"profiles_total"`
+	ProfilesCompleted int       `json:"profiles_completed"`
+	BytesTotal        int64     `json:"bytes_total"`
+	BytesDownloaded   int64     `json:"bytes_downloaded"`
+	StartedAt         time.Time `json:"started_at"`
+	FinishedAt        time.Time `json:"finished_at,omitempty"`
 }
 
 // SmartDSClient is an unsigned HTTP client for browsing and downloading SMART-DS
@@ -111,9 +120,9 @@ type SmartDSClient struct {
 	guideMu    sync.RWMutex
 	guideCache string
 
-	jobsMu  sync.RWMutex
-	jobs    map[string]*DownloadJob
-	jobSeq  atomic.Uint64
+	jobsMu sync.RWMutex
+	jobs   map[string]*DownloadJob
+	jobSeq atomic.Uint64
 }
 
 // NewSmartDSClient constructs a SmartDSClient writing downloads under feedersDir.
@@ -206,7 +215,9 @@ func ValidateDownloadPath(feedersDir, s3Key, relDest string) (string, error) {
 
 // MapSmartDSPrefixToLocalRel maps a SMART-DS feeder S3 prefix such as
 // "SMART-DS/v1.0/2018/AUS/P1R/scenarios/base_timeseries/opendss/p1rhs0_1247/p1rhs0_1247--p1rdt5663/"
-// to a clean local relative folder "<region>/<subregion>/<feeder>" under feedersDir.
+// to the matching relative directory under feedersDir so relative profile references
+// inside LoadShapes.dss (e.g., ../../../../../profiles/<file>.csv) resolve natively
+// against feeders/<year>/<region>/<subregion>/profiles/<file>.csv.
 func MapSmartDSPrefixToLocalRel(prefix string) (string, error) {
 	clean, err := SanitizeSmartDSPrefix(prefix)
 	if err != nil {
@@ -216,15 +227,102 @@ func MapSmartDSPrefixToLocalRel(prefix string) (string, error) {
 	if trimmed == "" {
 		return "", errors.New("cannot download SMART-DS root prefix")
 	}
-	parts := strings.Split(trimmed, "/")
-	// Standard SMART-DS layout: <year>/<region>/<subregion>/scenarios/<scenario>/opendss/<substation>[/<feeder>]
-	if len(parts) >= 7 && parts[3] == "scenarios" && parts[5] == "opendss" {
-		region := parts[1]
-		subregion := parts[2]
-		feeder := parts[len(parts)-1]
-		return path.Join(region, subregion, feeder), nil
-	}
 	return trimmed, nil
+}
+
+// SmartDSSubregionRoot extracts the "<year>/<region>/<subregion>" S3 prefix and
+// local relative folder from a SMART-DS feeder prefix so referenced profile CSVs
+// map cleanly to feeders/<year>/<region>/<subregion>/profiles/<filename>.
+func SmartDSSubregionRoot(prefix string) (s3SubregionPrefix string, localSubregionRel string, err error) {
+	clean, err := SanitizeSmartDSPrefix(prefix)
+	if err != nil {
+		return "", "", err
+	}
+	trimmed := strings.TrimSuffix(strings.TrimPrefix(clean, SmartDSRootPrefix), "/")
+	parts := strings.Split(trimmed, "/")
+	if len(parts) < 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return "", "", fmt.Errorf("prefix %q does not contain <year>/<region>/<subregion>", prefix)
+	}
+	subRel := path.Join(parts[0], parts[1], parts[2])
+	return SmartDSRootPrefix + subRel + "/", subRel, nil
+}
+
+// ParseLoadShapeProfileRefs extracts all deduplicated profile CSV filenames referenced
+// via file=.../profiles/<filename> or file=profiles/<filename> inside LoadShapes.dss,
+// rejecting any path-traversal or non-CSV target after the profiles/ directory.
+func ParseLoadShapeProfileRefs(content string) ([]string, error) {
+	seen := make(map[string]bool)
+	var names []string
+
+	scanner := bufio.NewScanner(strings.NewReader(content))
+	// Allow long OpenDSS lines in large SMART-DS LoadShapes.dss files.
+	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "!") || strings.HasPrefix(line, "//") {
+			continue
+		}
+		if bang := strings.IndexByte(line, '!'); bang >= 0 {
+			line = line[:bang]
+		}
+		matches := loadShapeFileRefRe.FindAllStringSubmatch(line, -1)
+		for _, m := range matches {
+			if len(m) < 2 {
+				continue
+			}
+			rawRef := strings.TrimSpace(m[1])
+			rawRef = strings.Trim(rawRef, `"'`)
+			if rawRef == "" {
+				continue
+			}
+			if strings.ContainsRune(rawRef, 0) ||
+				strings.ContainsRune(rawRef, '\\') ||
+				strings.Contains(rawRef, ":") ||
+				strings.HasPrefix(rawRef, "/") {
+				return nil, fmt.Errorf("unsafe LoadShapes.dss file reference %q", rawRef)
+			}
+
+			segs := strings.Split(rawRef, "/")
+			profIdx := -1
+			for idx, seg := range segs {
+				if seg == "" || seg == "." || seg == ".." {
+					if profIdx >= 0 {
+						return nil, fmt.Errorf("path traversal after profiles/ in %q", rawRef)
+					}
+					continue
+				}
+				if strings.EqualFold(seg, "profiles") {
+					profIdx = idx
+					break
+				}
+				// Non-profiles local file reference (e.g. a local file in the feeder dir);
+				// ensure it contains no traversal segments after a named segment.
+				for _, tail := range segs[idx:] {
+					if tail == ".." || tail == "" {
+						return nil, fmt.Errorf("unsafe relative path %q in LoadShapes.dss", rawRef)
+					}
+				}
+				break
+			}
+			if profIdx < 0 {
+				continue
+			}
+			rest := segs[profIdx+1:]
+			if len(rest) != 1 || !safeProfileCSVRe.MatchString(rest[0]) {
+				return nil, fmt.Errorf("invalid SMART-DS profile CSV reference %q", rawRef)
+			}
+			fname := rest[0]
+			if !seen[fname] {
+				seen[fname] = true
+				names = append(names, fname)
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("scan LoadShapes.dss: %w", err)
+	}
+	sort.Strings(names)
+	return names, nil
 }
 
 // ListPrefix queries OEDI S3 ListObjectsV2 with delimiter="/" to browse folders and files.
@@ -565,6 +663,7 @@ func (c *SmartDSClient) executeDownload(job *DownloadJob, prefix, localRelDir st
 	c.jobsMu.Unlock()
 
 	var masterDSSPath string
+	var loadShapePaths []string
 	for _, item := range items {
 		targetPath, err := ValidateDownloadPath(c.feedersDir, item.s3Key, item.relDest)
 		if err != nil {
@@ -576,13 +675,82 @@ func (c *SmartDSClient) executeDownload(job *DownloadJob, prefix, localRelDir st
 			fail(err)
 			return
 		}
-		if strings.EqualFold(filepath.Base(targetPath), "Master.dss") && masterDSSPath == "" {
+		baseName := filepath.Base(targetPath)
+		if strings.EqualFold(baseName, "Master.dss") && masterDSSPath == "" {
 			masterDSSPath = targetPath
+		}
+		if strings.EqualFold(baseName, "LoadShapes.dss") {
+			loadShapePaths = append(loadShapePaths, targetPath)
 		}
 		c.jobsMu.Lock()
 		job.FilesCompleted++
 		job.BytesDownloaded += written
 		c.jobsMu.Unlock()
+	}
+
+	// Parse all downloaded LoadShapes.dss files for referenced SMART-DS profile CSVs
+	// (e.g., file=../../../profiles/<filename> or file=../../../../../profiles/<filename>
+	// or file=profiles/<filename>) and download them into feeders/<year>/<region>/<subregion>/profiles/<filename>.
+	if len(loadShapePaths) > 0 {
+		s3SubPrefix, localSubRel, subErr := SmartDSSubregionRoot(prefix)
+		if subErr == nil {
+			seenProfiles := make(map[string]bool)
+			var profileNames []string
+			for _, lsPath := range loadShapePaths {
+				lsBytes, rErr := os.ReadFile(lsPath)
+				if rErr != nil {
+					fail(fmt.Errorf("read %s: %w", filepath.Base(lsPath), rErr))
+					return
+				}
+				refs, pErr := ParseLoadShapeProfileRefs(string(lsBytes))
+				if pErr != nil {
+					fail(pErr)
+					return
+				}
+				for _, name := range refs {
+					if !seenProfiles[name] {
+						seenProfiles[name] = true
+						profileNames = append(profileNames, name)
+					}
+				}
+			}
+			sort.Strings(profileNames)
+
+			if len(profileNames) > 0 {
+				c.jobsMu.Lock()
+				job.ProfilesTotal = len(profileNames)
+				job.FilesTotal += len(profileNames)
+				c.jobsMu.Unlock()
+
+				for _, profName := range profileNames {
+					profS3Key := s3SubPrefix + "profiles/" + profName
+					profRelDest := path.Join(localSubRel, "profiles", profName)
+					targetPath, vErr := ValidateDownloadPath(c.feedersDir, profS3Key, profRelDest)
+					if vErr != nil {
+						fail(vErr)
+						return
+					}
+
+					var written int64
+					if st, statErr := os.Stat(targetPath); statErr == nil && st.Size() > 0 {
+						written = st.Size()
+					} else {
+						var dlErr error
+						written, dlErr = c.downloadSingleObject(ctx, profS3Key, targetPath)
+						if dlErr != nil {
+							fail(dlErr)
+							return
+						}
+					}
+
+					c.jobsMu.Lock()
+					job.ProfilesCompleted++
+					job.FilesCompleted++
+					job.BytesDownloaded += written
+					c.jobsMu.Unlock()
+				}
+			}
+		}
 	}
 
 	c.jobsMu.Lock()
