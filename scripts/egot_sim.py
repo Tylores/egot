@@ -58,6 +58,11 @@ _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+from der_models import (  # noqa: E402
+    DERFlexibility,
+    DERPhysicalModel,
+    create_der_model,
+)
 from gen_topology import derive_ids_from_cert  # noqa: E402
 
 try:
@@ -108,6 +113,107 @@ DEFAULT_VOLT_VAR_POINTS: List[Tuple[float, float]] = [
     (108.0, -44.0),
 ]
 
+ESI_PHASES: Tuple[str, ...] = (
+    "Registration",
+    "Scheduling",
+    "Operation",
+    "Verify",
+    "Settlement",
+)
+
+_PHYSICS_PARAM_KEYS: Tuple[str, ...] = (
+    "rated_kw",
+    "rated_kvar",
+    "s_rated_kva",
+    "capacity_kwh",
+    "soc_init",
+    "soc_min",
+    "soc_max",
+    "eta_c",
+    "eta_d",
+    "cop",
+    "r_degc_per_kw",
+    "c_kwh_per_degc",
+    "t_init_c",
+    "t_min_c",
+    "t_max_c",
+    "t_amb_c",
+    "thermal_mode",
+    "thermostat_on",
+    "water_draw_kw_th",
+    "sunrise_hour",
+    "sunset_hour",
+    "cloud_factor",
+    "shape_exp",
+    "cycle_kw",
+    "cycle_index",
+    "auto_restart",
+)
+
+_DEFAULT_RATED_KW_BY_TYPE: Dict[str, float] = {
+    "water_heater": 4.5,
+    "hvac": 3.5,
+    "battery": 5.0,
+    "pv": 6.0,
+    "appliance": 2.4,
+}
+
+
+def classify_esi_phase(path: str) -> str:
+    """Classify an IEEE 2030.5 / operator HTTP path into one of the 5 ESI phases."""
+    p = path.split("?", 1)[0].strip().lower()
+    if p.startswith("https://"):
+        parts = p.split("/", 3)
+        p = "/" + parts[3] if len(parts) >= 4 else "/"
+
+    if (
+        p == "/tp"
+        or p.startswith("/tp/")
+        or p == "/bill"
+        or p.startswith("/bill/")
+        or p == "/ppy"
+        or p.startswith("/ppy/")
+        or p.startswith("/operator/settlement")
+    ):
+        return "Settlement"
+    if (p.startswith("/mup/") and "/mr" in p) or p == "/rsps" or p.startswith("/rsps/"):
+        return "Verify"
+    if (
+        "/frq" in p
+        or "/lsl" in p
+        or "/dc" in p
+        or p.startswith("/operator/schedule")
+        or p.startswith("/operator/dr")
+        or p.startswith("/operator/clock")
+    ):
+        return "Scheduling"
+    if (
+        "/frp" in p
+        or p == "/derp"
+        or p.startswith("/derp/")
+        or p == "/dr"
+        or p.startswith("/dr/")
+        or "/der" in p
+    ):
+        return "Operation"
+    return "Registration"
+
+
+def normalize_endpoint_pattern(path: str) -> str:
+    """Normalize dynamic device/MUP IDs in SEP2 paths for traffic aggregation."""
+    p = path.split("?", 1)[0].strip()
+    if p.startswith("https://"):
+        parts = p.split("/", 3)
+        p = "/" + parts[3] if len(parts) >= 4 else "/"
+    segs = [s for s in p.split("/") if s]
+    if not segs:
+        return "/"
+    if segs[0] in ("edev", "bill", "ppy") and len(segs) >= 2:
+        segs[1] = "{id}"
+    elif segs[0] == "mup" and len(segs) >= 2:
+        segs[1] = "{mup_id}"
+    return "/" + "/".join(segs)
+
 
 # ---------------------------------------------------------------------------
 # Topology Schema & Loading
@@ -156,6 +262,7 @@ class DERConfig:
     der_type: str = ""
     schedule: List[Dict[str, Any]] = field(default_factory=list)
     volt_var_curve: List[Tuple[float, float]] = field(default_factory=list)
+    model_params: Dict[str, Any] = field(default_factory=dict)
 
     @property
     def sfdi_numeric(self) -> str:
@@ -246,6 +353,21 @@ def load_topology(topology_path: str) -> TopologyConfig:
 
         # Respect default_kv (0.24 kV secondary) unless explicitly overridden per DER.
         kv = float(cfg.get("kv", default_kv))
+        der_type = str(cfg.get("der_type", "")).strip().lower()
+        default_rated = _DEFAULT_RATED_KW_BY_TYPE.get(der_type, 10.0)
+        rated_kw = float(cfg.get("rated_kw", default_rated))
+        rated_kvar = float(cfg.get("rated_kvar", round(0.5 * rated_kw, 3) if der_type else 5.0))
+
+        model_params: Dict[str, Any] = {}
+        nested_params = cfg.get("model_params")
+        if isinstance(nested_params, dict):
+            model_params.update(nested_params)
+        for p_key in _PHYSICS_PARAM_KEYS:
+            if p_key in cfg and cfg[p_key] is not None:
+                model_params[p_key] = cfg[p_key]
+        model_params.setdefault("rated_kw", rated_kw)
+        model_params.setdefault("rated_kvar", rated_kvar)
+
         ders[der_id] = DERConfig(
             der_id=str(der_id),
             bus=str(cfg["bus"]).strip(),
@@ -255,11 +377,12 @@ def load_topology(topology_path: str) -> TopologyConfig:
             key=key_path,
             lfdi=lfdi,
             sfdi=sfdi,
-            rated_kw=float(cfg.get("rated_kw", 10.0)),
-            rated_kvar=float(cfg.get("rated_kvar", 5.0)),
-            der_type=str(cfg.get("der_type", "")).strip().lower(),
+            rated_kw=rated_kw,
+            rated_kvar=rated_kvar,
+            der_type=der_type,
             schedule=_normalize_schedule(cfg.get("schedule")),
             volt_var_curve=normalize_volt_var_curve(cfg.get("volt_var_curve")),
+            model_params=model_params,
         )
 
     return TopologyConfig(
@@ -276,25 +399,66 @@ def load_topology(topology_path: str) -> TopologyConfig:
 
 
 class LatencyTracker:
-    """Thread-safe HTTP status count and latency percentile tracker."""
+    """Thread-safe HTTP status count, byte overhead, and ESI-phase latency tracker."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._latencies_ms: List[float] = []
         self._status_counts: Dict[str, int] = {}
         self._errors: int = 0
+        self._cum_latencies_ms: List[float] = []
+        self._cum_errors: int = 0
+        self._cum_req_bytes: int = 0
+        self._cum_resp_bytes: int = 0
+        self._phase_buckets: Dict[str, Dict[str, Any]] = {
+            ph: {
+                "requests": 0,
+                "errors": 0,
+                "req_bytes": 0,
+                "resp_bytes": 0,
+                "latencies_ms": [],
+                "endpoints": {},
+            }
+            for ph in ESI_PHASES
+        }
 
-    def record(self, status_code: Optional[int], latency_ms: float) -> None:
+    def record(
+        self,
+        status_code: Optional[int],
+        latency_ms: float,
+        method: str = "",
+        path: str = "",
+        req_bytes: int = 0,
+        resp_bytes: int = 0,
+    ) -> None:
+        phase = classify_esi_phase(path) if path else "Registration"
+        ep_key = f"{method.upper()} {normalize_endpoint_pattern(path)}".strip() if path else ""
+        is_err = status_code is None or status_code >= 400
         with self._lock:
             self._latencies_ms.append(latency_ms)
+            self._cum_latencies_ms.append(latency_ms)
+            self._cum_req_bytes += int(req_bytes)
+            self._cum_resp_bytes += int(resp_bytes)
             if status_code is None:
                 self._errors += 1
+                self._cum_errors += 1
                 self._status_counts["ERR"] = self._status_counts.get("ERR", 0) + 1
             else:
                 key = str(status_code)
                 self._status_counts[key] = self._status_counts.get(key, 0) + 1
                 if status_code >= 400:
                     self._errors += 1
+                    self._cum_errors += 1
+
+            pb = self._phase_buckets[phase]
+            pb["requests"] += 1
+            if is_err:
+                pb["errors"] += 1
+            pb["req_bytes"] += int(req_bytes)
+            pb["resp_bytes"] += int(resp_bytes)
+            pb["latencies_ms"].append(latency_ms)
+            if ep_key:
+                pb["endpoints"][ep_key] = pb["endpoints"].get(ep_key, 0) + 1
 
     def snapshot_and_reset(self) -> Dict[str, Any]:
         with self._lock:
@@ -305,6 +469,47 @@ class LatencyTracker:
             self._status_counts.clear()
             self._errors = 0
         return self._summarize(lats, counts, errs)
+
+    def export_traffic_stats(self, run_id: str = "") -> Dict[str, Any]:
+        """Export cumulative per-ESI-phase traffic metadata (zero XML/JSON bodies)."""
+        with self._lock:
+            all_lats = sorted(self._cum_latencies_ms)
+            total_reqs = len(all_lats)
+            total_errs = self._cum_errors
+            total_req_b = self._cum_req_bytes
+            total_resp_b = self._cum_resp_bytes
+            by_phase: Dict[str, Dict[str, Any]] = {}
+            for ph in ESI_PHASES:
+                pb = self._phase_buckets[ph]
+                p_lats = sorted(pb["latencies_ms"])
+                eps = dict(sorted(pb["endpoints"].items()))
+                by_phase[ph] = {
+                    "phase": ph,
+                    "requests": pb["requests"],
+                    "errors": pb["errors"],
+                    "p50_ms": self._percentile(p_lats, 50.0),
+                    "p95_ms": self._percentile(p_lats, 95.0),
+                    "p99_ms": self._percentile(p_lats, 99.0),
+                    "req_bytes": pb["req_bytes"],
+                    "resp_bytes": pb["resp_bytes"],
+                    "total_bytes": pb["req_bytes"] + pb["resp_bytes"],
+                    "unique_endpoints": len(eps),
+                    "endpoints": eps,
+                }
+        return {
+            "run_id": run_id,
+            "captured_at": datetime.now(timezone.utc).isoformat(),
+            "total_requests": total_reqs,
+            "total_errors": total_errs,
+            "error_pct": round((total_errs / total_reqs) * 100.0, 3) if total_reqs else 0.0,
+            "p50_ms": self._percentile(all_lats, 50.0),
+            "p95_ms": self._percentile(all_lats, 95.0),
+            "p99_ms": self._percentile(all_lats, 99.0),
+            "req_bytes": total_req_b,
+            "resp_bytes": total_resp_b,
+            "total_bytes": total_req_b + total_resp_b,
+            "by_phase": by_phase,
+        }
 
     @staticmethod
     def _percentile(sorted_vals: List[float], pct: float) -> float:
@@ -406,6 +611,7 @@ class MTLSSession:
         url = path if path.startswith("https://") else f"{self.base_url}{path}"
         req_headers = dict(headers or {})
         payload = body.encode("utf-8") if isinstance(body, str) else body
+        req_len = len(payload) if payload is not None else 0
 
         last_exc: Optional[Exception] = None
         for attempt in range(self.retries + 1):
@@ -440,7 +646,14 @@ class MTLSSession:
                     )
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 if self.tracker is not None:
-                    self.tracker.record(res.status_code, elapsed_ms)
+                    self.tracker.record(
+                        res.status_code,
+                        elapsed_ms,
+                        method=method,
+                        path=path,
+                        req_bytes=req_len,
+                        resp_bytes=len(res.content),
+                    )
 
                 if res.status_code in (502, 503, 504) and attempt < self.retries:
                     time.sleep(0.05 * (attempt + 1))
@@ -449,7 +662,14 @@ class MTLSSession:
             except Exception as exc:  # noqa: BLE001
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 if self.tracker is not None:
-                    self.tracker.record(None, elapsed_ms)
+                    self.tracker.record(
+                        None,
+                        elapsed_ms,
+                        method=method,
+                        path=path,
+                        req_bytes=req_len,
+                        resp_bytes=0,
+                    )
                 last_exc = exc
                 if attempt < self.retries:
                     time.sleep(0.05 * (attempt + 1))
@@ -569,9 +789,13 @@ def build_frq_xml(
     start_epoch: int,
     duration_s: int,
     power_kw: float,
+    energy_wh_override: Optional[int] = None,
 ) -> str:
     val, mult = encode_active_power(power_kw)
-    energy_wh = int(round(power_kw * 1000.0 * (duration_s / 3600.0)))
+    if energy_wh_override is not None:
+        energy_wh = int(energy_wh_override)
+    else:
+        energy_wh = int(round(power_kw * 1000.0 * (duration_s / 3600.0)))
     return (
         "<FlowReservationRequest>"
         f"<mRID>{mrid}</mRID>"
@@ -1103,6 +1327,8 @@ class DERRuntimeState:
     has_custom_vv_curve: bool = False
     last_frq_mrid: Optional[str] = None
     last_dr_mrid: Optional[str] = None
+    model: Optional[DERPhysicalModel] = None
+    last_flex: Optional[DERFlexibility] = None
 
 
 class LiveCoSimulator:
@@ -1145,7 +1371,7 @@ class LiveCoSimulator:
             now_s = int(time.time())
             self.start_epoch = now_s - (now_s % max(60, self.step_seconds))
 
-        # One persistent MTLSSession per DER.
+        # One persistent MTLSSession per DER + optional physics-based DER model.
         self.states: Dict[str, DERRuntimeState] = {}
         for der_id, der_cfg in topology.ders.items():
             sess = MTLSSession(
@@ -1162,6 +1388,7 @@ class LiveCoSimulator:
                 if der_cfg.volt_var_curve
                 else list(DEFAULT_VOLT_VAR_POINTS)
             )
+            phys_model = create_der_model(der_cfg.der_type, der_cfg.model_params)
             self.states[der_id] = DERRuntimeState(
                 config=der_cfg,
                 session=sess,
@@ -1169,6 +1396,7 @@ class LiveCoSimulator:
                 mup_id=f"mup-{der_id}",
                 volt_var_points=vv_pts,
                 has_custom_vv_curve=bool(der_cfg.volt_var_curve),
+                model=phys_model,
             )
 
         # Coordinator uses its own persistent mTLS session (using first DER's client cert)
@@ -1256,18 +1484,16 @@ class LiveCoSimulator:
         # blackstart (cold-load pickup / DR load shed)
         return round(der.rated_kw, 3)
 
-    def _der_bid_kw(
+    def _apply_schedule_window(
         self,
         der: DERConfig,
+        base_kw: float,
         step_idx: int,
         step_epoch: Optional[int] = None,
     ) -> float:
-        """Return signed per-DER bid power (kW), honoring optional per-DER schedule windows."""
-        if self.scenario == "baseline":
-            return 0.0
-        default_kw = self._default_der_bid_kw(der, step_idx)
+        """Gate or override ``base_kw`` against optional per-DER schedule windows."""
         if not der.schedule:
-            return default_kw
+            return base_kw
 
         utc_hour: Optional[int] = None
         if step_epoch is not None:
@@ -1293,20 +1519,54 @@ class LiveCoSimulator:
                 if "power_kw" in win and win["power_kw"] is not None:
                     return round(float(win["power_kw"]), 3)
                 if "scale" in win and win["scale"] is not None:
-                    return round(default_kw * float(win["scale"]), 3)
-                return default_kw
+                    return round(base_kw * float(win["scale"]), 3)
+                return base_kw
 
         return 0.0
 
-    def _operator_target_kw(self, step_idx: int, step_epoch: Optional[int] = None) -> float:
+    def _der_bid_kw(
+        self,
+        der: DERConfig,
+        step_idx: int,
+        step_epoch: Optional[int] = None,
+    ) -> float:
+        """Return signed per-DER bid power (kW), honoring optional per-DER schedule windows."""
         if self.scenario == "baseline":
             return 0.0
-        if self.power_kw_override is not None:
-            return float(self.power_kw_override)
-        return sum(
-            self._der_bid_kw(st.config, step_idx, step_epoch)
-            for st in self.states.values()
-        )
+        default_kw = self._default_der_bid_kw(der, step_idx)
+        return self._apply_schedule_window(der, default_kw, step_idx, step_epoch)
+
+    def _prepare_step_flexibility(
+        self,
+        step_idx: int,
+        step_epoch: int,
+    ) -> Dict[str, Tuple[float, Optional[int]]]:
+        """Compute per-DER ``(bid_kw, energy_wh_override)`` from physics models or generic profile."""
+        bids: Dict[str, Tuple[float, Optional[int]]] = {}
+        for der_id, st in self.states.items():
+            if st.model is not None:
+                flex = st.model.compute_flexibility(
+                    step_idx=step_idx,
+                    epoch_s=step_epoch,
+                    dt_s=self.step_seconds,
+                    scenario=self.scenario,
+                )
+                st.last_flex = flex
+                bid_kw = self._apply_schedule_window(
+                    st.config, flex.bid_kw, step_idx, step_epoch
+                )
+                if st.model is not None and hasattr(st.model, "clamp_power_kw"):
+                    bid_kw = round(st.model.clamp_power_kw(bid_kw, self.step_seconds), 3)  # type: ignore[attr-defined]
+                energy_wh: Optional[int]
+                if abs(bid_kw - flex.bid_kw) <= 1e-6:
+                    energy_wh = flex.energy_wh if abs(bid_kw) > 1e-9 else 0
+                else:
+                    energy_wh = int(round(bid_kw * 1000.0 * (self.step_seconds / 3600.0)))
+                bids[der_id] = (bid_kw, energy_wh)
+            else:
+                st.last_flex = None
+                bids[der_id] = (self._der_bid_kw(st.config, step_idx, step_epoch), None)
+        return bids
 
     # ── Main Run Loop ──
 
@@ -1344,9 +1604,13 @@ class LiveCoSimulator:
 
         feeder_topo = self.topology.to_operator_feeder_topology()
         frq_dur = normalize_frq_duration(self.step_seconds)
+        any_physics_models = any(st.model is not None for st in self.states.values())
         step_records: List[Dict[str, Any]] = []
         step_bus_voltages: List[Dict[str, float]] = []
         final_bus_voltages: Dict[str, float] = {}
+        der_state_trace: Dict[str, List[Dict[str, Any]]] = {
+            d: [] for d in sorted(self.states.keys())
+        }
 
         # Per-DER cumulative energy, compliance, and settlement trackers.
         cum_sched_kwh: Dict[str, float] = {d: 0.0 for d in self.states}
@@ -1370,23 +1634,63 @@ class LiveCoSimulator:
 
             self._run_concurrent(lambda st: parse_time_xml(st.session.get("/tm").text))
 
+            # Evaluate physical DER state flexibility before advertising bids/LSL.
+            step_bids = self._prepare_step_flexibility(step_idx, step_epoch)
+
             # ── Phase 2: Scheduling (skipped in zero-dispatch baseline) ──
-            target_kw = self._operator_target_kw(step_idx, step_epoch)
             dr_scheduled_count = 0
             sched_count = 0
 
-            if self.scenario in ("blackstart", "reserve") and abs(target_kw) > 1e-9:
-                dr_payload = {
-                    "start_time": step_iso,
-                    "duration_seconds": frq_dur,
-                    "power_kw": abs(target_kw),
-                    "topology": feeder_topo,
-                }
-                r_dr = self.coord_session.post_json("/operator/dr", dr_payload)
-                if r_dr.status_code == 200:
-                    dr_scheduled_count = int(r_dr.json().get("scheduled_count", 0))
+            if self.scenario in ("blackstart", "reserve") and any_physics_models:
+                # Refresh /edev/{id}/lsl dynamically from remaining thermal/SoC/cycle headroom.
+                def _refresh_lsl(st: DERRuntimeState) -> int:
+                    if st.last_flex is None:
+                        return 0
+                    bid_kw = step_bids[st.config.der_id][0]
+                    shed_kw = st.last_flex.sheddable_kw
+                    if self.scenario == "reserve" and shed_kw > 0:
+                        shed_kw = max(shed_kw, abs(bid_kw))
+                    avail_dur = (
+                        max(frq_dur, st.last_flex.availability_duration_s)
+                        if shed_kw > 0
+                        else 0
+                    )
+                    r_lsl = st.session.post_xml(
+                        f"{st.edev_href}/lsl",
+                        build_load_shed_availability_xml(shed_kw, avail_dur),
+                    )
+                    return r_lsl.status_code
+
+                self._run_concurrent(_refresh_lsl)
+
+            if self.scenario in ("blackstart", "reserve"):
+                if self.power_kw_override is not None:
+                    dr_target_kw = abs(float(self.power_kw_override))
                 else:
-                    logger.warning("POST /operator/dr status=%d body=%s", r_dr.status_code, r_dr.text)
+                    dr_target_kw = sum(
+                        (
+                            st.last_flex.sheddable_kw
+                            if st.last_flex is not None
+                            else abs(step_bids[d][0])
+                        )
+                        for d, st in self.states.items()
+                    )
+                if dr_target_kw > 1e-9:
+                    dr_payload = {
+                        "start_time": step_iso,
+                        "duration_seconds": frq_dur,
+                        "power_kw": dr_target_kw,
+                        "topology": feeder_topo,
+                    }
+                    r_dr = self.coord_session.post_json("/operator/dr", dr_payload)
+                    if r_dr.status_code == 200:
+                        dr_scheduled_count = int(r_dr.json().get("scheduled_count", 0))
+                    else:
+                        logger.warning(
+                            "POST /operator/dr status=%d body=%s",
+                            r_dr.status_code,
+                            r_dr.text,
+                        )
 
             if self.scenario in ("volt-var", "blackstart"):
                 # Fetch active DERP Volt-Var / DER curves concurrently (preserving per-DER topology curve overrides).
@@ -1400,7 +1704,7 @@ class LiveCoSimulator:
 
             if self.scenario in ("day-ahead", "eim", "volt-var", "reserve"):
                 def _post_frq(st: DERRuntimeState) -> Tuple[Optional[str], int]:
-                    bid_kw = self._der_bid_kw(st.config, step_idx, step_epoch)
+                    bid_kw, energy_wh_ovr = step_bids[st.config.der_id]
                     if abs(bid_kw) < 1e-9:
                         st.last_frq_mrid = None
                         return None, 0
@@ -1408,32 +1712,57 @@ class LiveCoSimulator:
                     st.last_frq_mrid = mrid
                     r = st.session.post_xml(
                         f"{st.edev_href}/frq",
-                        build_frq_xml(mrid, step_epoch, frq_dur, bid_kw),
+                        build_frq_xml(
+                            mrid,
+                            step_epoch,
+                            frq_dur,
+                            bid_kw,
+                            energy_wh_override=energy_wh_ovr,
+                        ),
                     )
                     return mrid, r.status_code
 
                 frq_posts = self._run_concurrent(_post_frq)
                 any_posted = any(mrid is not None for mrid, _ in frq_posts.values())
 
-                if any_posted and abs(target_kw) > 1e-9:
-                    sched_payload: Dict[str, Any] = {
-                        "start_time": step_iso,
-                        "duration_seconds": frq_dur,
-                        "power_kw": target_kw,
-                        "topology": feeder_topo,
-                    }
-                    if self.scenario == "day-ahead" and frq_dur >= 3600:
-                        sched_payload["window"] = "day_ahead"
-
-                    r_sched = self.coord_session.post_json("/operator/schedule", sched_payload)
-                    if r_sched.status_code == 200:
-                        sched_count = int(r_sched.json().get("scheduled_count", 0))
+                if any_posted:
+                    if self.power_kw_override is not None:
+                        schedule_targets = [float(self.power_kw_override)]
                     else:
-                        logger.warning(
-                            "POST /operator/schedule status=%d body=%s",
-                            r_sched.status_code,
-                            r_sched.text,
+                        pos_kw = sum(
+                            b for b, _ in step_bids.values() if b > 1e-9
                         )
+                        neg_kw = sum(
+                            b for b, _ in step_bids.values() if b < -1e-9
+                        )
+                        if pos_kw > 1e-9 and neg_kw < -1e-9:
+                            schedule_targets = [pos_kw, neg_kw]
+                        else:
+                            schedule_targets = [pos_kw + neg_kw]
+
+                    for t_kw in schedule_targets:
+                        if abs(t_kw) <= 1e-9:
+                            continue
+                        sched_payload: Dict[str, Any] = {
+                            "start_time": step_iso,
+                            "duration_seconds": frq_dur,
+                            "power_kw": t_kw,
+                            "topology": feeder_topo,
+                        }
+                        if self.scenario == "day-ahead" and frq_dur >= 3600:
+                            sched_payload["window"] = "day_ahead"
+
+                        r_sched = self.coord_session.post_json(
+                            "/operator/schedule", sched_payload
+                        )
+                        if r_sched.status_code == 200:
+                            sched_count += int(r_sched.json().get("scheduled_count", 0))
+                        else:
+                            logger.warning(
+                                "POST /operator/schedule status=%d body=%s",
+                                r_sched.status_code,
+                                r_sched.text,
+                            )
 
             # ── Phase 3: Operation (Concurrent Fetch + Single-Threaded Volt-Var & OpenDSS Solve) ──
             if self.scenario == "baseline":
@@ -1473,10 +1802,8 @@ class LiveCoSimulator:
                             active_dr_mrid = parse_active_dr_event(r_edc.text, step_epoch)
                             st.last_dr_mrid = active_dr_mrid
                             if self.scenario == "blackstart" and active_dr_mrid is not None:
-                                # Cold-load shed reduces net load by active bid / rated_kw.
-                                scheduled_kw = self._der_bid_kw(
-                                    st.config, step_idx, step_epoch
-                                )
+                                # Cold-load shed reduces net load by active bid / sheddable kW.
+                                scheduled_kw = step_bids[st.config.der_id][0]
 
                     return {
                         "scheduled_kw": scheduled_kw,
@@ -1485,19 +1812,72 @@ class LiveCoSimulator:
 
                 ctrl_by_der = self._run_concurrent(_fetch_controls)
 
-            # Strictly single-threaded OpenDSS Volt-Var evaluation & power-flow solve.
+            # Strictly single-threaded physics state step, Volt-Var evaluation & OpenDSS solve.
             pre_bus_pu = self.circuit.get_bus_voltages_pu()
             der_dispatch: Dict[str, Tuple[float, float, float]] = {}  # (sched_kw, actual_kw, q_kvar)
             for der_id, st in self.states.items():
                 sched_kw = float(ctrl_by_der[der_id]["scheduled_kw"])
-                actual_kw = sched_kw
+                dr_active = ctrl_by_der[der_id]["active_dr_mrid"] is not None
                 bus_v_pu = pre_bus_pu.get(st.config.bus.lower(), 1.0)
+                bid_kw = step_bids[der_id][0]
+
                 if self.scenario == "volt-var":
-                    q_kvar = eval_volt_var_curve(
-                        bus_v_pu, st.volt_var_points, st.config.rated_kvar
-                    )
+                    if st.model is not None and st.config.der_type in ("pv", "battery"):
+                        q_kvar = st.model.compute_reactive_kvar(
+                            sched_kw,
+                            bus_v_pu,
+                            lambda v, pts=st.volt_var_points, qmax=st.config.rated_kvar: eval_volt_var_curve(
+                                v, pts, qmax
+                            ),
+                        )
+                    else:
+                        q_kvar = eval_volt_var_curve(
+                            bus_v_pu, st.volt_var_points, st.config.rated_kvar
+                        )
                 else:
                     q_kvar = 0.0
+
+                if st.model is not None:
+                    outcome = st.model.step(
+                        dt_s=self.step_seconds,
+                        epoch_s=step_epoch,
+                        scenario=self.scenario,
+                        scheduled_kw=sched_kw,
+                        dr_shed_active=dr_active,
+                        q_kvar=q_kvar,
+                        esi_bid_kw=bid_kw,
+                    )
+                    actual_kw = outcome.actual_kw
+                    q_kvar = outcome.actual_kvar
+                    der_state_trace[der_id].append(
+                        {
+                            "step": step_idx,
+                            "epoch": step_epoch,
+                            "der_type": st.config.der_type or "generic",
+                            "raw_physical_kw": outcome.baseline_kw,
+                            "esi_bid_kw": outcome.esi_bid_kw,
+                            "scheduled_kw": round(sched_kw, 4),
+                            "actual_kw": actual_kw,
+                            "actual_kvar": q_kvar,
+                            "internal_state": outcome.internal_state,
+                        }
+                    )
+                else:
+                    actual_kw = sched_kw
+                    der_state_trace[der_id].append(
+                        {
+                            "step": step_idx,
+                            "epoch": step_epoch,
+                            "der_type": st.config.der_type or "generic",
+                            "raw_physical_kw": round(actual_kw, 4),
+                            "esi_bid_kw": round(bid_kw, 4),
+                            "scheduled_kw": round(sched_kw, 4),
+                            "actual_kw": round(actual_kw, 4),
+                            "actual_kvar": round(q_kvar, 4),
+                            "internal_state": {},
+                        }
+                    )
+
                 self.circuit.set_der_power(der_id, kw=actual_kw, kvar=q_kvar)
                 der_dispatch[der_id] = (sched_kw, actual_kw, q_kvar)
 
@@ -1690,15 +2070,23 @@ class LiveCoSimulator:
                 }
             )
 
-        # Export step-level CSV and JSON summary to --out-dir.
+        # Export step-level CSV, JSON summary, traffic_stats.json, and post-process privacy report.
         csv_path = os.path.join(self.out_dir, f"{self.scenario}_steps.csv")
         json_path = os.path.join(self.out_dir, f"{self.scenario}_summary.json")
+        traffic_path = os.path.join(self.out_dir, "traffic_stats.json")
 
         if step_records:
             with open(csv_path, "w", newline="", encoding="utf-8") as f:
                 writer = csv.DictWriter(f, fieldnames=list(step_records[0].keys()))
                 writer.writeheader()
                 writer.writerows(step_records)
+
+        traffic_stats = self.tracker.export_traffic_stats(
+            run_id=os.path.basename(self.out_dir)
+        )
+        with open(traffic_path, "w", encoding="utf-8") as f:
+            json.dump(traffic_stats, f, indent=2)
+            f.write("\n")
 
         summary = {
             "mode": "live",
@@ -1713,14 +2101,33 @@ class LiveCoSimulator:
             "boot_latency": boot_latency,
             "csv_path": csv_path,
             "json_path": json_path,
+            "traffic_stats_path": traffic_path,
             "bus_voltages_pu": final_bus_voltages,
             "step_bus_voltages_pu": step_bus_voltages,
             "der_records": der_records,
+            "der_state_trace": der_state_trace,
             "step_records": step_records,
         }
         with open(json_path, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2)
             f.write("\n")
+
+        # Automatically execute post-process ESI privacy & distinguishability analysis when available.
+        try:
+            import analyze_privacy  # noqa: WPS433
+
+            privacy_rep = analyze_privacy.analyze_run_dir(self.out_dir)
+            summary["privacy_report_path"] = os.path.join(
+                self.out_dir, "privacy_report.json"
+            )
+            summary["privacy_table_tex_path"] = os.path.join(
+                self.out_dir, "privacy_table.tex"
+            )
+            summary["privacy_k_min"] = privacy_rep["esi_crowd_blending"]["k_min"]
+        except ImportError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Post-process privacy analysis warning: %s", exc)
 
         logger.info("Exported live results: %s and %s", csv_path, json_path)
         return summary
