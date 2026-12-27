@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -252,7 +251,6 @@ type RunManager struct {
 	runsDir   string
 	serverURL string
 	caPath    string
-	python    string
 	configs   *ConfigStore
 	traffic   *TrafficBuffer
 	resetFn   func() error
@@ -274,16 +272,11 @@ func NewRunManager(
 	configs *ConfigStore,
 	resetFn func() error,
 ) *RunManager {
-	py := "python3"
-	if envPy := os.Getenv("EGOT_PYTHON"); envPy != "" {
-		py = envPy
-	}
 	return &RunManager{
 		repoRoot:  repoRoot,
 		runsDir:   filepath.Join(repoRoot, "data", "runs"),
 		serverURL: strings.TrimRight(serverURL, "/"),
 		caPath:    caPath,
-		python:    py,
 		configs:   configs,
 		resetFn:   resetFn,
 		subs:      make(map[uint64]chan RunEvent),
@@ -516,8 +509,7 @@ func (rm *RunManager) executeProcess(
 		}
 	}()
 
-	cmd := exec.CommandContext(ctx, rm.python, args...)
-	cmd.Dir = rm.repoRoot
+	cmd := uvPythonCommand(ctx, rm.repoRoot, args...)
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
 	cmd.Stderr = pw
@@ -601,8 +593,9 @@ func (rm *RunManager) postProcessCompletedRun(runDir string, meta *RunMeta) {
 
 	analyzer := filepath.Join(rm.repoRoot, "scripts", "analyze_privacy.py")
 	if _, err := os.Stat(analyzer); err == nil {
-		cmd := exec.Command(rm.python, analyzer, "--run-dir", runDir)
-		cmd.Dir = rm.repoRoot
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cmd := uvPythonCommand(cctx, rm.repoRoot, analyzer, "--run-dir", runDir)
 		_ = cmd.Run()
 	}
 }
@@ -723,8 +716,9 @@ func (rm *RunManager) LoadRun(runID string) (*RunDetail, error) {
 	if _, pErr := os.Stat(privPath); pErr != nil && meta.Status == "completed" && detail.Summary != nil {
 		analyzer := filepath.Join(rm.repoRoot, "scripts", "analyze_privacy.py")
 		if _, aErr := os.Stat(analyzer); aErr == nil {
-			cmd := exec.Command(rm.python, analyzer, "--run-dir", runDir)
-			cmd.Dir = rm.repoRoot
+			cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			cmd := uvPythonCommand(cctx, rm.repoRoot, analyzer, "--run-dir", runDir)
 			_ = cmd.Run()
 		}
 	}

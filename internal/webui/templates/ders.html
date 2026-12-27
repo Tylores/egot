@@ -1,8 +1,9 @@
 {{define "content"}}
+<script src="/ui/static/charts.js"></script>
 <header class="page-header">
   <div>
     <h1>DER Fleet &amp; Schedules</h1>
-    <p class="page-subtitle">Configure per-DER bus placement, 0.24 kV secondary voltage base, Volt-Var curves, FlowReservation windows, and mTLS LFDI/SFDI identities.</p>
+    <p class="page-subtitle">Configure per-DER bus placement, house-level NREL DHW schedules, Option B OpenDSS base-load disaggregation, Volt-Var curves, and mTLS LFDI/SFDI identities.</p>
   </div>
   <div class="header-actions">
     <form method="get" action="/ui/ders" style="display:flex;gap:8px;align-items:center;margin:0;">
@@ -31,8 +32,8 @@
 
   <div class="kpi-strip">
     <div class="kpi-card">
-      <div class="kpi-label">Configured DERs</div>
-      <div class="kpi-value">{{len .DERViews}}</div>
+      <div class="kpi-label">Configured DERs / Houses</div>
+      <div class="kpi-value">{{len .DERViews}} <span style="font-size:14px;font-weight:500;color:var(--text-muted);">/ {{len .HouseViews}} houses</span></div>
       <div class="kpi-sub">Feeder: {{.TopologyDoc.Feeder}}</div>
     </div>
     <div class="kpi-card">
@@ -62,9 +63,9 @@
           <thead>
             <tr>
               <th>DER ID</th>
-              <th>Bus</th>
+              <th>Bus / House</th>
               <th class="right">kV / Ph</th>
-              <th>Type</th>
+              <th>Type / Role</th>
               <th class="right">Rated P / Q</th>
               <th>Schedule / Volt-Var</th>
               <th>mTLS Identity (SFDI / LFDI)</th>
@@ -76,9 +77,15 @@
               {{range .DERViews}}
               <tr>
                 <td class="mono" style="font-weight:600;">{{.ID}}</td>
-                <td class="mono">{{.Spec.Bus}}</td>
+                <td class="mono">
+                  <div>{{.Spec.Bus}}</div>
+                  <div style="font-size:11px;color:var(--text-secondary);">house: {{.EffectiveHouseID}}</div>
+                </td>
                 <td class="right mono">{{fmtFloat .Spec.KV 2}} kV · {{.Spec.Phases}}φ</td>
-                <td><span class="badge badge-accent">{{if .Spec.DERType}}{{.Spec.DERType}}{{else}}generic{{end}}</span></td>
+                <td>
+                  <span class="badge badge-accent">{{if .Spec.DERType}}{{.Spec.DERType}}{{else}}generic{{end}}</span>
+                  {{if .Spec.ApplianceRole}}<span class="badge">{{.Spec.ApplianceRole}}</span>{{end}}
+                </td>
                 <td class="right mono">{{fmtFloat .Spec.RatedKW 1}} kW / {{fmtFloat .Spec.RatedKVar 1}} kvar</td>
                 <td style="font-size:12px;">
                   {{if .Spec.Schedule}}<span class="badge badge-ok">{{len .Spec.Schedule}} win</span>{{else}}<span class="badge">scenario default</span>{{end}}
@@ -133,6 +140,23 @@
             <div class="field">
               <label for="edit-der-bus">OpenDSS Bus</label>
               <input type="text" id="edit-der-bus" name="bus" value="671" required {{if .IsRunning}}disabled{{end}}>
+            </div>
+            <div class="field">
+              <label for="edit-der-house-id">House ID (DHW Group)</label>
+              <input type="text" id="edit-der-house-id" name="house_id" placeholder="Defaults to Bus (e.g. house_671)" {{if .IsRunning}}disabled{{end}}>
+            </div>
+            <div class="field">
+              <label for="edit-der-role">Appliance / Device Role</label>
+              <select id="edit-der-role" name="appliance_role" {{if .IsRunning}}disabled{{end}}>
+                <option value="">Auto from Category</option>
+                <option value="water_heater">water_heater (DHW Tank)</option>
+                <option value="cw">cw (Clothes Washer)</option>
+                <option value="dw">dw (Dishwasher)</option>
+                <option value="dryer">dryer (Clothes Dryer)</option>
+                <option value="pv">pv (Solar PV)</option>
+                <option value="battery">battery (Battery Storage)</option>
+                <option value="hvac">hvac (HVAC)</option>
+              </select>
             </div>
             <div class="field">
               <label for="edit-der-kv">Base Voltage (kV)</label>
@@ -196,6 +220,145 @@
       </div>
     </aside>
   </div>
+
+  <!-- House DHW & Option B Load Disaggregation Preview -->
+  <section class="panel" style="margin-top:18px;" aria-label="House DHW and Load Disaggregation Preview">
+    <div class="panel-header">
+      <div>
+        <h2 class="panel-title">House DHW &amp; Load Disaggregation Preview (Option B · Zero CSV Mutation)</h2>
+        <div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">
+          Couples <code>Tylores/dhw-event-gen</code> hot-water tank draws &amp; <code>cw</code>/<code>dw</code>/<code>dryer</code> start times per house, subtracting uncoordinated DHW/appliance kW from OpenDSS <code>Load.&lt;load_name&gt;</code> in memory.
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+        {{range .HouseViews}}
+          <button type="button" class="btn btn-sm {{if eq .ID $.SelectedHouse.ID}}btn-primary{{end}}"
+                  onclick='populateHouseForm({{toJSON .}})'>
+            {{.ID}} ({{len .MemberDERs}} DER{{if ne (len .MemberDERs) 1}}s{{end}})
+          </button>
+        {{end}}
+      </div>
+    </div>
+
+    <div class="panel-body">
+      <div class="split-2" style="align-items:start;">
+        <div>
+          <form method="post" action="/ui/api/ders/houses/upsert" id="form-house-dhw">
+            <input type="hidden" name="topology" value="{{.TopologyPath}}">
+            <input type="hidden" name="dhw_enabled_present" value="1">
+            <input type="hidden" name="include_dryer_present" value="1">
+
+            <div class="form-grid" style="grid-template-columns:1fr 1fr;">
+              <div class="field">
+                <label for="house-id-input">House ID</label>
+                <input type="text" id="house-id-input" name="house_id" value="{{.SelectedHouse.ID}}" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="house-bus-input">OpenDSS Bus</label>
+                <input type="text" id="house-bus-input" name="bus" value="{{.SelectedHouse.Spec.Bus}}" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="house-load-input">OpenDSS Load Name</label>
+                <input type="text" id="house-load-input" name="load_name" value="{{.SelectedHouse.Spec.LoadName}}" placeholder="Load.<load_name>" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="house-dss-select">Reference Feeder (.dss)</label>
+                <select id="house-dss-select" name="dss">
+                  {{range .Feeders}}
+                    <option value="{{.RelPath}}" {{if eq .RelPath $.SelectedDSS}}selected{{end}}>{{.Name}}</option>
+                  {{end}}
+                </select>
+              </div>
+              <div class="field">
+                <label for="house-bedrooms-input">Bedrooms (1–6)</label>
+                <input type="number" id="house-bedrooms-input" name="bedrooms" min="1" max="6" value="{{.SelectedHouse.EffectiveDHW.Bedrooms}}" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="house-start-day-input">Day of Year (1–365)</label>
+                <input type="number" id="house-start-day-input" name="start_day" min="1" max="365" value="{{.SelectedHouse.EffectiveDHW.StartDay}}" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field" style="grid-column:span 2;">
+                <label for="house-climate-input">NREL Climate Location</label>
+                <input type="text" id="house-climate-input" name="climate_location" list="climate-locations-list" value="{{.SelectedHouse.EffectiveDHW.ClimateLocation}}" required {{if .IsRunning}}disabled{{end}}>
+                <datalist id="climate-locations-list">
+                  {{range .ClimateLocations}}
+                    <option value="{{.}}"></option>
+                  {{end}}
+                </datalist>
+              </div>
+              <div class="field">
+                <label for="house-tank-temp-input">Tank Setpoint (°F)</label>
+                <input type="number" step="0.5" id="house-tank-temp-input" name="tank_temp_f" value="{{fmtFloat .SelectedHouse.EffectiveDHW.TankTempF 1}}" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="house-mixed-temp-input">Fixture Mixed (°F)</label>
+                <input type="number" step="0.5" id="house-mixed-temp-input" name="mixed_temp_f" value="{{fmtFloat .SelectedHouse.EffectiveDHW.MixedTempF 1}}" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="house-seed-input">Stochastic Seed</label>
+                <input type="number" id="house-seed-input" name="seed" value="{{.SelectedHouse.EffectiveDHW.Seed}}" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="house-dryer-dur-input">Dryer Duration (min)</label>
+                <input type="number" step="5" min="5" id="house-dryer-dur-input" name="dryer_duration_min" value="{{fmtFloat .SelectedHouse.EffectiveDHW.DryerDurationMin 0}}" {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="house-dryer-delay-input">Dryer Lag After CW (min)</label>
+                <input type="number" step="1" min="0" id="house-dryer-delay-input" name="dryer_delay_min" value="{{fmtFloat .SelectedHouse.EffectiveDHW.DryerDelayMin 0}}" {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="house-num-days-input">Schedule Horizon (days)</label>
+                <input type="number" min="1" max="30" id="house-num-days-input" name="num_days" value="{{.SelectedHouse.EffectiveDHW.NumDays}}" {{if .IsRunning}}disabled{{end}}>
+              </div>
+            </div>
+
+            <div style="display:flex;gap:16px;align-items:center;margin-top:10px;font-size:12.5px;">
+              <label style="display:flex;gap:6px;align-items:center;cursor:pointer;">
+                <input type="checkbox" id="house-dhw-enabled" name="dhw_enabled" {{if .SelectedHouse.EffectiveDHW.Enabled}}checked{{end}} {{if .IsRunning}}disabled{{end}}>
+                <span>Enable DHW &amp; Option B Disaggregation</span>
+              </label>
+              <label style="display:flex;gap:6px;align-items:center;cursor:pointer;">
+                <input type="checkbox" id="house-include-dryer" name="include_dryer" {{if .SelectedHouse.EffectiveDHW.IncludeDryer}}checked{{end}} {{if .IsRunning}}disabled{{end}}>
+                <span>Derive Dryer Cycles After Washer</span>
+              </label>
+            </div>
+
+            <div style="margin-top:14px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;">
+              <div style="display:flex;gap:8px;align-items:center;">
+                <button type="button" id="btn-preview-house" class="btn btn-primary"
+                        hx-post="/ui/partials/ders/profile-preview"
+                        hx-include="#form-house-dhw"
+                        hx-target="#house-profile-preview-box">
+                  Preview Profile
+                </button>
+                <button type="button" id="btn-new-seed-house" class="btn"
+                        hx-post="/ui/partials/ders/profile-preview?regen_seed=1"
+                        hx-include="#form-house-dhw"
+                        hx-target="#house-profile-preview-box">
+                  New Seed
+                </button>
+              </div>
+              <button type="submit" id="btn-save-house" class="btn" {{if .IsRunning}}disabled{{end}}>Save House Config</button>
+            </div>
+          </form>
+
+          {{if .SelectedHouse.HasExplicit}}
+          <form method="post" action="/ui/api/ders/houses/delete" style="margin-top:8px;display:flex;justify-content:flex-end;">
+            <input type="hidden" name="topology" value="{{.TopologyPath}}">
+            <input type="hidden" id="delete-house-id-input" name="house_id" value="{{.SelectedHouse.ID}}">
+            <button type="submit" class="crumb-btn" style="font-size:11.5px;color:var(--danger);" {{if .IsRunning}}disabled{{end}}>Remove Explicit House Override</button>
+          </form>
+          {{end}}
+        </div>
+
+        <div id="house-profile-preview-box" style="min-height:420px;border:1px solid var(--border-subtle);border-radius:var(--radius-md);padding:14px;background:var(--bg-surface);">
+          <div style="padding:36px 20px;text-align:center;color:var(--text-muted);font-size:13px;">
+            Click <strong>Preview Profile</strong> or <strong>New Seed</strong> to generate the 24-hour (5-minute) <strong>Original vs. Disaggregated Base Load</strong> highlighted chart, hot-water draw bars (<code>gal / 5-min</code>), and <code>cw</code> / <code>dw</code> / <code>dryer</code> cycle start timeline for <code>{{.SelectedHouse.ID}}</code>.
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
 </div>
 
 <script>
@@ -206,6 +369,8 @@
     document.getElementById("der-editor-heading").textContent = "Edit " + view.id;
     document.getElementById("edit-der-id").value = view.id;
     document.getElementById("edit-der-bus").value = view.spec.bus || "";
+    document.getElementById("edit-der-house-id").value = view.spec.house_id || "";
+    document.getElementById("edit-der-role").value = view.spec.appliance_role || "";
     document.getElementById("edit-der-kv").value = view.spec.kv || defaultKV;
     document.getElementById("edit-der-phases").value = String(view.spec.phases || 1);
     document.getElementById("edit-der-type").value = view.spec.der_type || "";
@@ -220,6 +385,8 @@
     document.getElementById("der-editor-heading").textContent = "Add / Edit DER";
     document.getElementById("edit-der-id").value = defaultNextID;
     document.getElementById("edit-der-bus").value = "671";
+    document.getElementById("edit-der-house-id").value = "";
+    document.getElementById("edit-der-role").value = "";
     document.getElementById("edit-der-kv").value = defaultKV;
     document.getElementById("edit-der-phases").value = "1";
     document.getElementById("edit-der-type").value = "";
@@ -228,6 +395,27 @@
     document.getElementById("edit-der-kvar").value = 5.0;
     document.getElementById("edit-der-vv").value = "";
     document.getElementById("edit-der-sched").value = "";
+  }
+
+  function populateHouseForm(hv) {
+    if (!hv) return;
+    document.getElementById("house-id-input").value = hv.id || "";
+    document.getElementById("house-bus-input").value = (hv.spec && hv.spec.bus) || "";
+    document.getElementById("house-load-input").value = (hv.spec && hv.spec.load_name) || (hv.spec && hv.spec.bus) || "";
+    var dhw = hv.effective_dhw || {};
+    document.getElementById("house-bedrooms-input").value = dhw.bedrooms || 3;
+    document.getElementById("house-start-day-input").value = dhw.start_day || 180;
+    document.getElementById("house-climate-input").value = dhw.climate_location || "Denver Intl AP, CO";
+    document.getElementById("house-tank-temp-input").value = dhw.tank_temp_f || 130.0;
+    document.getElementById("house-mixed-temp-input").value = dhw.mixed_temp_f || 110.0;
+    document.getElementById("house-seed-input").value = dhw.seed !== undefined ? dhw.seed : 42;
+    document.getElementById("house-dryer-dur-input").value = dhw.dryer_duration_min || 45;
+    document.getElementById("house-dryer-delay-input").value = dhw.dryer_delay_min !== undefined ? dhw.dryer_delay_min : 10;
+    document.getElementById("house-num-days-input").value = dhw.num_days || 1;
+    document.getElementById("house-dhw-enabled").checked = Boolean(dhw.enabled);
+    document.getElementById("house-include-dryer").checked = dhw.include_dryer !== false;
+    var delInput = document.getElementById("delete-house-id-input");
+    if (delInput) delInput.value = hv.id || "";
   }
 </script>
 {{end}}

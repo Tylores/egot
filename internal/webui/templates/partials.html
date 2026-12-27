@@ -216,3 +216,82 @@
   {{end}}
 </div>
 {{end}}
+
+{{define "partial_house_profile_preview"}}
+<div id="house-profile-preview-inner">
+  {{if .Error}}
+    <div class="notice notice-warn">{{.Error}}</div>
+  {{else if .Preview}}
+    <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-bottom:10px;">
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+        <span class="badge badge-accent">House {{.Preview.HouseID}} · Bus {{.Preview.Bus}} · Load.{{.Preview.LoadName}}</span>
+        <span class="badge">Seed {{.Preview.DHWProfile.Seed}} · {{.Preview.DHWProfile.Bedrooms}} BR · Day {{.Preview.DHWProfile.StartDay}}</span>
+        <span class="badge {{if eq .Preview.LoadSource "opendss"}}badge-ok{{else}}badge-warn{{end}}">Source: {{.Preview.LoadSource}}</span>
+        {{if gt .Preview.Summary.ClampedStepCount 0}}
+          <span class="badge badge-danger">Clamped: {{.Preview.Summary.ClampedStepCount}} / {{.Preview.Steps}} steps</span>
+        {{else}}
+          <span class="badge badge-ok">0 Clamped Steps</span>
+        {{end}}
+      </div>
+      <div class="mono" style="font-size:12px;color:var(--text-secondary);">
+        Orig <strong>{{fmtFloat .Preview.Summary.OrigKWh 2}} kWh</strong>
+        → Disagg Base <strong>{{fmtFloat .Preview.Summary.DisaggBaseKWh 2}} kWh</strong>
+        (Subtracted <strong>{{fmtFloat .Preview.Summary.SubtractedKWh 2}} kWh</strong> · Uncoord DER <strong>{{fmtFloat .Preview.Summary.DERUncoordKWh 2}} kWh</strong>)
+      </div>
+    </div>
+
+    {{if .Preview.LoadNote}}
+      <div style="font-size:11.5px;color:var(--text-secondary);margin-bottom:8px;">{{.Preview.LoadNote}}</div>
+    {{end}}
+
+    <div style="position:relative;width:100%;height:250px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:#ffffff;margin-bottom:10px;">
+      <canvas id="canvas-house-disagg" aria-label="24-hour Original vs. Disaggregated Base Load chart"></canvas>
+    </div>
+
+    <div style="position:relative;width:100%;height:116px;border:1px solid var(--border-subtle);border-radius:var(--radius-sm);background:#ffffff;margin-bottom:10px;">
+      <canvas id="canvas-house-dhw-strip" aria-label="Hot-Water Draws and CW/DW/Dryer cycle timeline strip"></canvas>
+    </div>
+
+    <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;font-size:12px;">
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+        <span class="badge">Hot Water: {{fmtFloat .Preview.Summary.TotalHotGal 1}} gal/day</span>
+        <span class="badge">Mains: {{fmtFloat .Preview.Summary.MeanMainsTempF 1}} °F</span>
+        {{if gt .Preview.Summary.MaxTankTempC 0.0}}
+          <span class="badge">Tank ETP: {{fmtFloat .Preview.Summary.MinTankTempC 1}}–{{fmtFloat .Preview.Summary.MaxTankTempC 1}} °C</span>
+        {{end}}
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
+        {{if .Preview.ApplianceEvents}}
+          {{range .Preview.ApplianceEvents}}
+            <span class="badge mono"
+                  style="{{if eq .Device "cw"}}background:#dbeafe;color:#1e40af;{{else if eq .Device "dw"}}background:#ccfbf1;color:#115e59;{{else}}background:#fef3c7;color:#92400e;{{end}}">
+              {{.Device}} · step {{.StartStep}}–{{.EndStep}} ({{fmtFloat .DurationMin 0}}m{{if gt .HotVolumeGal 0.0}}, {{fmtFloat .HotVolumeGal 1}}g{{end}})
+            </span>
+          {{end}}
+        {{else}}
+          <span style="color:var(--text-muted);">No CW / DW / Dryer cycles triggered on day {{.Preview.DHWProfile.StartDay}} for seed {{.Preview.DHWProfile.Seed}}</span>
+        {{end}}
+      </div>
+    </div>
+
+    <script>
+      (function () {
+        var pv = {{toJSON .Preview}};
+        var seedInput = document.getElementById("house-seed-input");
+        if (seedInput && pv && pv.dhw_profile && pv.dhw_profile.seed !== undefined) {
+          seedInput.value = String(pv.dhw_profile.seed);
+        }
+        if (window.EGoTCharts && pv) {
+          window.EGoTCharts.drawHouseDisaggChart("canvas-house-disagg", pv);
+          window.EGoTCharts.drawHouseDHWStrip("canvas-house-dhw-strip", pv);
+        }
+      })();
+    </script>
+  {{else}}
+    <div style="padding:28px;text-align:center;color:var(--text-muted);font-size:13px;">
+      Select a house and click <strong>Preview Profile</strong> (or <strong>New Seed</strong>) to inspect the 24-hour 5-minute Original vs. Disaggregated Base Load curve, hot-water draws, and <code>cw</code> / <code>dw</code> / <code>dryer</code> cycle timeline.
+    </div>
+  {{end}}
+</div>
+{{end}}
+

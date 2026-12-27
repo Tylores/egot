@@ -20,6 +20,192 @@ import (
 
 var safeIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
+// ValidApplianceRoles enumerates allowed per-DER appliance_role identifiers.
+var ValidApplianceRoles = map[string]bool{
+	"water_heater": true,
+	"cw":           true,
+	"dw":           true,
+	"dryer":        true,
+	"pv":           true,
+	"battery":      true,
+	"hvac":         true,
+}
+
+// uvPythonCommand builds an *exec.Cmd executing `uv run python <scriptAndArgs...>`
+// rooted at repoRoot, honoring optional EGOT_UV_BIN (defaulting to "uv").
+func uvPythonCommand(ctx context.Context, repoRoot string, scriptAndArgs ...string) *exec.Cmd {
+	uvBin := strings.TrimSpace(os.Getenv("EGOT_UV_BIN"))
+	if uvBin == "" {
+		uvBin = "uv"
+	}
+	fullArgs := make([]string, 0, 2+len(scriptAndArgs))
+	fullArgs = append(fullArgs, "run", "python")
+	fullArgs = append(fullArgs, scriptAndArgs...)
+	cmd := exec.CommandContext(ctx, uvBin, fullArgs...)
+	cmd.Dir = repoRoot
+	return cmd
+}
+
+// DHWProfileSpec configures house-level NREL/Building America DHW & appliance
+// schedule generation via Tylores/dhw-event-gen.
+type DHWProfileSpec struct {
+	Enabled          bool    `json:"enabled"`
+	Bedrooms         int     `json:"bedrooms"`
+	ClimateLocation  string  `json:"climate_location"`
+	TankTempF        float64 `json:"tank_temp_f"`
+	MixedTempF       float64 `json:"mixed_temp_f"`
+	StartDay         int     `json:"start_day"`
+	NumDays          int     `json:"num_days"`
+	Seed             int     `json:"seed"`
+	IncludeDryer     bool    `json:"include_dryer"`
+	DryerDelayMin    float64 `json:"dryer_delay_min"`
+	DryerDurationMin float64 `json:"dryer_duration_min"`
+}
+
+// DefaultDHWProfileSpec returns a validated residential 3-bedroom Denver default.
+func DefaultDHWProfileSpec() DHWProfileSpec {
+	return DHWProfileSpec{
+		Enabled:          true,
+		Bedrooms:         3,
+		ClimateLocation:  "Denver Intl AP, CO",
+		TankTempF:        130.0,
+		MixedTempF:       110.0,
+		StartDay:         180,
+		NumDays:          1,
+		Seed:             42,
+		IncludeDryer:     true,
+		DryerDelayMin:    10.0,
+		DryerDurationMin: 45.0,
+	}
+}
+
+// NormalizeAndValidateDHWProfile fills sensible defaults for zero fields and validates
+// bounds matching dhw_event_gen.GeneratorConfig.
+func NormalizeAndValidateDHWProfile(p *DHWProfileSpec) error {
+	if p == nil {
+		return nil
+	}
+	if p.Bedrooms == 0 {
+		p.Bedrooms = 3
+	}
+	if p.Bedrooms < 1 || p.Bedrooms > 6 {
+		return fmt.Errorf("dhw_profile.bedrooms must be between 1 and 6, got %d", p.Bedrooms)
+	}
+	p.ClimateLocation = strings.TrimSpace(p.ClimateLocation)
+	if p.ClimateLocation == "" {
+		p.ClimateLocation = "Denver Intl AP, CO"
+	}
+	if p.TankTempF == 0 {
+		p.TankTempF = 130.0
+	}
+	if p.MixedTempF == 0 {
+		p.MixedTempF = 110.0
+	}
+	if p.TankTempF <= p.MixedTempF {
+		return fmt.Errorf("dhw_profile.tank_temp_f (%.1f) must exceed mixed_temp_f (%.1f)", p.TankTempF, p.MixedTempF)
+	}
+	if p.StartDay == 0 {
+		p.StartDay = 180
+	}
+	if p.StartDay < 1 || p.StartDay > 365 {
+		return fmt.Errorf("dhw_profile.start_day must be between 1 and 365, got %d", p.StartDay)
+	}
+	if p.NumDays == 0 {
+		p.NumDays = 1
+	}
+	if p.NumDays < 1 || p.StartDay+p.NumDays-1 > 365 {
+		return fmt.Errorf("dhw_profile.num_days (%d) from start_day %d exceeds 365-day year", p.NumDays, p.StartDay)
+	}
+	if p.DryerDelayMin < 0 {
+		return fmt.Errorf("dhw_profile.dryer_delay_min must be non-negative, got %.2f", p.DryerDelayMin)
+	}
+	if p.DryerDurationMin == 0 {
+		p.DryerDurationMin = 45.0
+	}
+	if p.DryerDurationMin < 0 {
+		return fmt.Errorf("dhw_profile.dryer_duration_min must be positive, got %.2f", p.DryerDurationMin)
+	}
+	return nil
+}
+
+// HouseSpec groups DERs sharing one physical house, OpenDSS Load, and coherent dhw-event-gen schedule.
+type HouseSpec struct {
+	Bus        string          `json:"bus"`
+	LoadName   string          `json:"load_name,omitempty"`
+	DHWProfile *DHWProfileSpec `json:"dhw_profile,omitempty"`
+}
+
+// HouseView enriches HouseSpec with effective DHW settings and linked DER IDs for /ui/ders.
+type HouseView struct {
+	ID           string         `json:"id"`
+	Spec         HouseSpec      `json:"spec"`
+	EffectiveDHW DHWProfileSpec `json:"effective_dhw"`
+	HasExplicit  bool           `json:"has_explicit"`
+	MemberDERs   []string       `json:"member_ders"`
+}
+
+// HouseApplianceEvent describes one generated cw, dw, or dryer cycle window in a 24h preview.
+type HouseApplianceEvent struct {
+	LoadID       string  `json:"load_id"`
+	Device       string  `json:"device"`
+	StartStep    int     `json:"start_step"`
+	EndStep      int     `json:"end_step"`
+	StartTime    string  `json:"start_time"`
+	EndTime      string  `json:"end_time,omitempty"`
+	DurationMin  float64 `json:"duration_min"`
+	HotVolumeGal float64 `json:"hot_volume_gal"`
+}
+
+// HouseProfileSummary holds 24h energy, water, and clamping KPIs for a house preview.
+type HouseProfileSummary struct {
+	OrigKWh          float64 `json:"orig_kwh"`
+	DisaggBaseKWh    float64 `json:"disagg_base_kwh"`
+	DERUncoordKWh    float64 `json:"der_uncoord_kwh"`
+	SubtractedKWh    float64 `json:"subtracted_kwh"`
+	TotalHotGal      float64 `json:"total_hot_gal"`
+	MeanMainsTempF   float64 `json:"mean_mains_temp_f"`
+	MinTankTempC     float64 `json:"min_tank_temp_c"`
+	MaxTankTempC     float64 `json:"max_tank_temp_c"`
+	ClampedStepCount int     `json:"clamped_count"`
+}
+
+// HouseProfilePreview mirrors the JSON payload returned by scripts/preview_house_profile.py.
+type HouseProfilePreview struct {
+	HouseID         string                `json:"house_id"`
+	Bus             string                `json:"bus"`
+	LoadName        string                `json:"load_name"`
+	LoadSource      string                `json:"load_source"`
+	LoadNote        string                `json:"load_note,omitempty"`
+	StepSeconds     int                   `json:"step_seconds"`
+	Steps           int                   `json:"steps"`
+	DHWProfile      DHWProfileSpec        `json:"dhw_profile"`
+	Timestamps      []string              `json:"timestamps"`
+	OrigKW          []float64             `json:"orig_kw"`
+	DisaggBaseKW    []float64             `json:"disagg_base_kw"`
+	DERUncoordKW    []float64             `json:"der_uncoord_kw"`
+	ModifiedNetKW   []float64             `json:"modified_net_kw"`
+	DeltaKW         []float64             `json:"delta_kw"`
+	DeviceKW        map[string][]float64  `json:"device_kw"`
+	ClampedSteps    []int                 `json:"clamped_steps"`
+	HotVolumeGal    []float64             `json:"hot_volume_gal"`
+	MainsTempF      []float64             `json:"mains_temp_f"`
+	TankTempC       []float64             `json:"tank_temp_c,omitempty"`
+	ApplianceEvents []HouseApplianceEvent `json:"appliance_events"`
+	Summary         HouseProfileSummary   `json:"summary"`
+}
+
+// HousePreviewRequest captures arguments for generating a house profile preview.
+type HousePreviewRequest struct {
+	DSSPath      string
+	TopologyPath string
+	HouseID      string
+	StepSeconds  int
+	Steps        int
+}
+
+// ProfilePreviewRunnerFunc allows unit tests to mock house profile preview subprocess calls.
+type ProfilePreviewRunnerFunc func(ctx context.Context, req HousePreviewRequest) (*HouseProfilePreview, error)
+
 // ScheduleWindowSpec defines an optional active cycle/step window for a DER.
 type ScheduleWindowSpec struct {
 	StartStep *int     `json:"start_step,omitempty"`
@@ -32,39 +218,43 @@ type ScheduleWindowSpec struct {
 
 // DERSpec represents a single DER entry in a feeder-agnostic topology JSON file.
 type DERSpec struct {
-	Bus          string               `json:"bus"`
-	KV           float64              `json:"kv"`
-	Phases       int                  `json:"phases"`
-	DERType      string               `json:"der_type,omitempty"`
-	RatedKW      float64              `json:"rated_kw"`
-	RatedKVar    float64              `json:"rated_kvar"`
-	Cert         string               `json:"cert"`
-	Key          string               `json:"key"`
-	LFDI         string               `json:"lfdi"`
-	SFDI         string               `json:"sfdi"`
-	VoltVarCurve [][2]float64         `json:"volt_var_curve,omitempty"`
-	Schedule     []ScheduleWindowSpec `json:"schedule,omitempty"`
+	Bus           string               `json:"bus"`
+	HouseID       string               `json:"house_id,omitempty"`
+	KV            float64              `json:"kv"`
+	Phases        int                  `json:"phases"`
+	DERType       string               `json:"der_type,omitempty"`
+	ApplianceRole string               `json:"appliance_role,omitempty"`
+	RatedKW       float64              `json:"rated_kw"`
+	RatedKVar     float64              `json:"rated_kvar"`
+	Cert          string               `json:"cert"`
+	Key           string               `json:"key"`
+	LFDI          string               `json:"lfdi"`
+	SFDI          string               `json:"sfdi"`
+	VoltVarCurve  [][2]float64         `json:"volt_var_curve,omitempty"`
+	Schedule      []ScheduleWindowSpec `json:"schedule,omitempty"`
 }
 
 // DERView augments DERSpec with runtime certificate/registry authorization status for the UI.
 type DERView struct {
-	ID            string  `json:"id"`
-	Spec          DERSpec `json:"spec"`
-	CertExists    bool    `json:"cert_exists"`
-	KeyExists     bool    `json:"key_exists"`
-	Authorized    bool    `json:"authorized"`
-	ScheduleText  string  `json:"schedule_text"`
-	VoltVarText   string  `json:"volt_var_text"`
+	ID               string  `json:"id"`
+	Spec             DERSpec `json:"spec"`
+	EffectiveHouseID string  `json:"effective_house_id"`
+	CertExists       bool    `json:"cert_exists"`
+	KeyExists        bool    `json:"key_exists"`
+	Authorized       bool    `json:"authorized"`
+	ScheduleText     string  `json:"schedule_text"`
+	VoltVarText      string  `json:"volt_var_text"`
 }
 
-// TopologyDoc models the shared DER topology JSON schema (compatible with scripts/gen_topology.py
-// and scripts/egot_sim.py).
+// TopologyDoc models the shared DER & house topology JSON schema (compatible with
+// scripts/gen_topology.py, scripts/egot_sim.py, and scripts/preview_house_profile.py).
 type TopologyDoc struct {
-	Notes          string             `json:"_notes,omitempty"`
-	Feeder         string             `json:"feeder"`
-	DefaultKV      float64            `json:"default_kv"`
-	NodeCapacities map[string]float64 `json:"node_capacities"`
-	DERs           map[string]DERSpec `json:"ders"`
+	Notes          string               `json:"_notes,omitempty"`
+	Feeder         string               `json:"feeder"`
+	DefaultKV      float64              `json:"default_kv"`
+	NodeCapacities map[string]float64   `json:"node_capacities"`
+	Houses         map[string]HouseSpec `json:"houses,omitempty"`
+	DERs           map[string]DERSpec   `json:"ders"`
 }
 
 // FeederEntry describes a selectable local OpenDSS feeder circuit.
@@ -122,28 +312,30 @@ type ScenarioPreset struct {
 	BuiltIn      bool     `json:"built_in,omitempty"`
 }
 
-// ConfigStore manages local OpenDSS feeders, DER topology JSONs, SSL client certificate
-// regeneration, and scenario presets.
+// ConfigStore manages local OpenDSS feeders, DER/house topology JSONs, SSL client certificate
+// regeneration, house DHW profile previews, and scenario presets.
 type ConfigStore struct {
-	mu       sync.Mutex
-	repoRoot string
-	sslDir   string
-	reg      *registry.Registry
-	python   string
+	mu            sync.Mutex
+	repoRoot      string
+	sslDir        string
+	reg           *registry.Registry
+	previewRunner ProfilePreviewRunnerFunc
 }
 
 // NewConfigStore constructs a ConfigStore rooted at repoRoot.
 func NewConfigStore(repoRoot, sslDir string, reg *registry.Registry) *ConfigStore {
-	py := "python3"
-	if envPy := os.Getenv("EGOT_PYTHON"); envPy != "" {
-		py = envPy
-	}
 	return &ConfigStore{
 		repoRoot: repoRoot,
 		sslDir:   sslDir,
 		reg:      reg,
-		python:   py,
 	}
+}
+
+// SetProfilePreviewRunner overrides the uv subprocess runner for unit tests.
+func (cs *ConfigStore) SetProfilePreviewRunner(fn ProfilePreviewRunnerFunc) {
+	cs.mu.Lock()
+	cs.previewRunner = fn
+	cs.mu.Unlock()
 }
 
 // DefaultActiveTopologyRel returns the default editable topology path relative to repoRoot.
@@ -270,6 +462,16 @@ func (cs *ConfigStore) LoadTopology(relPath string) (*TopologyDoc, string, error
 	if doc.DERs == nil {
 		doc.DERs = make(map[string]DERSpec)
 	}
+	for hid, h := range doc.Houses {
+		if h.DHWProfile != nil {
+			cp := *h.DHWProfile
+			if err := NormalizeAndValidateDHWProfile(&cp); err != nil {
+				return nil, "", fmt.Errorf("house %q: %w", hid, err)
+			}
+			h.DHWProfile = &cp
+			doc.Houses[hid] = h
+		}
+	}
 	relNorm, _ := filepath.Rel(cs.repoRoot, abs)
 	return &doc, filepath.ToSlash(relNorm), nil
 }
@@ -297,6 +499,24 @@ func (cs *ConfigStore) SaveTopology(relPath string, doc *TopologyDoc) (string, e
 	if doc.DERs == nil {
 		doc.DERs = make(map[string]DERSpec)
 	}
+	for hid, h := range doc.Houses {
+		if !safeIDPattern.MatchString(hid) {
+			return "", fmt.Errorf("invalid house ID %q", hid)
+		}
+		if h.DHWProfile != nil {
+			cp := *h.DHWProfile
+			if err := NormalizeAndValidateDHWProfile(&cp); err != nil {
+				return "", fmt.Errorf("house %q: %w", hid, err)
+			}
+			h.DHWProfile = &cp
+			doc.Houses[hid] = h
+		}
+		if h.Bus != "" {
+			if _, ok := doc.NodeCapacities[h.Bus]; !ok {
+				doc.NodeCapacities[h.Bus] = 50.0
+			}
+		}
+	}
 	for _, der := range doc.DERs {
 		if der.Bus != "" {
 			if _, ok := doc.NodeCapacities[der.Bus]; !ok {
@@ -323,6 +543,14 @@ func (cs *ConfigStore) SaveTopology(relPath string, doc *TopologyDoc) (string, e
 	}
 	relNorm, _ := filepath.Rel(cs.repoRoot, abs)
 	return filepath.ToSlash(relNorm), nil
+}
+
+// EffectiveDERHouseID returns sp.HouseID when explicitly set, or falls back to sp.Bus.
+func EffectiveDERHouseID(sp DERSpec) string {
+	if h := strings.TrimSpace(sp.HouseID); h != "" {
+		return h
+	}
+	return strings.TrimSpace(sp.Bus)
 }
 
 // BuildDERViews returns sorted DERView records enriched with cert/key file checks and registry status.
@@ -370,16 +598,146 @@ func (cs *ConfigStore) BuildDERViews(doc *TopologyDoc) []DERView {
 			vvText = string(vvBytes)
 		}
 		views = append(views, DERView{
-			ID:           id,
-			Spec:         sp,
-			CertExists:   certErr == nil,
-			KeyExists:    keyErr == nil,
-			Authorized:   auth,
-			ScheduleText: schedText,
-			VoltVarText:  vvText,
+			ID:               id,
+			Spec:             sp,
+			EffectiveHouseID: EffectiveDERHouseID(sp),
+			CertExists:       certErr == nil,
+			KeyExists:        keyErr == nil,
+			Authorized:       auth,
+			ScheduleText:     schedText,
+			VoltVarText:      vvText,
 		})
 	}
 	return views
+}
+
+// BuildHouseViews returns sorted HouseView records combining explicit doc.Houses entries
+// and implicit bus-derived house groups from doc.DERs.
+func (cs *ConfigStore) BuildHouseViews(doc *TopologyDoc) []HouseView {
+	if doc == nil {
+		return nil
+	}
+	membersByHouse := make(map[string][]string)
+	busByHouse := make(map[string]string)
+
+	derIDs := make([]string, 0, len(doc.DERs))
+	for id := range doc.DERs {
+		derIDs = append(derIDs, id)
+	}
+	sort.Strings(derIDs)
+	for _, id := range derIDs {
+		sp := doc.DERs[id]
+		hid := EffectiveDERHouseID(sp)
+		if hid == "" {
+			continue
+		}
+		membersByHouse[hid] = append(membersByHouse[hid], id)
+		if busByHouse[hid] == "" {
+			busByHouse[hid] = sp.Bus
+		}
+	}
+
+	houseIDSet := make(map[string]bool)
+	for hid := range doc.Houses {
+		houseIDSet[hid] = true
+	}
+	for hid := range membersByHouse {
+		houseIDSet[hid] = true
+	}
+	houseIDs := make([]string, 0, len(houseIDSet))
+	for hid := range houseIDSet {
+		houseIDs = append(houseIDs, hid)
+	}
+	sort.Strings(houseIDs)
+
+	out := make([]HouseView, 0, len(houseIDs))
+	for _, hid := range houseIDs {
+		spec, explicit := doc.Houses[hid]
+		if !explicit {
+			b := busByHouse[hid]
+			spec = HouseSpec{
+				Bus:      b,
+				LoadName: b,
+			}
+		}
+		if spec.Bus == "" {
+			spec.Bus = busByHouse[hid]
+		}
+		if spec.LoadName == "" {
+			spec.LoadName = spec.Bus
+		}
+		eff := DefaultDHWProfileSpec()
+		if !explicit {
+			eff.Enabled = false
+		}
+		if spec.DHWProfile != nil {
+			eff = *spec.DHWProfile
+			_ = NormalizeAndValidateDHWProfile(&eff)
+		}
+		out = append(out, HouseView{
+			ID:           hid,
+			Spec:         spec,
+			EffectiveDHW: eff,
+			HasExplicit:  explicit,
+			MemberDERs:   membersByHouse[hid],
+		})
+	}
+	return out
+}
+
+// UpsertHouse adds or updates a house entry and its dhw_profile in relPath.
+func (cs *ConfigStore) UpsertHouse(relPath, houseID string, spec HouseSpec) (string, error) {
+	houseID = strings.TrimSpace(houseID)
+	if !safeIDPattern.MatchString(houseID) {
+		return "", fmt.Errorf("invalid house ID %q (use letters, digits, '_', '-', '.')", houseID)
+	}
+	spec.Bus = strings.TrimSpace(spec.Bus)
+	if spec.Bus == "" {
+		return "", errors.New("house bus is required")
+	}
+	spec.LoadName = strings.TrimSpace(spec.LoadName)
+	if spec.LoadName == "" {
+		spec.LoadName = spec.Bus
+	}
+	if spec.DHWProfile != nil {
+		cp := *spec.DHWProfile
+		if err := NormalizeAndValidateDHWProfile(&cp); err != nil {
+			return "", err
+		}
+		spec.DHWProfile = &cp
+	}
+
+	doc, resolvedRel, err := cs.LoadTopology(relPath)
+	if err != nil {
+		return "", err
+	}
+	if doc.Houses == nil {
+		doc.Houses = make(map[string]HouseSpec)
+	}
+	doc.Houses[houseID] = spec
+	return cs.SaveTopology(resolvedRel, doc)
+}
+
+// DeleteHouse removes houseID from doc.Houses and clears house_id references on matching DERs.
+func (cs *ConfigStore) DeleteHouse(relPath, houseID string) (string, error) {
+	houseID = strings.TrimSpace(houseID)
+	doc, resolvedRel, err := cs.LoadTopology(relPath)
+	if err != nil {
+		return "", err
+	}
+	if doc.Houses != nil {
+		delete(doc.Houses, houseID)
+		if len(doc.Houses) == 0 {
+			doc.Houses = nil
+		}
+	}
+	for id, sp := range doc.DERs {
+		if sp.HouseID == houseID {
+			sp.HouseID = ""
+			doc.DERs[id] = sp
+		}
+	}
+	return cs.SaveTopology(resolvedRel, doc)
 }
 
 // UpsertDER adds or updates a DER entry in relPath (auto-assigning an available client cert if omitted).
@@ -388,8 +746,26 @@ func (cs *ConfigStore) UpsertDER(relPath, derID string, spec DERSpec) (string, e
 	if !safeIDPattern.MatchString(derID) {
 		return "", fmt.Errorf("invalid DER ID %q (use letters, digits, '_', '-', '.')", derID)
 	}
-	if strings.TrimSpace(spec.Bus) == "" {
+	spec.Bus = strings.TrimSpace(spec.Bus)
+	if spec.Bus == "" {
 		return "", errors.New("DER bus is required")
+	}
+	spec.HouseID = strings.TrimSpace(spec.HouseID)
+	if spec.HouseID != "" && !safeIDPattern.MatchString(spec.HouseID) {
+		return "", fmt.Errorf("invalid house_id %q", spec.HouseID)
+	}
+	spec.DERType = strings.ToLower(strings.TrimSpace(spec.DERType))
+	spec.ApplianceRole = strings.ToLower(strings.TrimSpace(spec.ApplianceRole))
+	if spec.ApplianceRole != "" && !ValidApplianceRoles[spec.ApplianceRole] {
+		return "", fmt.Errorf("invalid appliance_role %q (allowed: water_heater, cw, dw, dryer, pv, battery, hvac)", spec.ApplianceRole)
+	}
+	if spec.DERType == "" && spec.ApplianceRole != "" {
+		switch spec.ApplianceRole {
+		case "cw", "dw", "dryer":
+			spec.DERType = "appliance"
+		default:
+			spec.DERType = spec.ApplianceRole
+		}
 	}
 
 	doc, resolvedRel, err := cs.LoadTopology(relPath)
@@ -405,7 +781,7 @@ func (cs *ConfigStore) UpsertDER(relPath, derID string, spec DERSpec) (string, e
 	if spec.RatedKW == 0 {
 		spec.RatedKW = 10.0
 	}
-	if spec.RatedKVar == 0 {
+	if spec.RatedKVar == 0 && spec.DERType == "" {
 		spec.RatedKVar = 5.0
 	}
 
@@ -635,8 +1011,8 @@ func (cs *ConfigStore) ResolveFeederDSS(dssRelOrAbs string) (string, string, err
 	return absTarget, relSlash, nil
 }
 
-// ExtractFeederGraph invokes scripts/export_feeder_graph.py to obtain bus/branch topology
-// and optional solved per-unit voltages from runSummaryPath.
+// ExtractFeederGraph invokes `uv run python scripts/export_feeder_graph.py` to obtain
+// bus/branch topology and optional solved per-unit voltages from runSummaryPath.
 func (cs *ConfigStore) ExtractFeederGraph(ctx context.Context, dssPath, runSummaryPath string) (*FeederGraph, error) {
 	absDSS, _, err := cs.ResolveFeederDSS(dssPath)
 	if err != nil {
@@ -650,10 +1026,9 @@ func (cs *ConfigStore) ExtractFeederGraph(ctx context.Context, dssPath, runSumma
 		}
 	}
 
-	cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, cs.python, args...)
-	cmd.Dir = cs.repoRoot
+	cmd := uvPythonCommand(cctx, cs.repoRoot, args...)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -666,6 +1041,117 @@ func (cs *ConfigStore) ExtractFeederGraph(ctx context.Context, dssPath, runSumma
 		return nil, fmt.Errorf("parse feeder graph JSON: %w", err)
 	}
 	return &graph, nil
+}
+
+// PreviewHouseProfile invokes `uv run python scripts/preview_house_profile.py` (or an injected
+// unit-test mock runner) to generate a 24h Original vs. Disaggregated Base Load preview.
+// If override is non-nil, a temporary topology snapshot with override applied to houseID is used
+// so users can preview parameter tweaks or new seeds without mutating tracked files.
+func (cs *ConfigStore) PreviewHouseProfile(
+	ctx context.Context,
+	dssPath string,
+	topoRel string,
+	houseID string,
+	stepSeconds int,
+	steps int,
+	override *HouseSpec,
+) (*HouseProfilePreview, error) {
+	houseID = strings.TrimSpace(houseID)
+	if !safeIDPattern.MatchString(houseID) {
+		return nil, fmt.Errorf("invalid house ID %q", houseID)
+	}
+	if stepSeconds <= 0 {
+		stepSeconds = 300
+	}
+	if steps <= 0 {
+		steps = 288
+	}
+
+	absDSS, _, err := cs.ResolveFeederDSS(dssPath)
+	if err != nil {
+		return nil, err
+	}
+	doc, resolvedRel, err := cs.LoadTopology(topoRel)
+	if err != nil {
+		return nil, err
+	}
+	absTopo, err := cs.resolveTopologyPath(resolvedRel)
+	if err != nil {
+		return nil, err
+	}
+
+	targetTopoPath := absTopo
+	if override != nil {
+		cpSpec := *override
+		if cpSpec.DHWProfile != nil {
+			cpDHW := *cpSpec.DHWProfile
+			if err := NormalizeAndValidateDHWProfile(&cpDHW); err != nil {
+				return nil, err
+			}
+			cpSpec.DHWProfile = &cpDHW
+		}
+		tmpDoc := *doc
+		tmpDoc.Houses = make(map[string]HouseSpec, len(doc.Houses)+1)
+		for k, v := range doc.Houses {
+			tmpDoc.Houses[k] = v
+		}
+		tmpDoc.Houses[houseID] = cpSpec
+
+		tmpFile, tErr := os.CreateTemp("", "egot_house_preview_*.json")
+		if tErr != nil {
+			return nil, fmt.Errorf("create preview snapshot: %w", tErr)
+		}
+		tmpName := tmpFile.Name()
+		defer os.Remove(tmpName)
+		enc, _ := json.MarshalIndent(tmpDoc, "", "  ")
+		if _, wErr := tmpFile.Write(enc); wErr != nil {
+			_ = tmpFile.Close()
+			return nil, wErr
+		}
+		_ = tmpFile.Close()
+		targetTopoPath = tmpName
+	}
+
+	req := HousePreviewRequest{
+		DSSPath:      absDSS,
+		TopologyPath: targetTopoPath,
+		HouseID:      houseID,
+		StepSeconds:  stepSeconds,
+		Steps:        steps,
+	}
+
+	cs.mu.Lock()
+	runner := cs.previewRunner
+	cs.mu.Unlock()
+	if runner != nil {
+		return runner(ctx, req)
+	}
+
+	scriptPath := filepath.Join(cs.repoRoot, "scripts", "preview_house_profile.py")
+	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	cmd := uvPythonCommand(
+		cctx,
+		cs.repoRoot,
+		scriptPath,
+		"--dss", absDSS,
+		"--topology", targetTopoPath,
+		"--house-id", houseID,
+		"--step-seconds", fmt.Sprintf("%d", stepSeconds),
+		"--steps", fmt.Sprintf("%d", steps),
+	)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("preview_house_profile.py failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	}
+
+	var preview HouseProfilePreview
+	if err := json.Unmarshal(stdout.Bytes(), &preview); err != nil {
+		return nil, fmt.Errorf("parse house profile preview JSON: %w", err)
+	}
+	return &preview, nil
 }
 
 // ListScenarioPresets merges built-in presets (config/scenarios/*.json) and user presets (data/scenarios/*.json).

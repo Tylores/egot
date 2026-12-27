@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -230,6 +229,8 @@ func (wb *Workbench) registerRoutes() {
 	mux.HandleFunc("GET /ui/partials/smartds/browse", wb.handleSmartDSBrowsePartial)
 	mux.HandleFunc("GET /ui/partials/smartds/jobs", wb.handleSmartDSJobsPartial)
 	mux.HandleFunc("GET /ui/partials/smartds/guide", wb.handleSmartDSGuidePartial)
+	mux.HandleFunc("GET /ui/partials/ders/profile-preview", wb.handleHouseProfilePreviewPartial)
+	mux.HandleFunc("POST /ui/partials/ders/profile-preview", wb.handleHouseProfilePreviewPartial)
 
 	// JSON, Form & SSE APIs
 	mux.HandleFunc("GET /ui/api/feeders/graph", wb.handleFeederGraphAPI)
@@ -238,6 +239,9 @@ func (wb *Workbench) registerRoutes() {
 	mux.HandleFunc("POST /ui/api/ders/upsert", wb.handleDERUpsert)
 	mux.HandleFunc("POST /ui/api/ders/delete", wb.handleDERDelete)
 	mux.HandleFunc("POST /ui/api/ders/regen-certs", wb.handleDERRegenCerts)
+	mux.HandleFunc("POST /ui/api/ders/houses/upsert", wb.handleHouseUpsert)
+	mux.HandleFunc("POST /ui/api/ders/houses/delete", wb.handleHouseDelete)
+	mux.HandleFunc("POST /ui/api/ders/profile-preview", wb.handleHouseProfilePreviewAPI)
 
 	mux.HandleFunc("POST /ui/api/scenarios/save", wb.handleScenarioSave)
 	mux.HandleFunc("POST /ui/api/system/reset", wb.handleSystemReset)
@@ -519,17 +523,39 @@ func (wb *Workbench) handleSmartDSDownload(w http.ResponseWriter, r *http.Reques
 // 2. DER Fleet & Schedules (/ui/ders)
 // ---------------------------------------------------------------------------
 
+var commonClimateLocations = []string{
+	"Denver Intl AP, CO",
+	"Phoenix-Sky Harbor Intl AP, AZ",
+	"San Francisco Intl AP, CA",
+	"Chicago-OHare Intl AP, IL",
+	"Houston-Bush Intercontinental, TX",
+	"Miami Intl AP, FL",
+	"Atlanta-Hartsfield-Jackson Int, GA",
+	"Boston-Logan Intl AP, MA",
+	"Minneapolis-St Paul Intl AP, MN",
+}
+
 type dersPageData struct {
 	basePageData
 	TopologyFiles      []string
 	TopologyPath       string
 	TopologyDoc        *TopologyDoc
 	DERViews           []DERView
+	HouseViews         []HouseView
+	SelectedHouse      HouseView
+	Feeders            []FeederEntry
+	SelectedDSS        string
+	ClimateLocations   []string
 	TotalRatedKW       float64
 	TotalRatedKVar     float64
 	AuthorizedCount    int
 	SuggestedCertCount int
 	SuggestedNextDERID string
+}
+
+type housePreviewPartialData struct {
+	Preview *HouseProfilePreview
+	Error   string
 }
 
 func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
@@ -544,6 +570,32 @@ func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	views := wb.Configs.BuildDERViews(topoDoc)
+	houseViews := wb.Configs.BuildHouseViews(topoDoc)
+
+	feeders := wb.Configs.ListLocalFeeders()
+	selectedDSS := strings.TrimSpace(r.URL.Query().Get("dss"))
+	if selectedDSS == "" && len(feeders) > 0 {
+		selectedDSS = feeders[0].RelPath
+	}
+
+	reqHouseID := strings.TrimSpace(r.URL.Query().Get("house"))
+	var selectedHouse HouseView
+	if len(houseViews) > 0 {
+		selectedHouse = houseViews[0]
+		for _, hv := range houseViews {
+			if hv.ID == reqHouseID {
+				selectedHouse = hv
+				break
+			}
+		}
+	} else {
+		defDHW := DefaultDHWProfileSpec()
+		selectedHouse = HouseView{
+			ID:           "house_671",
+			Spec:         HouseSpec{Bus: "671", LoadName: "671", DHWProfile: &defDHW},
+			EffectiveDHW: defDHW,
+		}
+	}
 
 	var totalKW, totalKVar float64
 	var authCount int
@@ -564,12 +616,17 @@ func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
 			r,
 			"ders",
 			"DER Fleet & Schedules",
-			"Configure per-DER bus placement, 0.24 kV secondary voltage base, Volt-Var curves, schedules, and mTLS certificates.",
+			"Configure per-DER bus placement, house-level NREL DHW schedules, Option B OpenDSS base-load disaggregation, Volt-Var curves, and mTLS certificates.",
 		),
 		TopologyFiles:      files,
 		TopologyPath:       topoRel,
 		TopologyDoc:        topoDoc,
 		DERViews:           views,
+		HouseViews:         houseViews,
+		SelectedHouse:      selectedHouse,
+		Feeders:            feeders,
+		SelectedDSS:        selectedDSS,
+		ClimateLocations:   commonClimateLocations,
 		TotalRatedKW:       totalKW,
 		TotalRatedKVar:     totalKVar,
 		AuthorizedCount:    authCount,
@@ -601,13 +658,15 @@ func (wb *Workbench) handleDERUpsert(w http.ResponseWriter, r *http.Request) {
 	ratedKVar, _ := strconv.ParseFloat(r.FormValue("rated_kvar"), 64)
 
 	spec := DERSpec{
-		Bus:       strings.TrimSpace(r.FormValue("bus")),
-		KV:        kv,
-		Phases:    phases,
-		DERType:   strings.TrimSpace(r.FormValue("der_type")),
-		RatedKW:   ratedKW,
-		RatedKVar: ratedKVar,
-		Cert:      strings.TrimSpace(r.FormValue("cert")),
+		Bus:           strings.TrimSpace(r.FormValue("bus")),
+		HouseID:       strings.TrimSpace(r.FormValue("house_id")),
+		KV:            kv,
+		Phases:        phases,
+		DERType:       strings.TrimSpace(r.FormValue("der_type")),
+		ApplianceRole: strings.TrimSpace(r.FormValue("appliance_role")),
+		RatedKW:       ratedKW,
+		RatedKVar:     ratedKVar,
+		Cert:          strings.TrimSpace(r.FormValue("cert")),
 	}
 
 	if vvRaw := strings.TrimSpace(r.FormValue("volt_var_json")); vvRaw != "" {
@@ -674,6 +733,212 @@ func (wb *Workbench) handleDERRegenCerts(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	redirectWithFlash(w, r, "/ui/ders?topology="+url.QueryEscape(savedRel), "msg", fmt.Sprintf("Minted client certs, updated SQLite registry, and synced LFDI/SFDI in %s", savedRel))
+}
+
+func parseHouseSpecFromForm(r *http.Request) HouseSpec {
+	bedrooms, _ := strconv.Atoi(r.FormValue("bedrooms"))
+	startDay, _ := strconv.Atoi(r.FormValue("start_day"))
+	numDays, _ := strconv.Atoi(r.FormValue("num_days"))
+	seedVal, seedErr := strconv.Atoi(strings.TrimSpace(r.FormValue("seed")))
+	if seedErr != nil {
+		seedVal = 42
+	}
+	tankF, _ := strconv.ParseFloat(r.FormValue("tank_temp_f"), 64)
+	mixedF, _ := strconv.ParseFloat(r.FormValue("mixed_temp_f"), 64)
+	dryerDelay, _ := strconv.ParseFloat(r.FormValue("dryer_delay_min"), 64)
+	dryerDur, _ := strconv.ParseFloat(r.FormValue("dryer_duration_min"), 64)
+
+	enabled := r.FormValue("dhw_enabled") == "on" || r.FormValue("dhw_enabled") == "true" || r.FormValue("dhw_enabled") == "1"
+	if r.FormValue("dhw_enabled_present") == "" && r.FormValue("dhw_enabled") == "" {
+		enabled = true
+	}
+	incDryer := r.FormValue("include_dryer") == "on" || r.FormValue("include_dryer") == "true" || r.FormValue("include_dryer") == "1"
+	if r.FormValue("include_dryer_present") == "" && r.FormValue("include_dryer") == "" {
+		incDryer = true
+	}
+
+	dhw := DHWProfileSpec{
+		Enabled:          enabled,
+		Bedrooms:         bedrooms,
+		ClimateLocation:  strings.TrimSpace(r.FormValue("climate_location")),
+		TankTempF:        tankF,
+		MixedTempF:       mixedF,
+		StartDay:         startDay,
+		NumDays:          numDays,
+		Seed:             seedVal,
+		IncludeDryer:     incDryer,
+		DryerDelayMin:    dryerDelay,
+		DryerDurationMin: dryerDur,
+	}
+	bus := strings.TrimSpace(r.FormValue("bus"))
+	loadName := strings.TrimSpace(r.FormValue("load_name"))
+	if bus == "" {
+		bus = loadName
+	}
+	if loadName == "" {
+		loadName = bus
+	}
+	return HouseSpec{
+		Bus:        bus,
+		LoadName:   loadName,
+		DHWProfile: &dhw,
+	}
+}
+
+func (wb *Workbench) handleHouseUpsert(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	topoRel := r.FormValue("topology")
+	houseID := strings.TrimSpace(r.FormValue("house_id"))
+	redir := "/ui/ders?topology=" + url.QueryEscape(topoRel)
+	if wb.Runs.IsRunning() {
+		redirectWithFlash(w, r, redir, "err", "Cannot edit house DHW config while a simulation run is active.")
+		return
+	}
+
+	spec := parseHouseSpecFromForm(r)
+	savedRel, err := wb.Configs.UpsertHouse(topoRel, houseID, spec)
+	if err != nil {
+		redirectWithFlash(w, r, redir, "err", err.Error())
+		return
+	}
+	target := fmt.Sprintf("/ui/ders?topology=%s&house=%s", url.QueryEscape(savedRel), url.QueryEscape(houseID))
+	if dss := strings.TrimSpace(r.FormValue("dss")); dss != "" {
+		target += "&dss=" + url.QueryEscape(dss)
+	}
+	redirectWithFlash(w, r, target, "msg", fmt.Sprintf("Saved house %s (Load.%s, seed=%d) in %s", houseID, spec.LoadName, spec.DHWProfile.Seed, savedRel))
+}
+
+func (wb *Workbench) handleHouseDelete(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	topoRel := r.FormValue("topology")
+	houseID := strings.TrimSpace(r.FormValue("house_id"))
+	if wb.Runs.IsRunning() {
+		redirectWithFlash(w, r, "/ui/ders?topology="+url.QueryEscape(topoRel), "err", "Cannot delete house while a run is active.")
+		return
+	}
+	savedRel, err := wb.Configs.DeleteHouse(topoRel, houseID)
+	if err != nil {
+		redirectWithFlash(w, r, "/ui/ders?topology="+url.QueryEscape(topoRel), "err", err.Error())
+		return
+	}
+	redirectWithFlash(w, r, "/ui/ders?topology="+url.QueryEscape(savedRel), "msg", fmt.Sprintf("Removed explicit house config %s from %s", houseID, savedRel))
+}
+
+type housePreviewPayload struct {
+	DSS         string     `json:"dss"`
+	Topology    string     `json:"topology"`
+	HouseID     string     `json:"house_id"`
+	StepSeconds int        `json:"step_seconds"`
+	Steps       int        `json:"steps"`
+	RegenSeed   bool       `json:"regen_seed"`
+	HouseSpec   *HouseSpec `json:"house_spec,omitempty"`
+}
+
+func nextPreviewSeed(prev int) int {
+	next := int((time.Now().UnixNano()/1000)%900000) + 100000
+	if next == prev {
+		next++
+	}
+	return next
+}
+
+func (wb *Workbench) runHousePreviewFromRequest(r *http.Request) (*HouseProfilePreview, error) {
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	var dssPath, topoRel, houseID string
+	stepSeconds := 300
+	steps := 288
+	var override *HouseSpec
+	regenSeed := false
+
+	if strings.Contains(ct, "application/json") {
+		var body housePreviewPayload
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			return nil, fmt.Errorf("invalid JSON body: %w", err)
+		}
+		dssPath = body.DSS
+		topoRel = body.Topology
+		houseID = body.HouseID
+		if body.StepSeconds > 0 {
+			stepSeconds = body.StepSeconds
+		}
+		if body.Steps > 0 {
+			steps = body.Steps
+		}
+		regenSeed = body.RegenSeed
+		override = body.HouseSpec
+	} else {
+		_ = r.ParseForm()
+		dssPath = r.FormValue("dss")
+		topoRel = r.FormValue("topology")
+		houseID = r.FormValue("house_id")
+		if v, err := strconv.Atoi(r.FormValue("step_seconds")); err == nil && v > 0 {
+			stepSeconds = v
+		}
+		if v, err := strconv.Atoi(r.FormValue("steps")); err == nil && v > 0 {
+			steps = v
+		}
+		regenSeed = r.FormValue("regen_seed") == "true" || r.FormValue("regen_seed") == "1" || r.URL.Query().Get("regen_seed") == "1"
+		if r.Method == http.MethodPost && (r.FormValue("bedrooms") != "" || r.FormValue("climate_location") != "" || r.FormValue("seed") != "" || regenSeed) {
+			sp := parseHouseSpecFromForm(r)
+			if sp.Bus == "" {
+				sp.Bus = houseID
+			}
+			if sp.LoadName == "" {
+				sp.LoadName = sp.Bus
+			}
+			override = &sp
+		}
+	}
+
+	if regenSeed {
+		if override == nil {
+			def := DefaultDHWProfileSpec()
+			override = &HouseSpec{
+				Bus:        houseID,
+				LoadName:   houseID,
+				DHWProfile: &def,
+			}
+		} else if override.DHWProfile == nil {
+			def := DefaultDHWProfileSpec()
+			override.DHWProfile = &def
+		}
+		override.DHWProfile.Seed = nextPreviewSeed(override.DHWProfile.Seed)
+	}
+
+	return wb.Configs.PreviewHouseProfile(r.Context(), dssPath, topoRel, houseID, stepSeconds, steps, override)
+}
+
+func (wb *Workbench) handleHouseProfilePreviewAPI(w http.ResponseWriter, r *http.Request) {
+	preview, err := wb.runHousePreviewFromRequest(r)
+	if r.Header.Get("HX-Request") == "true" || r.URL.Query().Get("format") == "html" {
+		if err != nil {
+			wb.renderPartial(w, "partial_house_profile_preview", housePreviewPartialData{Error: err.Error()})
+			return
+		}
+		wb.renderPartial(w, "partial_house_profile_preview", housePreviewPartialData{Preview: preview})
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(preview)
+}
+
+func (wb *Workbench) handleHouseProfilePreviewPartial(w http.ResponseWriter, r *http.Request) {
+	preview, err := wb.runHousePreviewFromRequest(r)
+	if err != nil {
+		wb.renderPartial(w, "partial_house_profile_preview", housePreviewPartialData{Error: err.Error()})
+		return
+	}
+	wb.renderPartial(w, "partial_house_profile_preview", housePreviewPartialData{Preview: preview})
 }
 
 // ---------------------------------------------------------------------------
@@ -1197,20 +1462,15 @@ func (wb *Workbench) handleCompareExportFigures(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	py := "python3"
-	if envPy := os.Getenv("EGOT_PYTHON"); envPy != "" {
-		py = envPy
-	}
 	scriptPath := filepath.Join(wb.opts.RepoRoot, "scripts", "generate_dissertation_plots.py")
-	cmd := exec.CommandContext(
+	cmd := uvPythonCommand(
 		r.Context(),
-		py,
+		wb.opts.RepoRoot,
 		scriptPath,
 		"--baseline", dirA,
 		"--service", dirB,
 		"--out-dir", figDir,
 	)
-	cmd.Dir = wb.opts.RepoRoot
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		http.Error(w, fmt.Sprintf("generate_dissertation_plots.py failed: %v\n%s", err, string(out)), http.StatusInternalServerError)
