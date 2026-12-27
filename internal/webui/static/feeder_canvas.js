@@ -1,6 +1,7 @@
 // High-scale HTML5 <canvas> distribution feeder topology viewer (1,000-5,000+ SMART-DS buses).
-// Supports pan/zoom, spatial grid hit-testing, primary/secondary toggle, per-unit voltage
-// coloring, DER markers, and deterministic hierarchical BFS layout when BusCoords are absent.
+// Supports pan/zoom, spatial grid hit-testing, primary/secondary toggle, DER density heatmap
+// coloring (highlighting peer-effect lateral hotspots), per-unit voltage coloring, DER markers,
+// and deterministic hierarchical BFS layout when BusCoords are absent.
 (function () {
   "use strict";
 
@@ -16,6 +17,22 @@
     }
     var t2 = (clamped - 1.0) / 0.06;
     return lerpRGB([13, 148, 136], [220, 38, 38], t2);
+  }
+
+  function densityToColor(derCount, derKW, maxKW, isSecondary) {
+    if (!derCount || derCount <= 0) {
+      return isSecondary ? "#94a3b8" : "#475569";
+    }
+    var kwScale = Math.max(maxKW || 20, 15);
+    var normCount = Math.min(1.0, derCount / 5.0);
+    var normKW = Math.min(1.0, (derKW || 0) / kwScale);
+    var t = Math.max(0.05, Math.min(1.0, 0.5 * normCount + 0.5 * normKW));
+    if (t <= 0.5) {
+      // Sky blue (#0ea5e9) -> Amber (#f59e0b)
+      return lerpRGB([14, 165, 233], [245, 158, 11], t / 0.5);
+    }
+    // Amber (#f59e0b) -> Crimson (#dc2626) hotspot
+    return lerpRGB([245, 158, 11], [220, 38, 38], (t - 0.5) / 0.5);
   }
 
   function lerpRGB(a, b, t) {
@@ -109,10 +126,13 @@
     var state = {
       graph: null,
       dersByBus: {},
+      housesByBus: {},
+      maxBusDERKW: 20,
       nodes: [],
       nodeByKey: {},
       edges: [],
       filterMode: "all", // "all", "primary", "secondary"
+      colorMode: opts.initialColorMode || "der_density", // "der_density" | "voltage"
       showDERs: true,
       selectedBusKey: null,
       hoverNode: null,
@@ -136,14 +156,25 @@
       render();
     }
 
-    function setData(graph, dersMap) {
+    function setData(graph, dersMap, housesMap) {
       state.graph = graph;
       state.dersByBus = {};
-      Object.keys(dersMap || {}).forEach(function (derId) {
+      state.housesByBus = {};
+      state.maxBusDERKW = 15;
+
+      Object.keys(dersMap || {}).sort().forEach(function (derId) {
         var d = dersMap[derId];
         var bKey = String(d.bus || "").split(".")[0].toLowerCase();
         if (!state.dersByBus[bKey]) state.dersByBus[bKey] = [];
         state.dersByBus[bKey].push({ id: derId, spec: d });
+      });
+
+      Object.keys(housesMap || {}).sort().forEach(function (houseId) {
+        var h = housesMap[houseId];
+        var bKey = String((h && h.bus) || "").split(".")[0].toLowerCase();
+        if (!bKey) return;
+        if (!state.housesByBus[bKey]) state.housesByBus[bKey] = [];
+        state.housesByBus[bKey].push({ id: houseId, spec: h });
       });
 
       var buses = (graph && graph.buses) || [];
@@ -156,6 +187,19 @@
         var key = b.id.toLowerCase();
         var wx = b.has_coord && b.x !== null ? b.x : (fallback[key] ? fallback[key].x : 0);
         var wy = b.has_coord && b.y !== null ? -b.y : (fallback[key] ? fallback[key].y : 0);
+        var busDERs = state.dersByBus[key] || [];
+        var busHouses = state.housesByBus[key] || [];
+        var derCount = busDERs.length || b.der_count || 0;
+        var derKW = 0;
+        if (busDERs.length > 0) {
+          for (var k = 0; k < busDERs.length; k++) {
+            derKW += Number(busDERs[k].spec.rated_kw) || 0;
+          }
+        } else {
+          derKW = Number(b.der_kw) || 0;
+        }
+        if (derKW > state.maxBusDERKW) state.maxBusDERKW = derKW;
+
         var node = {
           key: key,
           id: b.id,
@@ -167,7 +211,11 @@
           is_secondary: !!b.is_secondary,
           pu: b.pu,
           has_coord: !!b.has_coord,
-          ders: state.dersByBus[key] || [],
+          lateral_id: b.lateral_id || "",
+          der_count: derCount,
+          der_kw: Math.round(derKW * 100) / 100,
+          ders: busDERs,
+          houses: busHouses,
         };
         state.nodes.push(node);
         state.nodeByKey[key] = node;
@@ -289,7 +337,7 @@
           ctx.setLineDash([4, 3]);
           ctx.lineWidth = 1.8;
         } else {
-          ctx.strokeStyle = "rgba(100, 116, 139, 0.48)";
+          ctx.strokeStyle = "rgba(100, 116, 139, 0.44)";
           ctx.setLineDash([]);
           ctx.lineWidth = 1.25;
         }
@@ -306,28 +354,43 @@
       for (var j = 0; j < state.nodes.length; j++) {
         var n = state.nodes[j];
         if (!isNodeVisible(n)) continue;
-        if (n.sx < -20 || n.sx > w + 20 || n.sy < -20 || n.sy > h + 20) continue;
+        if (n.sx < -24 || n.sx > w + 24 || n.sy < -24 || n.sy > h + 24) continue;
 
-        var r = n.is_secondary ? baseR * 0.88 : baseR * 1.08;
-        if (n.ders.length > 0 && state.showDERs) r += 2.2;
+        var hasDER = n.der_count > 0;
+        var r = n.is_secondary ? baseR * 0.9 : baseR * 1.08;
+        if (hasDER && state.showDERs) {
+          r += Math.min(4.5, 1.4 + n.der_count * 0.65);
+        }
         if (state.selectedBusKey === n.key || state.hoverNode === n) r += 2.5;
 
+        // Soft peer-effect hotspot halo in DER density mode
+        if (state.colorMode === "der_density" && state.showDERs && n.der_count >= 3) {
+          ctx.beginPath();
+          ctx.fillStyle = n.der_count >= 4 ? "rgba(220, 38, 38, 0.16)" : "rgba(245, 158, 11, 0.16)";
+          ctx.arc(n.sx, n.sy, r + 5.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
         ctx.beginPath();
-        ctx.fillStyle = puToColor(n.pu);
+        if (state.colorMode === "voltage") {
+          ctx.fillStyle = puToColor(n.pu);
+        } else {
+          ctx.fillStyle = densityToColor(n.der_count, n.der_kw, state.maxBusDERKW, n.is_secondary);
+        }
         ctx.arc(n.sx, n.sy, r, 0, Math.PI * 2);
         ctx.fill();
 
-        if (n.ders.length > 0 && state.showDERs) {
-          ctx.lineWidth = 2;
-          ctx.strokeStyle = "#0f172a";
-          ctx.stroke();
-        } else if (state.selectedBusKey === n.key) {
-          ctx.lineWidth = 2.2;
+        if (state.selectedBusKey === n.key) {
+          ctx.lineWidth = 2.6;
           ctx.strokeStyle = "#0284c7";
+          ctx.stroke();
+        } else if (hasDER && state.showDERs) {
+          ctx.lineWidth = 1.6;
+          ctx.strokeStyle = "#0f172a";
           ctx.stroke();
         }
 
-        if (!manyNodes || state.selectedBusKey === n.key || state.hoverNode === n || (state.showDERs && n.ders.length > 0)) {
+        if (!manyNodes || state.selectedBusKey === n.key || state.hoverNode === n) {
           ctx.fillStyle = "#0f172a";
           ctx.font = "600 11px -apple-system, BlinkMacSystemFont, sans-serif";
           ctx.fillText(n.id, n.sx + r + 4, n.sy + 3.5);
@@ -372,11 +435,12 @@
         if (hit) {
           var puStr = hit.pu !== null && hit.pu !== undefined ? hit.pu.toFixed(4) + " pu" : "unsolved";
           var tier = hit.is_secondary ? "Secondary" : "Primary";
+          var derInfo = hit.der_count ? (" · " + hit.der_count + " DER (" + hit.der_kw.toFixed(1) + " kW)") : " · 0 DERs";
+          var latInfo = hit.lateral_id ? (" · " + hit.lateral_id) : "";
           tooltip.style.display = "block";
-          tooltip.style.left = Math.min(rect.width - 190, mx + 12) + "px";
+          tooltip.style.left = Math.min(rect.width - 240, mx + 12) + "px";
           tooltip.style.top = Math.max(8, my - 34) + "px";
-          tooltip.textContent = hit.id + " · " + tier + " (" + hit.kv_base + " kV) · " + puStr +
-            (hit.ders.length ? " · " + hit.ders.length + " DER" : "");
+          tooltip.textContent = hit.id + " · " + tier + " (" + hit.kv_base + " kV)" + latInfo + derInfo + " · " + puStr;
         } else {
           tooltip.style.display = "none";
         }
@@ -421,6 +485,10 @@
       fitView: fitView,
       setFilterMode: function (mode) {
         state.filterMode = mode;
+        render();
+      },
+      setColorMode: function (mode) {
+        state.colorMode = mode === "voltage" ? "voltage" : "der_density";
         render();
       },
       setShowDERs: function (flag) {

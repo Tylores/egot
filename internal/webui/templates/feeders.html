@@ -1,8 +1,9 @@
 {{define "content"}}
+<script src="/ui/static/charts.js"></script>
 <header class="page-header">
   <div>
     <h1>Network &amp; Feeder Manager</h1>
-    <p class="page-subtitle">Inspect OpenDSS / SMART-DS circuit topology on Canvas, overlay solved per-unit voltages, and place DERs before running.</p>
+    <p class="page-subtitle">Inspect OpenDSS / SMART-DS circuit topology on Canvas, visualize DER density &amp; peer-effect lateral hotspots, overlay solved per-unit voltages, and debug individual buses.</p>
   </div>
   <div class="header-actions">
     <form method="get" action="/ui/feeders" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0;">
@@ -15,7 +16,7 @@
 
       <label for="select-overlay-run" style="font-size:12px;font-weight:600;color:var(--text-secondary);">Voltage Overlay</label>
       <select id="select-overlay-run" name="run" class="inline-select" onchange="this.form.submit()">
-        <option value="">None (Unsolved Topology)</option>
+        <option value="">None (DER Density Heatmap)</option>
         {{range .SavedRuns}}
           <option value="{{.RunID}}" {{if eq .RunID $.SelectedRunID}}selected{{end}}>{{.RunID}} ({{.Scenario}})</option>
         {{end}}
@@ -43,9 +44,9 @@
       <div class="kpi-sub">{{if .Graph}}{{.Graph.MissingCoordCount}} missing coords{{end}}</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">Mapped DERs</div>
-      <div class="kpi-value">{{len .DERViews}}</div>
-      <div class="kpi-sub mono">{{.TopologyPath}}</div>
+      <div class="kpi-label">Distributed Fleet</div>
+      <div class="kpi-value">{{len .DERViews}} DERs</div>
+      <div class="kpi-sub mono">{{len .TopologyDoc.Houses}} homes · {{.TopologyPath}}</div>
     </div>
   </div>
 
@@ -53,6 +54,12 @@
     <section class="panel" aria-label="Feeder topology canvas">
       <div class="canvas-toolbar">
         <div class="toolbar-group">
+          <label for="canvas-color-mode" style="font-size:12px;font-weight:600;color:var(--text-secondary);">Heatmap</label>
+          <select id="canvas-color-mode" class="inline-select">
+            <option value="der_density" {{if eq .SelectedRunID ""}}selected{{end}}>DER Density (Count / kW)</option>
+            <option value="voltage" {{if ne .SelectedRunID ""}}selected{{end}}>Solved Voltage (pu)</option>
+          </select>
+
           <label for="canvas-tier-filter" style="font-size:12px;font-weight:600;color:var(--text-secondary);">Bus Tier</label>
           <select id="canvas-tier-filter" class="inline-select">
             <option value="all">All Buses</option>
@@ -61,11 +68,11 @@
           </select>
           <label class="checkbox-row" style="font-size:12.5px;">
             <input type="checkbox" id="canvas-show-ders" checked>
-            <span>DER Markers</span>
+            <span>Hotspot Halos</span>
           </label>
         </div>
         <div class="toolbar-group">
-          <input type="text" id="canvas-bus-search" class="inline-input" placeholder="Find bus ID..." style="width:140px;">
+          <input type="text" id="canvas-bus-search" class="inline-input" placeholder="Find bus ID..." style="width:136px;">
           <button type="button" id="btn-canvas-find" class="btn btn-sm">Jump</button>
           <button type="button" id="btn-canvas-fit" class="btn btn-sm">Fit View</button>
         </div>
@@ -74,7 +81,13 @@
       <div class="canvas-stage">
         <canvas id="feeder-topology-canvas"></canvas>
         <div id="feeder-canvas-tooltip" class="canvas-tooltip"></div>
-        <div class="voltage-legend">
+
+        <div id="legend-der-density" class="voltage-legend" {{if ne .SelectedRunID ""}}style="display:none;"{{end}}>
+          <span>0 DERs</span>
+          <div class="legend-bar legend-bar-density"></div>
+          <span>Clustered Hotspot (kW)</span>
+        </div>
+        <div id="legend-voltage-pu" class="voltage-legend" {{if eq .SelectedRunID ""}}style="display:none;"{{end}}>
           <span>0.94 pu</span>
           <div class="legend-bar"></div>
           <span>1.00</span>
@@ -83,9 +96,9 @@
       </div>
     </section>
 
-    <aside class="panel" aria-label="Selected bus inspector and DER placement">
+    <aside class="panel" aria-label="Selected bus inspector and debug overrides">
       <div class="panel-header">
-        <h2 class="panel-title">Bus Inspector &amp; DER Placement</h2>
+        <h2 class="panel-title">Bus Inspector &amp; Debug Overrides</h2>
         {{if .IsRunning}}<span class="badge badge-warn">Locked During Run</span>{{end}}
       </div>
       <div class="panel-body">
@@ -94,7 +107,7 @@
         {{end}}
 
         <div id="bus-inspector-empty" class="notice" style="margin-bottom:12px;">
-          Click any bus node on the Canvas graph to inspect its base kV, solved voltage, and place or move a DER.
+          Click any bus on the Canvas graph to inspect its residential home(s), assigned DERs &amp; sampled ratings, trigger an Option B DHW profile preview, or apply a per-bus debug override.
         </div>
 
         <div id="bus-inspector-details" style="display:none;margin-bottom:14px;">
@@ -105,65 +118,98 @@
             </div>
             <div>
               <div class="kpi-label">Nominal Voltage</div>
-              <div id="insp-bus-kv" class="mono" style="font-size:14px;font-weight:600;">—</div>
+              <div id="insp-bus-kv" class="mono" style="font-size:13.5px;font-weight:600;">—</div>
             </div>
             <div>
-              <div class="kpi-label">Solved Voltage</div>
-              <div id="insp-bus-pu" class="mono" style="font-size:14px;">—</div>
+              <div class="kpi-label">Lateral / Cluster</div>
+              <div id="insp-bus-lateral" class="mono" style="font-size:13px;">—</div>
             </div>
             <div>
-              <div class="kpi-label">Attached DERs</div>
-              <div id="insp-bus-ders" class="mono" style="font-size:13px;">0</div>
+              <div class="kpi-label">DER Density / Voltage</div>
+              <div id="insp-bus-summary" class="mono" style="font-size:13px;">—</div>
             </div>
           </div>
+
           <div id="insp-primary-warning" class="notice notice-warn" style="display:none;margin-bottom:10px;">
             Primary bus (&gt; 0.65 kV) selected. Default DER voltage remains <code>0.24 kV</code> (secondary); attach a service transformer or explicitly override <code>kV</code> below if connecting directly to primary.
           </div>
+
+          <!-- Home(s) attached to this bus + Option B DHW Preview Trigger -->
+          <div style="margin-bottom:10px;">
+            <div class="kpi-label" style="margin-bottom:5px;">Home(s) on Bus (Option B DHW)</div>
+            <div id="insp-bus-homes-list" style="display:flex;flex-direction:column;gap:6px;"></div>
+          </div>
+
+          <!-- Assigned DERs & Sampled Ratings with inline Edit / Remove -->
+          <div style="margin-bottom:12px;">
+            <div class="kpi-label" style="margin-bottom:5px;">Assigned DERs &amp; Sampled Ratings</div>
+            <div id="insp-bus-ders-list" style="display:flex;flex-direction:column;gap:6px;max-height:190px;overflow-y:auto;"></div>
+          </div>
         </div>
 
-        <form method="post" action="/ui/api/ders/upsert" id="form-canvas-place-der">
-          <input type="hidden" name="topology" value="{{.TopologyPath}}">
-          <input type="hidden" name="redirect" value="/ui/feeders?dss={{.SelectedDSS}}&run={{.SelectedRunID}}">
-          <div class="form-grid" style="grid-template-columns:1fr 1fr;">
-            <div class="field">
-              <label for="place-der-id">DER ID (New or Existing)</label>
-              <input type="text" id="place-der-id" name="der_id" value="{{.SuggestedNextDERID}}" required {{if .IsRunning}}disabled{{end}}>
-            </div>
-            <div class="field">
-              <label for="place-der-bus">Target Bus</label>
-              <input type="text" id="place-der-bus" name="bus" placeholder="Click bus on canvas" required {{if .IsRunning}}disabled{{end}}>
-            </div>
-            <div class="field">
-              <label for="place-der-kv">Base kV</label>
-              <input type="number" step="0.001" id="place-der-kv" name="kv" value="0.24" required {{if .IsRunning}}disabled{{end}}>
-            </div>
-            <div class="field">
-              <label for="place-der-type">DER Type</label>
-              <select id="place-der-type" name="der_type" {{if .IsRunning}}disabled{{end}}>
-                <option value="pv">PV Inverter</option>
-                <option value="battery">Battery Storage</option>
-                <option value="water_heater">Water Heater</option>
-                <option value="hvac">HVAC</option>
-                <option value="appliance">Smart Appliance</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="place-der-kw">Rated kW</label>
-              <input type="number" step="0.1" id="place-der-kw" name="rated_kw" value="10.0" required {{if .IsRunning}}disabled{{end}}>
-            </div>
-            <div class="field">
-              <label for="place-der-kvar">Rated kvar</label>
-              <input type="number" step="0.1" id="place-der-kvar" name="rated_kvar" value="5.0" required {{if .IsRunning}}disabled{{end}}>
-            </div>
+        <!-- Inline Bus Debug Override Form -->
+        <div style="border-top:1px solid var(--border-subtle);padding-top:12px;">
+          <div style="font-size:11.5px;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;color:var(--text-secondary);margin-bottom:8px;">
+            Inline Bus Debug Override
           </div>
-          <div style="margin-top:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <a href="/ui/ders?topology={{.TopologyPath}}" class="btn btn-sm">Full Fleet Editor</a>
-            <button type="submit" id="btn-place-der-submit" class="btn btn-primary" {{if .IsRunning}}disabled{{end}}>Save DER at Bus</button>
-          </div>
-        </form>
+          <form method="post" action="/ui/api/ders/upsert" id="form-canvas-place-der">
+            <input type="hidden" name="topology" value="{{.TopologyPath}}">
+            <input type="hidden" name="redirect" value="/ui/feeders?dss={{.SelectedDSS}}&run={{.SelectedRunID}}&topology={{.TopologyPath}}">
+            <input type="hidden" id="place-der-house" name="house_id" value="">
+            <div class="form-grid" style="grid-template-columns:1fr 1fr;gap:8px;">
+              <div class="field">
+                <label for="place-der-id">DER ID (New or Existing)</label>
+                <input type="text" id="place-der-id" name="der_id" value="{{.SuggestedNextDERID}}" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="place-der-bus">Target Bus</label>
+                <input type="text" id="place-der-bus" name="bus" placeholder="Click bus on canvas" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="place-der-type">DER Type</label>
+                <select id="place-der-type" name="der_type" {{if .IsRunning}}disabled{{end}}>
+                  <option value="pv">PV Inverter</option>
+                  <option value="battery">Battery Storage (BESS)</option>
+                  <option value="hvac">HVAC / Heat Pump</option>
+                  <option value="ev">EV L2 Charger</option>
+                  <option value="water_heater">Water Heater</option>
+                  <option value="appliance">Smart Appliance</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="place-der-kv">Base kV</label>
+                <input type="number" step="0.001" id="place-der-kv" name="kv" value="0.24" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="place-der-kw">Rated kW</label>
+                <input type="number" step="0.05" id="place-der-kw" name="rated_kw" value="7.2" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="place-der-kvar">Rated kvar</label>
+                <input type="number" step="0.05" id="place-der-kvar" name="rated_kvar" value="3.2" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+            </div>
+            <div style="margin-top:12px;display:flex;justify-content:space-between;align-items:center;gap:8px;">
+              <a href="/ui/ders?dss={{.SelectedDSS}}&topology={{.TopologyPath}}" class="btn btn-sm">Fleet Studio</a>
+              <button type="submit" id="btn-place-der-submit" class="btn btn-primary btn-sm" {{if .IsRunning}}disabled{{end}}>Save Debug Override</button>
+            </div>
+          </form>
+        </div>
       </div>
     </aside>
   </div>
+
+  <!-- Inline Option B DHW Profile Preview Panel (populated when clicking Preview DHW on any bus) -->
+  <section class="panel" id="feeder-bus-dhw-section" style="display:none;" aria-label="Selected bus Option B DHW profile preview">
+    <div class="panel-header">
+      <div>
+        <h2 class="panel-title" id="feeder-bus-dhw-title">Bus Option B DHW Profile Preview</h2>
+        <div style="font-size:12px;color:var(--text-secondary);">24-hour (5-minute) Original vs. Disaggregated Base Load preview from <code>dhw-event-gen</code>.</div>
+      </div>
+      <button type="button" class="btn btn-sm" onclick="document.getElementById('feeder-bus-dhw-section').style.display='none';">Close Preview</button>
+    </div>
+    <div class="panel-body" id="feeder-bus-dhw-preview"></div>
+  </section>
 
   <section class="panel" aria-label="OEDI SMART-DS S3 Feeder Browser">
     <div class="panel-header">
@@ -199,32 +245,174 @@
   (function () {
     var graphData = {{toJSON .Graph}};
     var dersMap = {{toJSON .TopologyDoc.DERs}};
+    var housesMap = {{toJSON .TopologyDoc.Houses}};
+    var activeTopology = {{toJSON .TopologyPath}};
+    var activeDSS = {{toJSON .SelectedDSS}};
+    var activeRunID = {{toJSON .SelectedRunID}};
+    var isRunning = {{toJSON .IsRunning}};
+    var suggestedNextDERID = {{toJSON .SuggestedNextDERID}};
+
+    function escapeHtml(s) {
+      return String(s || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    window.previewBusHouseDHW = function (houseId) {
+      var section = document.getElementById("feeder-bus-dhw-section");
+      var box = document.getElementById("feeder-bus-dhw-preview");
+      var title = document.getElementById("feeder-bus-dhw-title");
+      section.style.display = "block";
+      title.textContent = "Option B DHW Profile Preview — " + houseId;
+      box.innerHTML = '<div class="notice">Running <code>dhw-event-gen</code> Option B disaggregation preview for <code>' + escapeHtml(houseId) + '</code>...</div>';
+      section.scrollIntoView({ behavior: "smooth", block: "nearest" });
+
+      var body = new URLSearchParams({
+        dss: activeDSS,
+        topology: activeTopology,
+        house_id: houseId,
+        step_seconds: "300",
+        steps: "288"
+      });
+      fetch("/ui/partials/ders/profile-preview", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          "HX-Request": "true"
+        },
+        body: body.toString()
+      })
+        .then(function (r) { return r.text(); })
+        .then(function (html) {
+          box.innerHTML = html;
+          // Execute inline chart script tags returned in the preview partial
+          box.querySelectorAll("script").forEach(function (oldScript) {
+            var s = document.createElement("script");
+            s.textContent = oldScript.textContent;
+            oldScript.parentNode.replaceChild(s, oldScript);
+          });
+        })
+        .catch(function (err) {
+          box.innerHTML = '<div class="notice notice-warn">Preview failed: ' + escapeHtml(err) + '</div>';
+        });
+    };
+
+    window.editBusDEROverride = function (derObj) {
+      if (!derObj || isRunning) return;
+      var sp = derObj.spec || {};
+      document.getElementById("place-der-id").value = derObj.id || suggestedNextDERID;
+      document.getElementById("place-der-bus").value = sp.bus || "";
+      document.getElementById("place-der-house").value = sp.house_id || "";
+      document.getElementById("place-der-kv").value = sp.kv || 0.24;
+      document.getElementById("place-der-kw").value = sp.rated_kw || 5.0;
+      document.getElementById("place-der-kvar").value = sp.rated_kvar || 0.0;
+      var sel = document.getElementById("place-der-type");
+      if (sel && sp.der_type) sel.value = sp.der_type;
+    };
+
+    var initialMode = activeRunID ? "voltage" : "der_density";
     var viewer = window.EGoTFeederCanvas.init({
       canvasId: "feeder-topology-canvas",
       tooltipId: "feeder-canvas-tooltip",
+      initialColorMode: initialMode,
       onSelectBus: function (node) {
         document.getElementById("bus-inspector-empty").style.display = "none";
         document.getElementById("bus-inspector-details").style.display = "block";
         document.getElementById("insp-bus-id").textContent = node.id;
         document.getElementById("insp-bus-kv").textContent = node.kv_base + " kV (" + (node.is_secondary ? "Secondary" : "Primary") + ")";
-        document.getElementById("insp-bus-pu").textContent = (node.pu !== null && node.pu !== undefined) ? node.pu.toFixed(5) + " pu" : "Unsolved";
-        var derLabels = node.ders.map(function (d) { return d.id; });
-        document.getElementById("insp-bus-ders").textContent = derLabels.length ? derLabels.join(", ") : "None";
+        document.getElementById("insp-bus-lateral").textContent = node.lateral_id || "—";
+        var puStr = (node.pu !== null && node.pu !== undefined) ? node.pu.toFixed(4) + " pu" : "unsolved";
+        document.getElementById("insp-bus-summary").textContent = node.der_count + " DERs (" + node.der_kw.toFixed(1) + " kW) · " + puStr;
         document.getElementById("insp-primary-warning").style.display = (!node.is_secondary && node.kv_base > 0.65) ? "block" : "none";
+
+        // Render Home(s) on this bus
+        var homesEl = document.getElementById("insp-bus-homes-list");
+        var homes = node.houses || [];
+        if (homes.length === 0) {
+          homesEl.innerHTML = '<div style="font-size:12px;color:var(--text-muted);">No explicit HouseSpec mapped on this bus yet.</div>';
+        } else {
+          homesEl.innerHTML = homes.map(function (h) {
+            var dhw = (h.spec && h.spec.dhw_profile) || {};
+            var seed = dhw.seed !== undefined ? dhw.seed : 42;
+            var dhwBadge = dhw.enabled ? '<span class="badge badge-ok">dhw-event-gen · seed ' + escapeHtml(seed) + '</span>' : '<span class="badge">DHW off</span>';
+            var studioUrl = "/ui/ders?topology=" + encodeURIComponent(activeTopology) + "&dss=" + encodeURIComponent(activeDSS) + "&house=" + encodeURIComponent(h.id);
+            return (
+              '<div class="bus-home-card">' +
+                '<div>' +
+                  '<div class="mono" style="font-weight:700;">' + escapeHtml(h.id) + '</div>' +
+                  '<div style="margin-top:2px;">' + dhwBadge + '</div>' +
+                '</div>' +
+                '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
+                  '<button type="button" class="btn btn-sm btn-primary" onclick="previewBusHouseDHW(\'' + escapeHtml(h.id) + '\')">Preview DHW</button>' +
+                  '<a href="' + studioUrl + '" class="btn btn-sm">Studio</a>' +
+                '</div>' +
+              '</div>'
+            );
+          }).join("");
+        }
+
+        // Render Assigned DERs & Sampled Ratings with inline Edit + Remove
+        var dersEl = document.getElementById("insp-bus-ders-list");
+        var busDERs = node.ders || [];
+        var redirUrl = "/ui/feeders?dss=" + encodeURIComponent(activeDSS) + "&run=" + encodeURIComponent(activeRunID) + "&topology=" + encodeURIComponent(activeTopology);
+        if (busDERs.length === 0) {
+          dersEl.innerHTML = '<div style="font-size:12px;color:var(--text-muted);">No DERs assigned to this bus. Use the override form below to add one.</div>';
+        } else {
+          dersEl.innerHTML = busDERs.map(function (d, idx) {
+            var sp = d.spec || {};
+            var capStr = sp.capacity_kwh ? (" · " + Number(sp.capacity_kwh).toFixed(1) + " kWh") : "";
+            var disabledAttr = isRunning ? "disabled" : "";
+            return (
+              '<div class="bus-der-card">' +
+                '<div>' +
+                  '<div class="mono" style="font-weight:600;">' + escapeHtml(d.id) + '</div>' +
+                  '<div><span class="badge badge-accent">' + escapeHtml(sp.der_type || "generic") + '</span> <span class="mono">' + Number(sp.rated_kw || 0).toFixed(2) + ' kW' + capStr + '</span></div>' +
+                '</div>' +
+                '<div style="display:flex;gap:4px;">' +
+                  '<button type="button" class="btn btn-sm" ' + disabledAttr + ' data-bus-der-idx="' + idx + '">Edit</button>' +
+                  '<form method="post" action="/ui/api/ders/delete" style="display:inline;margin:0;">' +
+                    '<input type="hidden" name="topology" value="' + escapeHtml(activeTopology) + '">' +
+                    '<input type="hidden" name="der_id" value="' + escapeHtml(d.id) + '">' +
+                    '<input type="hidden" name="redirect" value="' + escapeHtml(redirUrl) + '">' +
+                    '<button type="submit" class="btn btn-sm" ' + disabledAttr + '>Remove</button>' +
+                  '</form>' +
+                '</div>' +
+              '</div>'
+            );
+          }).join("");
+          dersEl.querySelectorAll("button[data-bus-der-idx]").forEach(function (btn) {
+            btn.addEventListener("click", function () {
+              var i = parseInt(btn.getAttribute("data-bus-der-idx"), 10);
+              if (!isNaN(i) && busDERs[i]) window.editBusDEROverride(busDERs[i]);
+            });
+          });
+        }
 
         var busInput = document.getElementById("place-der-bus");
         if (busInput && !busInput.disabled) {
           busInput.value = node.id;
         }
-        if (node.ders.length === 1) {
-          var existing = node.ders[0];
-          var idInput = document.getElementById("place-der-id");
-          if (idInput && !idInput.disabled) idInput.value = existing.id;
+        var houseInput = document.getElementById("place-der-house");
+        if (houseInput) {
+          houseInput.value = homes.length > 0 ? homes[0].id : ("house_" + node.id);
+        }
+        var idInput = document.getElementById("place-der-id");
+        if (idInput && !idInput.disabled) {
+          idInput.value = busDERs.length === 1 ? busDERs[0].id : ("der_" + node.id + "_override");
         }
       }
     });
+
     if (viewer && graphData) {
-      viewer.setData(graphData, dersMap);
+      viewer.setData(graphData, dersMap, housesMap);
+      document.getElementById("canvas-color-mode").addEventListener("change", function (e) {
+        var mode = e.target.value;
+        viewer.setColorMode(mode);
+        document.getElementById("legend-der-density").style.display = mode === "der_density" ? "flex" : "none";
+        document.getElementById("legend-voltage-pu").style.display = mode === "voltage" ? "flex" : "none";
+      });
       document.getElementById("canvas-tier-filter").addEventListener("change", function (e) {
         viewer.setFilterMode(e.target.value);
       });

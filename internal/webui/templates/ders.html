@@ -3,7 +3,7 @@
 <header class="page-header">
   <div>
     <h1>DER Fleet &amp; Schedules</h1>
-    <p class="page-subtitle">Configure per-DER bus placement, house-level NREL DHW schedules, Option B OpenDSS base-load disaggregation, Volt-Var curves, and mTLS LFDI/SFDI identities.</p>
+    <p class="page-subtitle">House-centric statistical DER fleet distributor across residential feeders, interactive cutaway profile studio, Option B NREL DHW schedules, and per-bus debug overrides.</p>
   </div>
   <div class="header-actions">
     <form method="get" action="/ui/ders" style="display:flex;gap:8px;align-items:center;margin:0;">
@@ -26,203 +26,331 @@
 <div class="page-body">
   {{if .IsRunning}}
   <div class="notice notice-warn">
-    A simulation run is currently executing. DER fleet editing and certificate regeneration are locked until the active run finishes (edit-before-run policy).
+    A simulation run is currently executing. DER fleet distribution, editing, and certificate regeneration are locked until the active run finishes (edit-before-run policy).
   </div>
   {{end}}
 
+  <!-- Top KPI Strip -->
   <div class="kpi-strip">
     <div class="kpi-card">
-      <div class="kpi-label">Configured DERs / Houses</div>
-      <div class="kpi-value">{{len .DERViews}} <span style="font-size:14px;font-weight:500;color:var(--text-muted);">/ {{len .HouseViews}} houses</span></div>
-      <div class="kpi-sub">Feeder: {{.TopologyDoc.Feeder}}</div>
+      <div class="kpi-label">Feeder Homes</div>
+      <div class="kpi-value">{{.FleetSummary.FeederHomes}}</div>
+      <div class="kpi-sub">100% run <code>dhw-event-gen</code> ({{.FleetSummary.DHWHomes}} Option B)</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">Fleet Nameplate Capacity</div>
-      <div class="kpi-value">{{fmtFloat .TotalRatedKW 1}} kW</div>
-      <div class="kpi-sub">Reactive: {{fmtFloat .TotalRatedKVar 1}} kvar</div>
+      <div class="kpi-label">Distributed DERs</div>
+      <div class="kpi-value">{{.FleetSummary.DistributedDERs}}</div>
+      <div class="kpi-sub">
+        {{if eq .FleetSummary.SpatialMode "clustered"}}Clustered (Peer α={{fmtFloat .FleetSummary.PeerAlpha 2}}){{else}}Uniform Random{{end}}
+        · {{.TopologyDoc.Feeder}}
+      </div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">Default Secondary Base</div>
-      <div class="kpi-value">{{fmtFloat .TopologyDoc.DefaultKV 2}} kV</div>
-      <div class="kpi-sub">Never silently overridden to 2.4 kV</div>
+      <div class="kpi-label">mTLS Clients</div>
+      <div class="kpi-value">{{.FleetSummary.MTLSClients}}</div>
+      <div class="kpi-sub">
+        {{if eq .FleetSummary.MTLSMode "hems_per_home"}}1 HEMS Gateway / Home{{else}}1 Client / Individual DER{{end}}
+        · {{.AuthorizedCount}} auth
+      </div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">Authorized mTLS Identities</div>
-      <div class="kpi-value">{{.AuthorizedCount}} / {{len .DERViews}}</div>
-      <div class="kpi-sub">IEEE 2030.5 §6.3.3 12-digit SFDI</div>
+      <div class="kpi-label">Fleet Rated Capacity</div>
+      <div class="kpi-value">{{fmtFloat .FleetSummary.TotalRatedKW 1}} kW</div>
+      <div class="kpi-sub">{{.FleetSummary.BESSPairedPV}} / {{.FleetSummary.BESSCount}} BESS paired w/ PV · {{fmtFloat .FleetSummary.TotalBESSKWh 0}} kWh</div>
     </div>
   </div>
 
-  <div class="split-2">
-    <section class="panel" aria-label="DER fleet inventory">
-      <div class="panel-header">
-        <h2 class="panel-title">Active DER Topology ({{.TopologyPath}})</h2>
+  <!-- Residential Home DER Profile & Feeder Distribution Studio -->
+  <section class="panel" aria-label="Residential Home DER Profile and Feeder Distribution Studio">
+    <div class="panel-header">
+      <div>
+        <h2 class="panel-title">Residential Home DER Profile &amp; Feeder Distribution</h2>
+        <div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">
+          Click any device zone in the cutaway home to set fleet penetration &amp; rating distribution, then populate every residential bus statistically.
+        </div>
       </div>
-      <div class="table-wrap">
-        <table class="data-table" id="ders-fleet-table">
-          <thead>
-            <tr>
-              <th>DER ID</th>
-              <th>Bus / House</th>
-              <th class="right">kV / Ph</th>
-              <th>Type / Role</th>
-              <th class="right">Rated P / Q</th>
-              <th>Schedule / Volt-Var</th>
-              <th>mTLS Identity (SFDI / LFDI)</th>
-              <th class="right">Actions</th>
-            </tr>
-          </thead>
-          <tbody>
-            {{if .DERViews}}
-              {{range .DERViews}}
-              <tr>
-                <td class="mono" style="font-weight:600;">{{.ID}}</td>
-                <td class="mono">
-                  <div>{{.Spec.Bus}}</div>
-                  <div style="font-size:11px;color:var(--text-secondary);">house: {{.EffectiveHouseID}}</div>
-                </td>
-                <td class="right mono">{{fmtFloat .Spec.KV 2}} kV · {{.Spec.Phases}}φ</td>
-                <td>
-                  <span class="badge badge-accent">{{if .Spec.DERType}}{{.Spec.DERType}}{{else}}generic{{end}}</span>
-                  {{if .Spec.ApplianceRole}}<span class="badge">{{.Spec.ApplianceRole}}</span>{{end}}
-                </td>
-                <td class="right mono">{{fmtFloat .Spec.RatedKW 1}} kW / {{fmtFloat .Spec.RatedKVar 1}} kvar</td>
-                <td style="font-size:12px;">
-                  {{if .Spec.Schedule}}<span class="badge badge-ok">{{len .Spec.Schedule}} win</span>{{else}}<span class="badge">scenario default</span>{{end}}
-                  {{if .Spec.VoltVarCurve}}<span class="badge badge-accent">custom VV</span>{{end}}
-                </td>
-                <td class="mono" style="font-size:11.5px;" title="LFDI: {{.Spec.LFDI}} | Cert: {{.Spec.Cert}}">
-                  <div>{{.Spec.SFDI}} · {{shortHex .Spec.LFDI 10}}</div>
-                  <div style="margin-top:2px;">
-                    {{if .Authorized}}<span class="badge badge-ok">Authorized</span>{{else}}<span class="badge badge-warn">Not in Registry</span>{{end}}
-                    {{if not .CertExists}}<span class="badge badge-danger">Missing .crt</span>{{end}}
-                  </div>
-                </td>
-                <td class="right" style="white-space:nowrap;">
-                  <button type="button" class="btn btn-sm"
-                          onclick='populateDERForm({{toJSON .}})'
-                          {{if $.IsRunning}}disabled{{end}}>Edit</button>
-                  <form method="post" action="/ui/api/ders/delete" style="display:inline;margin:0;">
-                    <input type="hidden" name="topology" value="{{$.TopologyPath}}">
-                    <input type="hidden" name="der_id" value="{{.ID}}">
-                    <button type="submit" class="btn btn-sm" {{if $.IsRunning}}disabled{{end}}>Remove</button>
-                  </form>
-                </td>
-              </tr>
-              {{end}}
-            {{else}}
-              <tr>
-                <td colspan="8" style="text-align:center;padding:24px;color:var(--text-muted);">
-                  No DERs in this topology file. Add a DER using the editor on the right.
-                </td>
-              </tr>
-            {{end}}
-          </tbody>
-        </table>
+      <div class="preset-bar" role="group" aria-label="Literature adoption presets">
+        <span style="font-size:11.5px;font-weight:600;color:var(--text-muted);margin-right:2px;">Adoption Horizon:</span>
+        <button type="button" class="preset-btn" data-preset="recs_baseline" onclick="applyStudioPreset('recs_baseline')">Current / RECS Baseline</button>
+        <button type="button" class="preset-btn" data-preset="mid_2030" onclick="applyStudioPreset('mid_2030')">2030 Mid-Electrification</button>
+        <button type="button" class="preset-btn" data-preset="high_2040" onclick="applyStudioPreset('high_2040')">2040 High-DER</button>
       </div>
-    </section>
+    </div>
 
-    <aside class="panel" aria-label="Add or edit DER specification">
-      <div class="panel-header">
-        <h2 class="panel-title" id="der-editor-heading">Add / Edit DER</h2>
-        <button type="button" id="btn-reset-der-form" class="btn btn-sm" onclick="resetDERForm()">New DER</button>
-      </div>
-      <div class="panel-body">
-        <form method="post" action="/ui/api/ders/upsert" id="form-der-editor">
-          <input type="hidden" name="topology" value="{{.TopologyPath}}">
-          <input type="hidden" name="redirect" value="/ui/ders?topology={{.TopologyPath}}">
+    <div class="panel-body">
+      <div class="studio-grid">
+        <!-- Left Column: 16:9 Interactive Cutaway Stage + 6-Chip Quick Bar -->
+        <div>
+          <div class="house-stage" id="house-cutaway-stage">
+            <img src="/ui/static/house_schematic.jpg"
+                 alt="Residential Home DER Cutaway Schematic"
+                 class="house-stage-img"
+                 onerror="this.style.display='none';document.getElementById('house-fallback-svg').style.display='block';">
 
-          <div class="form-grid" style="grid-template-columns:1fr 1fr;">
-            <div class="field">
-              <label for="edit-der-id">DER ID</label>
-              <input type="text" id="edit-der-id" name="der_id" value="{{.SuggestedNextDERID}}" required {{if .IsRunning}}disabled{{end}}>
+            <!-- Clean Architectural Inline SVG Fallback if house_schematic.jpg fails to load -->
+            <svg id="house-fallback-svg" class="house-stage-fallback" viewBox="0 0 1344 756" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+              <rect width="1344" height="756" fill="#f8fafc"/>
+              <polygon points="340,295 510,128 1005,128 1110,295" fill="#ffffff" stroke="#334155" stroke-width="4"/>
+              <polygon points="552,145 998,145 1076,274 644,274" fill="#fef3c7" stroke="#b45309" stroke-width="3"/>
+              <rect x="242" y="468" width="324" height="192" fill="#e2e8f0" stroke="#334155" stroke-width="4"/>
+              <rect x="638" y="308" width="460" height="352" fill="#ffffff" stroke="#334155" stroke-width="4"/>
+              <rect x="650" y="319" width="191" height="145" fill="#dcfce7" stroke="#64748b" stroke-width="2"/>
+              <rect x="852" y="319" width="234" height="145" fill="#e0f2fe" stroke="#64748b" stroke-width="2"/>
+              <rect x="650" y="480" width="142" height="159" fill="#ffedd5" stroke="#64748b" stroke-width="2"/>
+              <rect x="805" y="480" width="281" height="159" fill="#fee2e2" stroke="#64748b" stroke-width="2"/>
+              <rect x="572" y="376" width="34" height="52" rx="6" fill="#e2e8f0" stroke="#0f172a" stroke-width="3"/>
+              <line x1="120" y1="660" x2="1220" y2="660" stroke="#334155" stroke-width="4"/>
+            </svg>
+
+            <!-- Aligned Interactive 1344x756 Overlay -->
+            <svg class="house-stage-svg" viewBox="0 0 1344 756" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Interactive Residential DER Zones">
+              <!-- 1. Rooftop PV -->
+              <g class="der-zone" data-zone="pv" tabindex="0" role="button" aria-label="Configure Rooftop PV" onclick="selectStudioDevice('pv')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectStudioDevice('pv');}">
+                <polygon class="zone-shape" points="552,145 998,145 1076,274 644,274"/>
+                <g transform="translate(722,92)">
+                  <rect class="der-pill-bg" x="0" y="0" width="176" height="38" rx="19"/>
+                  <text class="der-pill-label" x="16" y="25">Rooftop PV</text>
+                  <text class="der-pill-pct" id="pill-pct-pv" x="160" y="25" text-anchor="end">20%</text>
+                </g>
+              </g>
+
+              <!-- 2. BESS -->
+              <g class="der-zone" data-zone="bess" tabindex="0" role="button" aria-label="Configure Battery Storage" onclick="selectStudioDevice('bess')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectStudioDevice('bess');}">
+                <rect class="zone-shape" x="650" y="319" width="191" height="145" rx="6"/>
+                <g transform="translate(676,328)">
+                  <rect class="der-pill-bg" x="0" y="0" width="138" height="36" rx="18"/>
+                  <text class="der-pill-label" x="14" y="24">BESS</text>
+                  <text class="der-pill-pct" id="pill-pct-bess" x="124" y="24" text-anchor="end">10%</text>
+                </g>
+              </g>
+
+              <!-- 3. HVAC / Heat Pump -->
+              <g class="der-zone" data-zone="hvac" tabindex="0" role="button" aria-label="Configure HVAC / Heat Pump" onclick="selectStudioDevice('hvac')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectStudioDevice('hvac');}">
+                <rect class="zone-shape" x="852" y="319" width="234" height="145" rx="6"/>
+                <g transform="translate(862,328)">
+                  <rect class="der-pill-bg" x="0" y="0" width="144" height="36" rx="18"/>
+                  <text class="der-pill-label" x="14" y="24">HVAC</text>
+                  <text class="der-pill-pct" id="pill-pct-hvac" x="130" y="24" text-anchor="end">80%</text>
+                </g>
+              </g>
+
+              <!-- 4. EV L2 Charger -->
+              <g class="der-zone" data-zone="ev" tabindex="0" role="button" aria-label="Configure EV Level 2 Charger" onclick="selectStudioDevice('ev')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectStudioDevice('ev');}">
+                <rect class="zone-shape" x="257" y="481" width="297" height="169" rx="6"/>
+                <g transform="translate(332,492)">
+                  <rect class="der-pill-bg" x="0" y="0" width="148" height="36" rx="18"/>
+                  <text class="der-pill-label" x="14" y="24">EV L2</text>
+                  <text class="der-pill-pct" id="pill-pct-ev" x="134" y="24" text-anchor="end">25%</text>
+                </g>
+              </g>
+
+              <!-- 5. Water Heater (ETP + DHW) -->
+              <g class="der-zone" data-zone="wh" tabindex="0" role="button" aria-label="Configure Water Heater" onclick="selectStudioDevice('wh')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectStudioDevice('wh');}">
+                <rect class="zone-shape" x="650" y="480" width="142" height="159" rx="6"/>
+                <g transform="translate(654,488)">
+                  <rect class="der-pill-bg" x="0" y="0" width="132" height="36" rx="18"/>
+                  <text class="der-pill-label" x="12" y="24">WH</text>
+                  <text class="der-pill-pct" id="pill-pct-wh" x="120" y="24" text-anchor="end">60%</text>
+                </g>
+              </g>
+
+              <!-- 6. Smart Appliances (CW -> Dryer, DW) -->
+              <g class="der-zone" data-zone="appliances" tabindex="0" role="button" aria-label="Configure Smart Appliances" onclick="selectStudioDevice('appliances')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();selectStudioDevice('appliances');}">
+                <rect class="zone-shape" x="805" y="480" width="281" height="159" rx="6"/>
+                <g transform="translate(818,488)">
+                  <rect class="der-pill-bg" x="0" y="0" width="186" height="36" rx="18"/>
+                  <text class="der-pill-label" x="14" y="24">Appliances</text>
+                  <text class="der-pill-pct" id="pill-pct-appliances" x="172" y="24" text-anchor="end">45%</text>
+                </g>
+              </g>
+
+              <!-- Non-Interactive Central ESI 2030.5 Gateway Tag -->
+              <g class="esi-gateway-tag" transform="translate(502,326)">
+                <rect x="0" y="0" width="132" height="32" rx="6" fill="#0f172a" stroke="#38bdf8" stroke-width="2"/>
+                <circle cx="15" cy="16" r="4.5" fill="#38bdf8"/>
+                <text x="27" y="21" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, sans-serif" font-size="14" font-weight="700">ESI 2030.5</text>
+              </g>
+            </svg>
+          </div>
+
+          <!-- Compact 6-Chip Quick Selector Bar synced 1:1 with SVG zones -->
+          <div class="device-chip-bar" role="tablist" aria-label="Quick DER category selector">
+            <button type="button" class="device-chip" data-chip="pv" onclick="selectStudioDevice('pv')">
+              <span class="device-chip-name">Rooftop PV</span>
+              <span class="device-chip-val" id="chip-pct-pv">20%</span>
+              <span class="device-chip-sub" id="chip-kw-pv">7.2 kW</span>
+            </button>
+            <button type="button" class="device-chip" data-chip="bess" onclick="selectStudioDevice('bess')">
+              <span class="device-chip-name">BESS</span>
+              <span class="device-chip-val" id="chip-pct-bess">10%</span>
+              <span class="device-chip-sub" id="chip-kw-bess">5.0 kW · 13.5 kWh</span>
+            </button>
+            <button type="button" class="device-chip" data-chip="hvac" onclick="selectStudioDevice('hvac')">
+              <span class="device-chip-name">HVAC / HP</span>
+              <span class="device-chip-val" id="chip-pct-hvac">80%</span>
+              <span class="device-chip-sub" id="chip-kw-hvac">3.5 kW</span>
+            </button>
+            <button type="button" class="device-chip" data-chip="ev" onclick="selectStudioDevice('ev')">
+              <span class="device-chip-name">EV L2 Charger</span>
+              <span class="device-chip-val" id="chip-pct-ev">25%</span>
+              <span class="device-chip-sub" id="chip-kw-ev">7.2 kW</span>
+            </button>
+            <button type="button" class="device-chip" data-chip="wh" onclick="selectStudioDevice('wh')">
+              <span class="device-chip-name">Water Heater</span>
+              <span class="device-chip-val" id="chip-pct-wh">60%</span>
+              <span class="device-chip-sub" id="chip-kw-wh">4.5 kW</span>
+            </button>
+            <button type="button" class="device-chip" data-chip="appliances" onclick="selectStudioDevice('appliances')">
+              <span class="device-chip-name">Appliances</span>
+              <span class="device-chip-val" id="chip-pct-appliances">45%</span>
+              <span class="device-chip-sub" id="chip-kw-appliances">3.0 kW</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Right Column: Selected Device Inspector + Feeder Distribution & Realism -->
+        <aside style="border:1px solid var(--border-subtle);border-radius:var(--radius-md);padding:16px;background:hsl(210,22%,99%);">
+          <!-- Selected Device Inspector -->
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+            <div>
+              <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:var(--accent);">Selected Device Inspector</div>
+              <h3 id="insp-dev-title" style="margin:2px 0 0;font-size:16px;font-weight:700;">Rooftop PV</h3>
             </div>
-            <div class="field">
-              <label for="edit-der-bus">OpenDSS Bus</label>
-              <input type="text" id="edit-der-bus" name="bus" value="671" required {{if .IsRunning}}disabled{{end}}>
+            <span id="insp-dev-badge" class="badge badge-accent">LBNL 2025</span>
+          </div>
+          <p id="insp-dev-desc" style="margin:0 0 12px;font-size:12px;color:var(--text-secondary);">
+            Solar PV inverter with IEEE 1547 Category B reactive headroom (0.44 pu kvar).
+          </p>
+
+          <div class="field" style="margin-bottom:12px;">
+            <label for="insp-pct-range">Fleet Adoption Penetration (%)</label>
+            <div class="slider-row">
+              <input type="range" id="insp-pct-range" min="0" max="100" step="1" value="20" {{if .IsRunning}}disabled{{end}}>
+              <input type="number" id="insp-pct-num" min="0" max="100" step="1" value="20" class="inline-input mono" style="width:74px;" {{if .IsRunning}}disabled{{end}}>
+              <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">%</span>
             </div>
-            <div class="field">
-              <label for="edit-der-house-id">House ID (DHW Group)</label>
-              <input type="text" id="edit-der-house-id" name="house_id" placeholder="Defaults to Bus (e.g. house_671)" {{if .IsRunning}}disabled{{end}}>
+          </div>
+
+          <div class="field" style="margin-bottom:10px;">
+            <label>Rating Mode</label>
+            <div class="seg-toggle" role="group" aria-label="Rating sampling mode">
+              <button type="button" class="seg-btn" id="btn-rating-avg" onclick="setDeviceRatingMode('average')" {{if .IsRunning}}disabled{{end}}>Average (Fixed)</button>
+              <button type="button" class="seg-btn active" id="btn-rating-dist" onclick="setDeviceRatingMode('distribution')" {{if .IsRunning}}disabled{{end}}>Distribution (Min–Max)</button>
             </div>
+          </div>
+
+          <div class="form-grid" style="grid-template-columns:1fr 1fr 1fr;gap:8px;">
             <div class="field">
-              <label for="edit-der-role">Appliance / Device Role</label>
-              <select id="edit-der-role" name="appliance_role" {{if .IsRunning}}disabled{{end}}>
-                <option value="">Auto from Category</option>
-                <option value="water_heater">water_heater (DHW Tank)</option>
-                <option value="cw">cw (Clothes Washer)</option>
-                <option value="dw">dw (Dishwasher)</option>
-                <option value="dryer">dryer (Clothes Dryer)</option>
-                <option value="pv">pv (Solar PV)</option>
-                <option value="battery">battery (Battery Storage)</option>
-                <option value="hvac">hvac (HVAC)</option>
+              <label for="insp-mean-kw">Mean kW</label>
+              <input type="number" step="0.05" min="0.1" id="insp-mean-kw" value="7.2" {{if .IsRunning}}disabled{{end}}>
+            </div>
+            <div class="field" id="wrap-min-kw">
+              <label for="insp-min-kw">Min kW</label>
+              <input type="number" step="0.05" min="0.1" id="insp-min-kw" value="4.0" {{if .IsRunning}}disabled{{end}}>
+            </div>
+            <div class="field" id="wrap-max-kw">
+              <label for="insp-max-kw">Max kW</label>
+              <input type="number" step="0.05" min="0.1" id="insp-max-kw" value="11.0" {{if .IsRunning}}disabled{{end}}>
+            </div>
+          </div>
+
+          <!-- BESS kWh Row (visible when BESS selected) -->
+          <div id="insp-bess-kwh-row" class="form-grid" style="grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:8px;display:none;">
+            <div class="field">
+              <label for="insp-mean-kwh">Mean kWh</label>
+              <input type="number" step="0.5" min="1" id="insp-mean-kwh" value="13.5" {{if .IsRunning}}disabled{{end}}>
+            </div>
+            <div class="field" id="wrap-min-kwh">
+              <label for="insp-min-kwh">Min kWh</label>
+              <input type="number" step="0.5" min="1" id="insp-min-kwh" value="10.0" {{if .IsRunning}}disabled{{end}}>
+            </div>
+            <div class="field" id="wrap-max-kwh">
+              <label for="insp-max-kwh">Max kWh</label>
+              <input type="number" step="0.5" min="1" id="insp-max-kwh" value="20.0" {{if .IsRunning}}disabled{{end}}>
+            </div>
+          </div>
+
+          <hr class="inspector-divider">
+
+          <!-- Feeder Distribution & Realism Form -->
+          <form method="post" action="/ui/api/ders/distribute" id="form-fleet-distribute" onsubmit="return serializeStudioBeforeSubmit();">
+            <input type="hidden" name="topology" value="{{.TopologyPath}}">
+            <input type="hidden" name="distribution_json" id="input-distribution-json" value="">
+            <input type="hidden" name="pair_bess_with_pv_present" value="1">
+
+            <div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:var(--text-secondary);margin-bottom:10px;">
+              Feeder Distribution &amp; Realism
+            </div>
+
+            <div class="field" style="margin-bottom:10px;">
+              <label for="dist-feeder-dss">Target Feeder Circuit (.dss)</label>
+              <select id="dist-feeder-dss" name="feeder_dss" {{if .IsRunning}}disabled{{end}}>
+                {{range .Feeders}}
+                  <option value="{{.RelPath}}" {{if eq .RelPath $.SelectedDSS}}selected{{end}}>{{.Name}} [{{.Source}}]</option>
+                {{end}}
               </select>
             </div>
-            <div class="field">
-              <label for="edit-der-kv">Base Voltage (kV)</label>
-              <input type="number" step="0.001" id="edit-der-kv" name="kv" value="{{fmtFloat .TopologyDoc.DefaultKV 2}}" required {{if .IsRunning}}disabled{{end}}>
-            </div>
-            <div class="field">
-              <label for="edit-der-phases">Phases</label>
-              <select id="edit-der-phases" name="phases" {{if .IsRunning}}disabled{{end}}>
-                <option value="1">1-Phase</option>
-                <option value="2">2-Phase (Split)</option>
-                <option value="3">3-Phase</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="edit-der-type">DER Category</label>
-              <select id="edit-der-type" name="der_type" {{if .IsRunning}}disabled{{end}}>
-                <option value="">Generic</option>
-                <option value="pv">PV Inverter</option>
-                <option value="battery">Battery Storage</option>
-                <option value="water_heater">Water Heater</option>
-                <option value="hvac">HVAC</option>
-                <option value="appliance">Smart Appliance</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="edit-der-cert">Client Cert Path</label>
-              <input type="text" id="edit-der-cert" name="cert" placeholder="Auto (ssl/client-XXXX.crt)" {{if .IsRunning}}disabled{{end}}>
-            </div>
-            <div class="field">
-              <label for="edit-der-kw">Rated Active (kW)</label>
-              <input type="number" step="0.1" id="edit-der-kw" name="rated_kw" value="10.0" required {{if .IsRunning}}disabled{{end}}>
-            </div>
-            <div class="field">
-              <label for="edit-der-kvar">Rated Reactive (kvar)</label>
-              <input type="number" step="0.1" id="edit-der-kvar" name="rated_kvar" value="5.0" required {{if .IsRunning}}disabled{{end}}>
-            </div>
-          </div>
 
-          <div class="field" style="margin-top:12px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <label for="edit-der-vv">Volt-Var Curve Override <code>[[v_pu, q_pu], ...]</code></label>
-              <button type="button" class="crumb-btn" style="font-size:11.5px;"
-                      onclick='document.getElementById("edit-der-vv").value="[[0.92, 0.44], [0.98, 0.0], [1.02, 0.0], [1.08, -0.44]]"'>IEEE 1547 Cat B</button>
+            <div class="field" style="margin-bottom:10px;">
+              <label>Spatial Placement</label>
+              <div class="seg-toggle" role="group" aria-label="Spatial placement mode">
+                <button type="button" class="seg-btn" id="btn-spatial-uniform" onclick="setSpatialMode('uniform')" {{if .IsRunning}}disabled{{end}}>Uniform Random</button>
+                <button type="button" class="seg-btn active" id="btn-spatial-clustered" onclick="setSpatialMode('clustered')" {{if .IsRunning}}disabled{{end}}>Clustered (Peer Effect)</button>
+              </div>
             </div>
-            <textarea id="edit-der-vv" name="volt_var_json" rows="2" placeholder="Leave empty for server /derp/1/dc CurveType=11 default" {{if .IsRunning}}disabled{{end}}></textarea>
-          </div>
 
-          <div class="field" style="margin-top:12px;">
-            <div style="display:flex;justify-content:space-between;align-items:center;">
-              <label for="edit-der-sched">FlowReservation Cycle Windows (JSON)</label>
-              <button type="button" class="crumb-btn" style="font-size:11.5px;"
-                      onclick='document.getElementById("edit-der-sched").value="[{\"start_step\": 0, \"end_step\": 6, \"kw\": 8.0}]"'>Insert Window</button>
+            <div class="field" id="wrap-peer-alpha" style="margin-bottom:10px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;">
+                <label for="dist-peer-alpha">Peer Effect Strength (α · Bollinger &amp; Gillingham 2012)</label>
+                <span class="mono" id="dist-peer-alpha-val" style="font-size:12px;font-weight:700;color:var(--accent);">0.70</span>
+              </div>
+              <div class="slider-row">
+                <input type="range" id="dist-peer-alpha" name="peer_alpha" min="0" max="1" step="0.05" value="{{fmtFloat .DistConfig.PeerAlpha 2}}" {{if .IsRunning}}disabled{{end}}>
+              </div>
             </div>
-            <textarea id="edit-der-sched" name="schedule_json" rows="2" placeholder='Optional e.g. [{"start_step":0,"end_step":6,"kw":8.0}]' {{if .IsRunning}}disabled{{end}}></textarea>
-          </div>
 
-          <div style="margin-top:14px;display:flex;justify-content:flex-end;">
-            <button type="submit" id="btn-save-der" class="btn btn-primary" {{if .IsRunning}}disabled{{end}}>Save DER Specification</button>
-          </div>
-        </form>
+            <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;">
+              <label class="checkbox-row" style="font-size:12.5px;">
+                <input type="checkbox" id="dist-pair-bess-pv" name="pair_bess_with_pv" {{if .DistConfig.PairBESSWithPV}}checked{{end}} {{if .IsRunning}}disabled{{end}}>
+                <span>Preferentially pair BESS with PV-adopting homes</span>
+              </label>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span class="badge badge-ok">100% dhw-event-gen</span>
+                <span style="font-size:11.5px;color:var(--text-secondary);">Option B disaggregated base load enforced on all homes</span>
+              </div>
+            </div>
+
+            <div class="field" style="margin-bottom:10px;">
+              <label>IEEE 2030.5 mTLS Granularity</label>
+              <div class="seg-toggle" role="group" aria-label="mTLS client granularity">
+                <button type="button" class="seg-btn" id="btn-mtls-hems" onclick="setMTLSMode('hems_per_home')" {{if .IsRunning}}disabled{{end}}>1 HEMS Gateway / Home</button>
+                <button type="button" class="seg-btn" id="btn-mtls-der" onclick="setMTLSMode('per_der')" {{if .IsRunning}}disabled{{end}}>1 Client / Individual DER</button>
+              </div>
+            </div>
+
+            <div class="form-grid" style="grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px;">
+              <div class="field">
+                <label for="dist-seed">RNG Seed (Reproducible)</label>
+                <input type="number" id="dist-seed" name="seed" value="{{.DistConfig.Seed}}" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="dist-climate">DHW Climate</label>
+                <input type="text" id="dist-climate" name="climate_location" list="climate-locations-list" value="{{.DistConfig.ClimateLocation}}" {{if .IsRunning}}disabled{{end}}>
+              </div>
+            </div>
+
+            <div style="display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap;">
+              <a href="/ui/feeders?dss={{.SelectedDSS}}&topology={{.TopologyPath}}" class="btn btn-sm">View Feeder Heatmap</a>
+              <button type="submit" id="btn-distribute-fleet" class="btn btn-primary" {{if .IsRunning}}disabled{{end}}>Distribute Across Feeder</button>
+            </div>
+          </form>
+        </aside>
       </div>
-    </aside>
-  </div>
+    </div>
+  </section>
 
   <!-- House DHW & Option B Load Disaggregation Preview -->
-  <section class="panel" style="margin-top:18px;" aria-label="House DHW and Load Disaggregation Preview">
+  <section class="panel" aria-label="House DHW and Load Disaggregation Preview">
     <div class="panel-header">
       <div>
         <h2 class="panel-title">House DHW &amp; Load Disaggregation Preview (Option B · Zero CSV Mutation)</h2>
@@ -230,12 +358,15 @@
           Couples <code>Tylores/dhw-event-gen</code> hot-water tank draws &amp; <code>cw</code>/<code>dw</code>/<code>dryer</code> start times per house, subtracting uncoordinated DHW/appliance kW from OpenDSS <code>Load.&lt;load_name&gt;</code> in memory.
         </div>
       </div>
-      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-        {{range .HouseViews}}
+      <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+        {{range .QuickHouseViews}}
           <button type="button" class="btn btn-sm {{if eq .ID $.SelectedHouse.ID}}btn-primary{{end}}"
                   onclick='populateHouseForm({{toJSON .}})'>
-            {{.ID}} ({{len .MemberDERs}} DER{{if ne (len .MemberDERs) 1}}s{{end}})
+            {{.ID}} ({{len .MemberDERs}})
           </button>
+        {{end}}
+        {{if gt (len .HouseViews) (len .QuickHouseViews)}}
+          <span class="badge">+{{len .HouseViews}} total homes</span>
         {{end}}
       </div>
     </div>
@@ -359,14 +490,416 @@
       </div>
     </div>
   </section>
+
+  <!-- Bus Debug Overrides & Active Fleet Inventory (Collapsed when large) -->
+  <details class="panel" {{if le .TotalDERCount 30}}open{{end}}>
+    <summary class="panel-header" style="cursor:pointer;list-style:none;">
+      <div>
+        <h2 class="panel-title">Bus Debug Overrides &amp; Active DER Inventory ({{.TotalDERCount}} DERs in {{.TopologyPath}})</h2>
+        <div style="font-size:12px;color:var(--text-secondary);margin-top:2px;">
+          Inspect sampled per-bus ratings or manually override individual DER specs. For large SMART-DS feeders, click any bus directly on <a href="/ui/feeders?dss={{.SelectedDSS}}&topology={{.TopologyPath}}">Feeder Topology Canvas</a>.
+        </div>
+      </div>
+      <span class="badge">{{if .DERTableTruncated}}Showing first {{len .DERViews}} of {{.TotalDERCount}}{{else}}{{.TotalDERCount}} rows{{end}}</span>
+    </summary>
+    <div class="panel-body">
+      <div class="split-2">
+        <div class="table-wrap">
+          <table class="data-table" id="ders-fleet-table">
+            <thead>
+              <tr>
+                <th>DER ID</th>
+                <th>Bus / House</th>
+                <th class="right">kV / Ph</th>
+                <th>Type / Role</th>
+                <th class="right">Rated P / Q</th>
+                <th>mTLS Identity</th>
+                <th class="right">Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {{if .DERViews}}
+                {{range .DERViews}}
+                <tr>
+                  <td class="mono" style="font-weight:600;">{{.ID}}</td>
+                  <td class="mono">
+                    <div>{{.Spec.Bus}}</div>
+                    <div style="font-size:11px;color:var(--text-secondary);">{{.EffectiveHouseID}}</div>
+                  </td>
+                  <td class="right mono">{{fmtFloat .Spec.KV 2}} kV · {{.Spec.Phases}}φ</td>
+                  <td>
+                    <span class="badge badge-accent">{{if .Spec.DERType}}{{.Spec.DERType}}{{else}}generic{{end}}</span>
+                    {{if .Spec.ApplianceRole}}<span class="badge">{{.Spec.ApplianceRole}}</span>{{end}}
+                  </td>
+                  <td class="right mono">
+                    {{fmtFloat .Spec.RatedKW 2}} kW{{if gt .Spec.CapacityKWh 0.0}} · {{fmtFloat .Spec.CapacityKWh 1}} kWh{{end}}
+                  </td>
+                  <td class="mono" style="font-size:11px;" title="LFDI: {{.Spec.LFDI}} | Cert: {{.Spec.Cert}}">
+                    <div>{{if .Spec.SFDI}}{{.Spec.SFDI}}{{else}}pending cert{{end}}</div>
+                    <div>
+                      {{if .Authorized}}<span class="badge badge-ok">Auth</span>{{else}}<span class="badge badge-warn">Unregistered</span>{{end}}
+                    </div>
+                  </td>
+                  <td class="right" style="white-space:nowrap;">
+                    <button type="button" class="btn btn-sm"
+                            onclick='populateDERForm({{toJSON .}})'
+                            {{if $.IsRunning}}disabled{{end}}>Edit</button>
+                    <form method="post" action="/ui/api/ders/delete" style="display:inline;margin:0;">
+                      <input type="hidden" name="topology" value="{{$.TopologyPath}}">
+                      <input type="hidden" name="der_id" value="{{.ID}}">
+                      <button type="submit" class="btn btn-sm" {{if $.IsRunning}}disabled{{end}}>Remove</button>
+                    </form>
+                  </td>
+                </tr>
+                {{end}}
+              {{else}}
+                <tr>
+                  <td colspan="7" style="text-align:center;padding:24px;color:var(--text-muted);">
+                    No DERs distributed yet. Use <strong>Distribute Across Feeder</strong> above or add a debug override on the right.
+                  </td>
+                </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
+
+        <aside style="border:1px solid var(--border-subtle);border-radius:var(--radius-md);padding:14px;background:var(--bg-surface);" aria-label="Per-bus debug DER override">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+            <h3 class="panel-title" id="der-editor-heading">Bus Debug Override</h3>
+            <button type="button" id="btn-reset-der-form" class="btn btn-sm" onclick="resetDERForm()">New DER</button>
+          </div>
+          <form method="post" action="/ui/api/ders/upsert" id="form-der-editor">
+            <input type="hidden" name="topology" value="{{.TopologyPath}}">
+            <input type="hidden" name="redirect" value="/ui/ders?topology={{.TopologyPath}}">
+
+            <div class="form-grid" style="grid-template-columns:1fr 1fr;">
+              <div class="field">
+                <label for="edit-der-id">DER ID</label>
+                <input type="text" id="edit-der-id" name="der_id" value="{{.SuggestedNextDERID}}" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="edit-der-bus">OpenDSS Bus</label>
+                <input type="text" id="edit-der-bus" name="bus" value="671" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="edit-der-house-id">House ID</label>
+                <input type="text" id="edit-der-house-id" name="house_id" placeholder="Defaults to Bus" {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="edit-der-role">Role</label>
+                <select id="edit-der-role" name="appliance_role" {{if .IsRunning}}disabled{{end}}>
+                  <option value="">Auto</option>
+                  <option value="pv">pv</option>
+                  <option value="battery">battery</option>
+                  <option value="hvac">hvac</option>
+                  <option value="ev">ev</option>
+                  <option value="water_heater">water_heater</option>
+                  <option value="cw">cw</option>
+                  <option value="dw">dw</option>
+                  <option value="dryer">dryer</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="edit-der-type">DER Category</label>
+                <select id="edit-der-type" name="der_type" {{if .IsRunning}}disabled{{end}}>
+                  <option value="">Generic</option>
+                  <option value="pv">PV Inverter</option>
+                  <option value="battery">Battery Storage</option>
+                  <option value="hvac">HVAC</option>
+                  <option value="ev">EV L2 Charger</option>
+                  <option value="water_heater">Water Heater</option>
+                  <option value="appliance">Smart Appliance</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="edit-der-kv">Base kV</label>
+                <input type="number" step="0.001" id="edit-der-kv" name="kv" value="{{fmtFloat .TopologyDoc.DefaultKV 2}}" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="edit-der-kw">Rated kW</label>
+                <input type="number" step="0.1" id="edit-der-kw" name="rated_kw" value="7.2" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="edit-der-kvar">Rated kvar</label>
+                <input type="number" step="0.1" id="edit-der-kvar" name="rated_kvar" value="3.2" required {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="edit-der-kwh">Capacity kWh (BESS)</label>
+                <input type="number" step="0.5" id="edit-der-kwh" name="capacity_kwh" value="0" {{if .IsRunning}}disabled{{end}}>
+              </div>
+              <div class="field">
+                <label for="edit-der-phases">Phases</label>
+                <select id="edit-der-phases" name="phases" {{if .IsRunning}}disabled{{end}}>
+                  <option value="1">1-Phase</option>
+                  <option value="2">2-Phase</option>
+                  <option value="3">3-Phase</option>
+                </select>
+              </div>
+              <div class="field" style="grid-column:span 2;">
+                <label for="edit-der-cert">Client Cert Path</label>
+                <input type="text" id="edit-der-cert" name="cert" placeholder="Auto (ssl/client-XXXX.crt)" {{if .IsRunning}}disabled{{end}}>
+              </div>
+            </div>
+
+            <div class="field" style="margin-top:10px;">
+              <label for="edit-der-vv">Volt-Var Override <code>[[v_pu, q_pu], ...]</code></label>
+              <textarea id="edit-der-vv" name="volt_var_json" rows="2" placeholder="Optional override" {{if .IsRunning}}disabled{{end}}></textarea>
+            </div>
+            <div class="field" style="margin-top:8px;">
+              <label for="edit-der-sched">FlowReservation Schedule (JSON)</label>
+              <textarea id="edit-der-sched" name="schedule_json" rows="2" placeholder='Optional e.g. [{"start_step":0,"end_step":6,"kw":5.0}]' {{if .IsRunning}}disabled{{end}}></textarea>
+            </div>
+
+            <div style="margin-top:12px;display:flex;justify-content:flex-end;">
+              <button type="submit" id="btn-save-der" class="btn btn-primary btn-sm" {{if .IsRunning}}disabled{{end}}>Save Bus Override</button>
+            </div>
+          </form>
+        </aside>
+      </div>
+    </div>
+  </details>
 </div>
 
 <script>
   var defaultNextID = {{toJSON .SuggestedNextDERID}};
   var defaultKV = {{toJSON .TopologyDoc.DefaultKV}};
+  var studioPresets = {{toJSON .DistPresets}};
+  var studioState = {{toJSON .DistConfig}};
+  var selectedZoneKey = "pv";
+
+  var DEVICE_META = {
+    pv: {
+      title: "Rooftop PV",
+      badge: "LBNL 2025",
+      desc: "Residential rooftop solar PV inverter with IEEE 1547 Category B reactive capability (0.44 pu kvar). Mean 7.2 kW (4.0–11.0 kW).",
+    },
+    bess: {
+      title: "Battery Storage (BESS)",
+      badge: "LBNL / NREL",
+      desc: "Behind-the-meter home battery storage preferentially paired with PV homes. Mean 5.0 kW / 13.5 kWh (3.5–7.6 kW, 10–20 kWh).",
+    },
+    hvac: {
+      title: "HVAC / Heat Pump",
+      badge: "EIA RECS 2020",
+      desc: "1st-order ETP thermostatically controlled residential HVAC / heat pump with comfort deadband. Mean 3.5 kW (2.5–5.0 kW).",
+    },
+    ev: {
+      title: "EV Level 2 Charger",
+      badge: "NREL EFS",
+      desc: "Residential Level 2 electric vehicle supply equipment (EVSE) for managed charging & flexibility. Mean 7.2 kW (3.6–11.5 kW).",
+    },
+    wh: {
+      title: "Water Heater (ETP + DHW)",
+      badge: "NREL DHW",
+      desc: "Tank water heater coupled to per-house dhw-event-gen hot-water draws (0.55 kW HPWH to 4.5 kW resistance tank).",
+    },
+    appliances: {
+      title: "Smart Appliances (CW → Dryer, DW)",
+      badge: "NREL DHW",
+      desc: "Deferrable residential appliance cycles (clothes washer, chained dryer, dishwasher) coupled to house DHW draws. Mean 3.0 kW (1.5–4.5 kW).",
+    }
+  };
+
+  function ensureStudioDefaults() {
+    if (!studioState || typeof studioState !== "object") {
+      studioState = JSON.parse(JSON.stringify(studioPresets.mid_2030));
+    }
+    if (!studioState.devices) {
+      studioState.devices = JSON.parse(JSON.stringify(studioPresets.mid_2030.devices));
+    }
+    Object.keys(DEVICE_META).forEach(function (k) {
+      if (!studioState.devices[k]) {
+        studioState.devices[k] = JSON.parse(JSON.stringify(studioPresets.mid_2030.devices[k]));
+      }
+    });
+  }
+
+  function syncAllOverlaysAndChips() {
+    Object.keys(DEVICE_META).forEach(function (k) {
+      var dev = studioState.devices[k];
+      var pct = Math.round(Number(dev.penetration_pct) || 0);
+      var pill = document.getElementById("pill-pct-" + k);
+      if (pill) pill.textContent = pct + "%";
+      var chipPct = document.getElementById("chip-pct-" + k);
+      if (chipPct) chipPct.textContent = pct + "%";
+      var chipKw = document.getElementById("chip-kw-" + k);
+      if (chipKw) {
+        var kwStr = Number(dev.mean_kw).toFixed(1) + " kW";
+        if (k === "bess" && dev.mean_kwh) {
+          kwStr += " · " + Number(dev.mean_kwh).toFixed(1) + " kWh";
+        }
+        chipKw.textContent = kwStr;
+      }
+
+      var zoneEl = document.querySelector('.der-zone[data-zone="' + k + '"]');
+      if (zoneEl) {
+        zoneEl.classList.toggle("active", k === selectedZoneKey);
+        zoneEl.classList.toggle("zero-pct", pct <= 0);
+      }
+      var chipEl = document.querySelector('.device-chip[data-chip="' + k + '"]');
+      if (chipEl) {
+        chipEl.classList.toggle("active", k === selectedZoneKey);
+      }
+    });
+
+    // Preset bar highlight
+    document.querySelectorAll(".preset-btn").forEach(function (btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-preset") === studioState.preset);
+    });
+
+    // Spatial mode & alpha controls
+    var isClustered = studioState.spatial_mode !== "uniform";
+    document.getElementById("btn-spatial-uniform").classList.toggle("active", !isClustered);
+    document.getElementById("btn-spatial-clustered").classList.toggle("active", isClustered);
+    var alphaWrap = document.getElementById("wrap-peer-alpha");
+    var alphaInput = document.getElementById("dist-peer-alpha");
+    if (alphaWrap) alphaWrap.style.opacity = isClustered ? "1" : "0.45";
+    if (alphaInput) {
+      alphaInput.value = Number(studioState.peer_alpha !== undefined ? studioState.peer_alpha : 0.7).toFixed(2);
+      document.getElementById("dist-peer-alpha-val").textContent = Number(alphaInput.value).toFixed(2);
+    }
+
+    // mTLS mode buttons
+    var isHems = studioState.mtls_mode !== "per_der";
+    document.getElementById("btn-mtls-hems").classList.toggle("active", isHems);
+    document.getElementById("btn-mtls-der").classList.toggle("active", !isHems);
+
+    var pairCb = document.getElementById("dist-pair-bess-pv");
+    if (pairCb) pairCb.checked = studioState.pair_bess_with_pv !== false;
+  }
+
+  function renderSelectedDeviceInspector() {
+    var meta = DEVICE_META[selectedZoneKey];
+    var dev = studioState.devices[selectedZoneKey];
+    if (!meta || !dev) return;
+
+    document.getElementById("insp-dev-title").textContent = meta.title;
+    document.getElementById("insp-dev-badge").textContent = meta.badge;
+    document.getElementById("insp-dev-desc").textContent = meta.desc;
+
+    var pct = Math.round(Number(dev.penetration_pct) || 0);
+    document.getElementById("insp-pct-range").value = pct;
+    document.getElementById("insp-pct-num").value = pct;
+
+    var isDist = dev.rating_mode !== "average";
+    document.getElementById("btn-rating-avg").classList.toggle("active", !isDist);
+    document.getElementById("btn-rating-dist").classList.toggle("active", isDist);
+
+    document.getElementById("insp-mean-kw").value = dev.mean_kw;
+    document.getElementById("insp-min-kw").value = dev.min_kw;
+    document.getElementById("insp-max-kw").value = dev.max_kw;
+    document.getElementById("wrap-min-kw").style.opacity = isDist ? "1" : "0.45";
+    document.getElementById("wrap-max-kw").style.opacity = isDist ? "1" : "0.45";
+    document.getElementById("insp-min-kw").readOnly = !isDist;
+    document.getElementById("insp-max-kw").readOnly = !isDist;
+
+    var kwhRow = document.getElementById("insp-bess-kwh-row");
+    if (selectedZoneKey === "bess") {
+      kwhRow.style.display = "grid";
+      document.getElementById("insp-mean-kwh").value = dev.mean_kwh || 13.5;
+      document.getElementById("insp-min-kwh").value = dev.min_kwh || 10.0;
+      document.getElementById("insp-max-kwh").value = dev.max_kwh || 20.0;
+      document.getElementById("wrap-min-kwh").style.opacity = isDist ? "1" : "0.45";
+      document.getElementById("wrap-max-kwh").style.opacity = isDist ? "1" : "0.45";
+      document.getElementById("insp-min-kwh").readOnly = !isDist;
+      document.getElementById("insp-max-kwh").readOnly = !isDist;
+    } else {
+      kwhRow.style.display = "none";
+    }
+
+    syncAllOverlaysAndChips();
+  }
+
+  function selectStudioDevice(key) {
+    if (!DEVICE_META[key]) return;
+    selectedZoneKey = key;
+    renderSelectedDeviceInspector();
+  }
+
+  function applyStudioPreset(presetKey) {
+    var preset = studioPresets[presetKey];
+    if (!preset) return;
+    studioState.preset = presetKey;
+    Object.keys(DEVICE_META).forEach(function (k) {
+      if (preset.devices && preset.devices[k]) {
+        studioState.devices[k].penetration_pct = preset.devices[k].penetration_pct;
+      }
+    });
+    renderSelectedDeviceInspector();
+  }
+
+  function setDeviceRatingMode(mode) {
+    studioState.devices[selectedZoneKey].rating_mode = mode;
+    renderSelectedDeviceInspector();
+  }
+
+  function setSpatialMode(mode) {
+    studioState.spatial_mode = mode;
+    syncAllOverlaysAndChips();
+  }
+
+  function setMTLSMode(mode) {
+    studioState.mtls_mode = mode;
+    syncAllOverlaysAndChips();
+  }
+
+  function serializeStudioBeforeSubmit() {
+    studioState.feeder_dss = document.getElementById("dist-feeder-dss").value;
+    studioState.peer_alpha = parseFloat(document.getElementById("dist-peer-alpha").value) || 0;
+    studioState.pair_bess_with_pv = Boolean(document.getElementById("dist-pair-bess-pv").checked);
+    studioState.enforce_all_dhw = true;
+    studioState.seed = parseInt(document.getElementById("dist-seed").value, 10) || 20305;
+    studioState.climate_location = document.getElementById("dist-climate").value || "Denver Intl AP, CO";
+    document.getElementById("input-distribution-json").value = JSON.stringify(studioState);
+    return true;
+  }
+
+  (function initStudioBindings() {
+    ensureStudioDefaults();
+    var pctRange = document.getElementById("insp-pct-range");
+    var pctNum = document.getElementById("insp-pct-num");
+    function updatePct(val) {
+      var v = Math.max(0, Math.min(100, Math.round(Number(val) || 0)));
+      studioState.devices[selectedZoneKey].penetration_pct = v;
+      studioState.preset = "custom";
+      pctRange.value = v;
+      pctNum.value = v;
+      syncAllOverlaysAndChips();
+    }
+    if (pctRange) pctRange.addEventListener("input", function (e) { updatePct(e.target.value); });
+    if (pctNum) pctNum.addEventListener("input", function (e) { updatePct(e.target.value); });
+
+    function bindNum(id, field) {
+      var el = document.getElementById(id);
+      if (!el) return;
+      el.addEventListener("input", function (e) {
+        var v = parseFloat(e.target.value);
+        if (!isNaN(v) && v > 0) {
+          studioState.devices[selectedZoneKey][field] = v;
+          syncAllOverlaysAndChips();
+        }
+      });
+    }
+    bindNum("insp-mean-kw", "mean_kw");
+    bindNum("insp-min-kw", "min_kw");
+    bindNum("insp-max-kw", "max_kw");
+    bindNum("insp-mean-kwh", "mean_kwh");
+    bindNum("insp-min-kwh", "min_kwh");
+    bindNum("insp-max-kwh", "max_kwh");
+
+    var alphaSlider = document.getElementById("dist-peer-alpha");
+    if (alphaSlider) {
+      alphaSlider.addEventListener("input", function (e) {
+        studioState.peer_alpha = parseFloat(e.target.value) || 0;
+        document.getElementById("dist-peer-alpha-val").textContent = studioState.peer_alpha.toFixed(2);
+      });
+    }
+
+    renderSelectedDeviceInspector();
+  })();
 
   function populateDERForm(view) {
-    document.getElementById("der-editor-heading").textContent = "Edit " + view.id;
+    document.getElementById("der-editor-heading").textContent = "Override " + view.id;
     document.getElementById("edit-der-id").value = view.id;
     document.getElementById("edit-der-bus").value = view.spec.bus || "";
     document.getElementById("edit-der-house-id").value = view.spec.house_id || "";
@@ -377,12 +910,13 @@
     document.getElementById("edit-der-cert").value = view.spec.cert || "";
     document.getElementById("edit-der-kw").value = view.spec.rated_kw;
     document.getElementById("edit-der-kvar").value = view.spec.rated_kvar;
+    document.getElementById("edit-der-kwh").value = view.spec.capacity_kwh || 0;
     document.getElementById("edit-der-vv").value = view.volt_var_text || "";
     document.getElementById("edit-der-sched").value = view.schedule_text || "";
   }
 
   function resetDERForm() {
-    document.getElementById("der-editor-heading").textContent = "Add / Edit DER";
+    document.getElementById("der-editor-heading").textContent = "Bus Debug Override";
     document.getElementById("edit-der-id").value = defaultNextID;
     document.getElementById("edit-der-bus").value = "671";
     document.getElementById("edit-der-house-id").value = "";
@@ -391,8 +925,9 @@
     document.getElementById("edit-der-phases").value = "1";
     document.getElementById("edit-der-type").value = "";
     document.getElementById("edit-der-cert").value = "";
-    document.getElementById("edit-der-kw").value = 10.0;
-    document.getElementById("edit-der-kvar").value = 5.0;
+    document.getElementById("edit-der-kw").value = 7.2;
+    document.getElementById("edit-der-kvar").value = 3.2;
+    document.getElementById("edit-der-kwh").value = 0;
     document.getElementById("edit-der-vv").value = "";
     document.getElementById("edit-der-sched").value = "";
   }
