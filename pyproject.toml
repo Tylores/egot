@@ -1,0 +1,42 @@
+[project]
+name = "egot-sim"
+version = "0.1.0"
+description = "IEEE 2030.5 mTLS co-simulation, physics-based DER models, DHW coupling, privacy analysis, and LaTeX figure tooling for EGoT"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "cryptography>=42.0.0",
+    "dhw-event-gen",
+    "matplotlib>=3.8.0",
+    "numpy>=2.0.0",
+    "opendssdirect.py>=0.9.0",
+    "pandas>=2.2.0",
+    "pillow>=10.0.0",
+    "requests>=2.31.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.6.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+dhw-event-gen = { git = "https://github.com/Tylores/dhw-event-gen.git" }
+
+[tool.pytest.ini_options]
+pythonpath = ["scripts"]
+testpaths = ["scripts"]
+python_files = ["test_*.py"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F"]
+ignore = ["E402", "E501"]

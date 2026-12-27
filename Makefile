@@ -1,4 +1,5 @@
 .PHONY: test test-unit test-integration test-verbose test-coverage coverage-report test-watch help lint test-routes test-route-registration test-http-methods
+.PHONY: uv-sync test-python lint-python
 .PHONY: build-server run-server build-all build-services build-tools
 .PHONY: build-BRS build-Bill build-DCAP build-DR build-EDevice build-File build-MUP build-Messaging build-Notify build-PPY build-SDevice build-TariffProfile build-TimeOfUse build-UPT
 .PHONY: build-crawler build-client build-scaffold-gen build-wadl-extract
@@ -7,10 +8,22 @@
 .PHONY: cleanup-services cleanup-services-dry-run cleanup-services-list
 
 BIN_DIR := ./bin
+UV           ?= $(or $(EGOT_UV_BIN),uv)
 EGOT_ADDR    ?= localhost:8443
 EGOT_UI_ADDR ?= 127.0.0.1:8080
 EGOT_DB      ?= data/egot.db
 EGOT_SSL     ?= ./ssl
+
+# ─── Python (uv) Targets ──────────────────────────────────────────────────────
+
+uv-sync:
+	@$(UV) sync
+
+test-python:
+	@$(UV) run pytest
+
+lint-python:
+	@$(UV) run ruff check scripts/
 
 # ─── Build Targets ────────────────────────────────────────────────────────────
 

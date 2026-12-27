@@ -30,7 +30,10 @@ logs/
 *.db-wal
 *.db-shm
 
-# Python, SMART-DS feeder downloads & simulation runtime artifacts
+# Python, uv virtualenv, SMART-DS feeder downloads & simulation runtime artifacts
+.venv/
+.pytest_cache/
+.ruff_cache/
 __pycache__/
 *.py[cod]
 feeders/
