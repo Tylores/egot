@@ -167,6 +167,7 @@ _DEFAULT_RATED_KW_BY_TYPE: Dict[str, float] = {
     "hvac": 3.5,
     "battery": 5.0,
     "pv": 6.0,
+    "ev": 7.2,
     "appliance": 2.4,
     "cw": 0.8,
     "dw": 1.2,
@@ -298,6 +299,7 @@ class TopologyConfig:
     node_capacities: Dict[str, float]
     ders: Dict[str, DERConfig]
     houses: Dict[str, HouseConfig] = field(default_factory=dict)
+    mtls_mode: str = "per_der"
 
     def to_operator_feeder_topology(self) -> Dict[str, Any]:
         """Build JSON payload matching internal/operator.FeederTopology."""
@@ -474,12 +476,19 @@ def load_topology(topology_path: str, require_certs: bool = True) -> TopologyCon
                 dhw_profile=DHWProfileConfig(enabled=False),
             )
 
+    mtls_mode = str(raw.get("mtls_mode", "")).strip().lower()
+    if not mtls_mode and isinstance(raw.get("distribution"), dict):
+        mtls_mode = str(raw["distribution"].get("mtls_mode", "")).strip().lower()
+    if mtls_mode not in ("hems_per_home", "per_der"):
+        mtls_mode = "per_der"
+
     return TopologyConfig(
         feeder=feeder,
         default_kv=default_kv,
         node_capacities=node_capacities,
         ders=ders,
         houses=houses,
+        mtls_mode=mtls_mode,
     )
 
 
@@ -1596,18 +1605,25 @@ class LiveCoSimulator:
             now_s = int(time.time())
             self.start_epoch = now_s - (now_s % max(60, self.step_seconds))
 
-        # One persistent MTLSSession per DER + optional physics-based DER model.
+        # Persistent MTLSSession per DER (per_der) or shared per home gateway (hems_per_home).
         self.states: Dict[str, DERRuntimeState] = {}
+        shared_sessions: Dict[Tuple[str, str], MTLSSession] = {}
         for der_id, der_cfg in topology.ders.items():
-            sess = MTLSSession(
-                base_url=self.server_url,
-                cert_path=der_cfg.cert,
-                key_path=der_cfg.key,
-                ca_path=self.ca_path,
-                timeout=timeout,
-                retries=retries,
-                tracker=self.tracker,
-            )
+            sess_key = (der_cfg.cert, der_cfg.key)
+            if topology.mtls_mode == "hems_per_home" and sess_key in shared_sessions:
+                sess = shared_sessions[sess_key]
+            else:
+                sess = MTLSSession(
+                    base_url=self.server_url,
+                    cert_path=der_cfg.cert,
+                    key_path=der_cfg.key,
+                    ca_path=self.ca_path,
+                    timeout=timeout,
+                    retries=retries,
+                    tracker=self.tracker,
+                )
+                if topology.mtls_mode == "hems_per_home":
+                    shared_sessions[sess_key] = sess
             vv_pts = (
                 list(der_cfg.volt_var_curve)
                 if der_cfg.volt_var_curve
@@ -1720,8 +1736,12 @@ class LiveCoSimulator:
         )
 
     def close(self) -> None:
+        seen: set[int] = set()
         for st in self.states.values():
-            st.session.close()
+            sid = id(st.session)
+            if sid not in seen:
+                seen.add(sid)
+                st.session.close()
         self.coord_session.close()
 
     def _run_concurrent(self, fn) -> Dict[str, Any]:
