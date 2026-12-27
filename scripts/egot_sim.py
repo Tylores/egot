@@ -2622,22 +2622,37 @@ class EGoTGridSim:
         logger.info("Plot saved to %s", output_file)
 
 
-def run_offline_suite(dss_path: str, topology_path: Optional[str], base_dir: str) -> None:
-    """Backward-compatible offline CSV batch runner."""
-    scenarios = [
-        ("Coordinated EIM", "data/scenario_eim.csv", "data/scenario_eim_results.csv"),
-        ("Baseline EIM", "data/scenario_eim_baseline.csv", "data/scenario_eim_baseline_results.csv"),
-        ("Coordinated Blackstart", "data/scenario_blackstart.csv", "data/scenario_blackstart_results.csv"),
-        ("Baseline Blackstart", "data/scenario_blackstart_baseline.csv", "data/scenario_blackstart_baseline_results.csv"),
-    ]
-    for label, in_rel, out_rel in scenarios:
-        print(f"Running offline OpenDSS simulation for {label}...")
+def run_offline_suite(
+    dss_path: str,
+    topology_path: Optional[str],
+    out_dir: str,
+    offline_csv: Optional[str] = None,
+) -> None:
+    """Replay an explicit offline telemetry CSV (or CSVs in out_dir) through OpenDSS."""
+    os.makedirs(out_dir, exist_ok=True)
+    if offline_csv:
+        csv_paths = [os.path.abspath(offline_csv)]
+    else:
+        csv_paths = sorted(
+            os.path.join(out_dir, name)
+            for name in os.listdir(out_dir)
+            if name.endswith(".csv") and not name.endswith("_results.csv")
+        )
+    if not csv_paths:
+        raise SystemExit(
+            f"No offline telemetry CSV found in {out_dir}. "
+            "Pass --offline-csv <path> or run --mode live."
+        )
+
+    for in_path in csv_paths:
+        stem = os.path.splitext(os.path.basename(in_path))[0]
+        out_path = os.path.join(out_dir, f"{stem}_results.csv")
+        logger.info("Running offline OpenDSS simulation for %s...", in_path)
         sim = EGoTGridSim(dss_path, mapping_file=topology_path)
-        res = sim.run_time_series(os.path.join(base_dir, in_rel))
+        res = sim.run_time_series(in_path)
         if res is not None:
-            out_path = os.path.join(base_dir, out_rel)
             res.to_csv(out_path, index=False)
-            print(f"Generated {out_rel}")
+            logger.info("Generated %s", out_path)
 
 
 # ---------------------------------------------------------------------------
@@ -2648,13 +2663,18 @@ def run_offline_suite(dss_path: str, topology_path: Optional[str], base_dir: str
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     base_dir = os.path.dirname(_SCRIPT_DIR)
     parser = argparse.ArgumentParser(
-        description="EGoT OpenDSS Co-Simulation Driver (offline CSV replay or live concurrent mTLS)."
+        description="EGoT OpenDSS Co-Simulation Driver (live concurrent mTLS or offline CSV replay)."
     )
     parser.add_argument(
         "--mode",
-        choices=["offline", "live"],
-        default="offline",
-        help="Execution mode: 'offline' replays data/scenario_*.csv; 'live' runs concurrent mTLS against egot-server (default: offline).",
+        choices=["live", "offline"],
+        default="live",
+        help="Execution mode: 'live' runs concurrent mTLS against egot-server; 'offline' replays an explicit CSV (default: live).",
+    )
+    parser.add_argument(
+        "--offline-csv",
+        default=None,
+        help="Input telemetry CSV file for --mode offline (defaults to scanning --out-dir).",
     )
     parser.add_argument(
         "--dss",
@@ -2703,7 +2723,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--out-dir",
         default=os.path.join(base_dir, "data/runs"),
-        help="Directory for live step-level CSV and JSON exports (default: data/runs).",
+        help="Directory for live step-level CSV/JSON exports or offline replay outputs (default: data/runs).",
     )
     parser.add_argument(
         "--start-epoch",
@@ -2739,10 +2759,9 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
-    base_dir = os.path.dirname(_SCRIPT_DIR)
 
     if args.mode == "offline":
-        run_offline_suite(args.dss, args.topology, base_dir)
+        run_offline_suite(args.dss, args.topology, args.out_dir, offline_csv=args.offline_csv)
         return 0
 
     if not args.topology:

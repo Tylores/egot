@@ -28,6 +28,9 @@ import (
 	"github.com/Tylores/egot/internal/tlsutil"
 )
 
+// DefaultServerAddr is the default mTLS listen address for egot-server.
+const DefaultServerAddr = routes.DefaultServerAddr
+
 // Config holds runtime configuration for the unified egot-server.
 type Config struct {
 	Addr     string
@@ -39,9 +42,10 @@ type Config struct {
 }
 
 // DefaultConfig returns sensible defaults for running egot-server locally.
+// EGOT_ADDR overrides the default mTLS listen address when set.
 func DefaultConfig() Config {
 	return Config{
-		Addr:     routes.Server,
+		Addr:     routes.ServerAddr(),
 		UIAddr:   "127.0.0.1:8080",
 		DBPath:   "data/egot.db",
 		SSLDir:   "./ssl",

@@ -73,11 +73,7 @@ gen_server() {
 
     rm -f "$SSL_DIR/server.csr"
 
-    # flowreservation and operator reference srv.crt / srv.key
-    cp "$SSL_DIR/server.crt" "$SSL_DIR/srv.crt"
-    cp "$SSL_DIR/server.key" "$SSL_DIR/srv.key"
-
-    echo -e "${GREEN}  ✓ ssl/server.crt + ssl/server.key (and srv.crt / srv.key)${NC}"
+    echo -e "${GREEN}  ✓ ssl/server.crt + ssl/server.key${NC}"
 }
 
 gen_client() {
