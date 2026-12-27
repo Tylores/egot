@@ -3,31 +3,35 @@
 ## Build, test, and lint commands
 
 - Build everything: `go build ./...`
-- Build repository binaries via Make: `make build-all`
-- Build one binary: `make build-Bill` or `go build -o ./bin/Bill ./cmd/Bill`
-- Run the full test suite: `go test ./...` or `make test`
-- Run the fast test suite: `make test-unit`
-- Run route-focused tests: `make test-routes`, `make test-route-registration`, `make test-http-methods`
-- Run one package: `make test-package PKG=./cmd/DERP` or `make test-package PKG=./internal/Bill/handler`
-- Run one named test: `go test ./cmd/DERP -run TestDerpHTTPMethods -v` or `go test ./internal/Bill/handler -run TestNewHandler -v`
-- Lint: `make lint` (this only runs when `golangci-lint` is installed)
-- Show available repo workflows: `make help`
+- Build the unified server binary: `make build-server` (outputs `./bin/egot-server`)
+- Run the unified mTLS server + local Workbench UI: `make run-server` (`EGOT_ADDR=localhost:8443`, `EGOT_UI_ADDR=127.0.0.1:8080`, `EGOT_DB=data/egot.db`, `EGOT_SSL=./ssl`)
+- Run all Go tests (with race detector): `make test` or `go test -race ./...`
+- Run fast Go unit tests: `make test-unit`
+- Run Go integration tests: `make test-integration`
+- Run Go static checks: `go vet ./...`
+- Sync the `uv` Python environment: `make uv-sync` (`uv sync`)
+- Run Python tests (`pytest`): `make test-python` (`uv run pytest`)
+- Lint Python scripts (`ruff`): `make lint-python` (`uv run ruff check scripts/`)
+- Download IEEE 2030.5-2023 schemas on demand (gitignored `.cache/ieee-2030.5/`): `make fetch-ieee-schemas`
+- Validate EGoT XML payloads against IEEE 2030.5-2023 `sep.xsd` (CGO-free `lxml`): `make validate-xsd`
+- Regenerate local mTLS certificates: `make ssl-refresh` (and `bash scripts/gen-ssl.sh clients <N>` for numbered DER certs)
+- Show available targets: `make help`
 
 ## High-level architecture
 
-- This repository implements an IEEE 2030.5 / SEP 2 service set in Go. The XML models live in `sep/`, and URI constants for the core service live in `sep/uri/`.
-- Service binaries are under `cmd/`. `cmd/core` is the top-level SEP entrypoint, while many other services (`BRS`, `Bill`, `DCAP`, `DERP`, `DR`, `EDevice`, `File`, `MUP`, `Messaging`, `Notify`, `PPY`, `SDevice`, `TariffProfile`, `TimeOfUse`, `UPT`) are separate microservices with their own ports.
-- For each service, `cmd/<Service>/main.go` wires mTLS, constructs the repository and handler, and registers routes directly with Go 1.22+ HTTP patterns like `http.Handle("GET /bill/{id1}", ...)`. The corresponding implementation lives under `internal/<Service>/handler` and `internal/<Service>/repository/memory`.
-- `internal/routes/routes.go` is the cross-service routing map. It defines host:port constants and a `serviceMap` from SEP resource paths to the service responsible for them. If a change adds or moves a resource path, update this file too.
-- `internal/tlsutil` owns the shared server TLS setup. Services are expected to use it so client certificate verification is consistent across binaries.
-- WADL drives the generated-service workflow. `cmd/wadl-extract` slices `wadl/sep_wadl.xml` into service-specific WADLs, and `cmd/scaffold-gen` turns those WADLs into `cmd/<service>` plus `internal/<service>` scaffolds and updates `internal/routes/routes.go`.
-- Route registration tests under `cmd/*/*_route_registration_test.go` verify that registered method/path pairs match generated expectations. The shared test helpers for this live in `test/routing/`.
+- **Single-binary Go server (`cmd/egot-server`):** All active IEEE 2030.5 (SEP 2.0) function sets (`DCAP`, `TimeOfUse`, `EDevice`, `DER`/`DERP`, `DR`, `FlowReservation`, `MUP`, `Notify`, `rsps`, `TariffProfile`, `Bill`, `PPY`) and operator orchestration endpoints (`/operator/clock`, `/operator/schedule`, `/operator/dr`, `/operator/settlement`) are wired onto one `http.ServeMux` in `internal/egotserver/server.go`.
+- **Unified SQLite persistence (`internal/store` + `internal/registry`):** All handlers, the operator engine, and authorized device identities share one pure-Go SQLite database (`modernc.org/sqlite`, WAL mode, zero CGO).
+- **Direct TLS 1.2+ mTLS (`internal/tlsutil`):** `egot-server` terminates mTLS directly using `tlsutil.NewServerConfig(sslDir)` and reads client peer certificates from `r.TLS.PeerCertificates` (no reverse proxy or forwarded cert headers).
+- **Self-contained SEP 2.0 XML models (`sep/`):** `sep/sep.go` holds the XML types and `sep/utils.go` provides canonical IEEE 2030.5 §6.3.3 LFDI and 12-digit check-digit SFDI derivation.
+- **Route registry (`internal/routes/routes.go`):** Defines `DefaultServerAddr` (`localhost:8443`, overridable via `-addr` or `EGOT_ADDR`) and the active SEP 2.0 + operator path table.
+- **Operator & simulated clock (`internal/operator`, `internal/simclock`):** Thread-safe simulated clock shared with `/tm`, EIM/Day-Ahead `FlowReservation` scheduling, feeder-aware DR dispatch (`/edev/{id}/lsl` → `EndDeviceControl`), and `FlowDirection`/`Uom`-aware `MUP` verification and `TariffProfile` → `Bill` → `PPY` settlement.
+- **Embedded Workbench Web UI (`internal/webui`):** Zero-build Go `html/template` + vendored HTMX + HTML5 `<canvas>` workbench served on a separate loopback HTTP listener (`-ui-addr 127.0.0.1:8080`, disabled with `-ui-addr ""`). Includes SMART-DS OEDI S3 feeder browsing/downloading, DER & house DHW configuration with 24h Option B disaggregation previews, managed live simulation runs, metadata-only protocol traffic inspection, privacy reports, and Baseline vs. Grid Service comparison + LaTeX figure export.
+- **Python co-simulation & analysis stack (`pyproject.toml`, `uv.lock`, `scripts/`):** Managed strictly via `uv` (`uv run python ...`). Couples OpenDSS (`opendssdirect.py`), physics-based DER models (`scripts/der_models.py`), house-level stochastic DHW/appliance coupling via `Tylores/dhw-event-gen` (`scripts/dhw_coupling.py`), live concurrent per-DER mTLS simulation (`scripts/egot_sim.py`), ESI privacy post-processing (`scripts/analyze_privacy.py`), 300-DPI PNG + vector EPS LaTeX plots (`scripts/generate_dissertation_plots.py`), and on-demand IEEE 2030.5-2023 XSD validation (`scripts/fetch_ieee_schemas.py`, `scripts/test_xsd_validation.py`).
 
 ## Key conventions
 
-- Keep server TLS configuration centralized: use `tlsutil.NewServerConfig("./ssl")` for services instead of creating inline `tls.Config` values.
-- Services assume local mTLS assets in `./ssl`. `make ssl-refresh` regenerates the CA, server certs, and default client cert, and many services call `repo.InitRepository("./ssl")` to load known client certificates into the in-memory repository.
-- Handler methods follow a strict naming pattern: `<HTTP_METHOD><ResourceName>`, for example `GETCustomerAccountList` or `DELETECustomerAgreement`. Route registrations in `cmd/<Service>/main.go` are expected to mirror those names exactly.
-- SEP path parameters consistently use numbered names like `{id1}`, `{id2}`, `{id3}`. When parsing request paths, handlers use `req.PathValue("id1")`, `req.PathValue("id2")`, etc. Match that numbering style when adding routes or WADL resources.
-- Handler flow is consistent across services: validate the client certificate-derived LFDI first, validate numeric path parameters with `strconv.Atoi`, then set headers before calling `WriteHeader`, then encode SEP XML bodies. POST-to-list handlers generally set a `location` header; disallowed method/resource combinations return `405`.
-- Prefer regenerating route registration code from existing handlers or WADL inputs instead of hand-editing large blocks of `http.Handle(...)` lines. Relevant scripts are `scripts/regenerate_cmd_handlers.sh` and the WADL-based generation workflow.
+- **Zero CGO in Go:** Keep `go.mod` free of CGO dependencies (`modernc.org/sqlite` only); run XSD schema validation through `uv` + `lxml` rather than CGO libxml bindings.
+- **`uv`-only Python invocations:** Invoke all Python scripts from Go (`internal/webui`) and Make via `uv run python <script>` (honoring `EGOT_UV_BIN`).
+- **Path parameters & handler conventions:** SEP 2.0 routes use Go 1.22+ ServeMux numbered placeholders (`{id1}`, `{id2}`, ...) parsed via `req.PathValue(...)`. Handlers authenticate peer certificates via `r.TLS.PeerCertificates`, validate numeric IDs, set `Content-Type: application/sep+xml` before writing status headers, and encode SEP XML responses.
+- **Non-destructive OpenDSS disaggregation:** Never mutate source OpenDSS `.dss` or SMART-DS `.csv` load-shape files under `model/` or `feeders/`; apply Option B base-load subtraction in memory at runtime.
+- **Git hygiene:** Never commit SQLite runtime files (`*.db*`), `.cache/` IEEE copyrighted schemas, `.venv/`, `bin/`, root binaries (`emulator-der`), downloaded `feeders/`, or runtime `data/runs/` artifacts.

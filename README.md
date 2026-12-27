@@ -38,7 +38,7 @@ All active IEEE 2030.5 function sets and the operator scheduler/settlement engin
 2. **Generate local mTLS certificates** (requires `openssl`):
    ```shell
    make ssl-refresh
-   make ssl-clients N=5   # ssl/client-0001.crt ... ssl/client-0005.crt
+   bash scripts/gen-ssl.sh clients 5   # ssl/client-0001.crt ... ssl/client-0005.crt
    ```
    `scripts/gen-ssl.sh` issues `ssl/server.crt` with SANs `DNS:egot.internal.com,DNS:localhost,IP:127.0.0.1` so Python clients connecting to `https://localhost:8443` verify the server certificate cleanly.
 
@@ -54,12 +54,13 @@ All active IEEE 2030.5 function sets and the operator scheduler/settlement engin
    # make run-server EGOT_ADDR=localhost:8443 EGOT_UI_ADDR=127.0.0.1:8080 EGOT_DB=data/egot.db EGOT_SSL=./ssl
    ```
 
-4. **Run Go & Python test suites:**
+4. **Run Go & Python test suites (and optional IEEE 2030.5-2023 XSD validation):**
    ```shell
    go vet ./...
-   go test -race ./...
-   uv run ruff check scripts/
-   uv run pytest
+   make test          # go test -race ./...
+   make lint-python   # uv run ruff check scripts/
+   make test-python   # uv run pytest
+   make validate-xsd  # fetches IEEE 2030.5-2023 sep.xsd into gitignored .cache/ and runs lxml XSD checks
    ```
 
 ## Embedded Workbench Web UI (`internal/webui`)
@@ -86,7 +87,7 @@ All active IEEE 2030.5 function sets and the operator scheduler/settlement engin
 1. **Start `egot-server` with the Workbench UI:**
    ```shell
    uv sync
-   make ssl-refresh && make ssl-clients N=5
+   make ssl-refresh && bash scripts/gen-ssl.sh clients 5
    ./bin/egot-server -addr localhost:8443 -ui-addr 127.0.0.1:8080 -db data/egot.db -ssl ./ssl
    ```
 
@@ -185,6 +186,15 @@ uv run python scripts/generate_dissertation_plots.py \
   --out-dir data/figures
 ```
 
+### 4. On-Demand IEEE 2030.5-2023 XSD Validation (`scripts/fetch_ieee_schemas.py` & `scripts/test_xsd_validation.py`)
+
+IEEE 2030.5-2023 schema files (`sep.xsd`, `sep_wadl.xml`) are copyrighted by IEEE and fetched on demand into gitignored `.cache/ieee-2030.5/` for CGO-free `lxml` validation:
+
+```shell
+make fetch-ieee-schemas   # downloads & extracts IEEE 2030.5-2023 sep.xsd + sep_wadl.xml into .cache/
+make validate-xsd         # validates live egot-server XML payloads & audits sep/sep.go schema parity
+```
+
 ## OpenDSS Live Co-Simulation (`scripts/egot_sim.py`)
 
 `scripts/egot_sim.py` couples OpenDSS (`model/IEEE13Nodeckt.dss` or any OEDISI / SMART-DS circuit) to `egot-server` over live, concurrent, per-DER mTLS across all 5 ESI lifecycle phases (`Registration → Scheduling → Operation → Verify → Settlement`), plus `--scenario baseline` for zero-dispatch reference runs (`scripts/export_feeder_graph.py` extracts feeder buses, coordinates, secondary flags, branches, and solved `pu` voltages to JSON).
@@ -193,7 +203,7 @@ uv run python scripts/generate_dissertation_plots.py \
 
 ```shell
 make ssl-refresh
-make ssl-clients N=5
+bash scripts/gen-ssl.sh clients 5
 
 uv run python scripts/gen_topology.py \
   --ssl-dir ssl \
@@ -250,10 +260,14 @@ uv run python scripts/egot_sim.py \
 
 Each live run exports step-level metrics (bus min/avg/max `pu`, losses `kW`, scheduled vs. `MUP`-verified `kWh`/`kvarh`, settled `Bill`/`PPY` credit, per-DER internal physics `der_state_trace`, Option B `disaggregation` diagnostics, and per-step HTTP status counts + p50/p95 latency) to `<out-dir>/<scenario>_steps.csv`, `<out-dir>/<scenario>_summary.json`, `<out-dir>/traffic_stats.json`, `<out-dir>/privacy_report.json`, and `<out-dir>/privacy_table.tex`.
 
-### Offline CSV Replay (Backward Compatible)
+### Offline CSV Replay
 
 ```shell
-uv run python scripts/egot_sim.py --mode offline --dss model/IEEE13Nodeckt.dss
+uv run python scripts/egot_sim.py \
+  --mode offline \
+  --dss model/IEEE13Nodeckt.dss \
+  --offline-csv data/runs/my_telemetry.csv \
+  --out-dir data/runs/offline-replay
 ```
 
 ### IEEE 2030.5 `FlowDirection` Sign Conventions
@@ -268,14 +282,7 @@ uv run python scripts/egot_sim.py --mode offline --dss model/IEEE13Nodeckt.dss
 ## Documentation
 
 | Topic | Location |
-|-------|----------|
-| Physics-based DER models & IEEE 2030.5 mappings | [docs/der_models.md](docs/der_models.md) |
-| Historical microservices layout | [docs/development/microservices.md](docs/development/microservices.md) |
-| HTTP handlers (patterns, WADL compliance) | [docs/development/handlers.md](docs/development/handlers.md) |
-| Testing | [docs/testing/README.md](docs/testing/README.md) |
-| Testing quick reference | [docs/testing/quick-reference.md](docs/testing/quick-reference.md) |
-| Route testing | [docs/testing/routing.md](docs/testing/routing.md) |
-| CI/CD integration | [docs/testing/ci-cd.md](docs/testing/ci-cd.md) |
-| Scaffold generator | [docs/tools/scaffold-gen.md](docs/tools/scaffold-gen.md) |
-| WADL extractor | [cmd/wadl-extract/README.md](cmd/wadl-extract/README.md) |
-| SEP 2 resource paths | [wadl/RESOURCE_URI_PATHS.md](wadl/RESOURCE_URI_PATHS.md) |
+|---|---|
+| Physics-based DER models, DHW coupling & IEEE 2030.5 mappings | [docs/der_models.md](docs/der_models.md) |
+| GMLC Grid Service ESI lifecycles (6 services × 5 phases) | [lifecycles/](lifecycles/) |
+| CSIP smart inverter profile notes | [sep/CSIP.md](sep/CSIP.md) |

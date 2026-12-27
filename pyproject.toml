@@ -17,6 +17,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "lxml>=5.0.0",
     "pytest>=8.3.0",
     "ruff>=0.6.0",
 ]
