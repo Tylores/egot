@@ -3,6 +3,7 @@ package webui_test
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -17,6 +18,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -550,10 +552,17 @@ func TestWorkbenchAllSixViewsHTTP200(t *testing.T) {
 	realRoot := repoRootDir(t)
 	ws := t.TempDir()
 
+	// Point uv at the repo's pre-synced .venv so temporary test workspaces execute offline cleanly.
+	t.Setenv("UV_PROJECT_ENVIRONMENT", filepath.Join(realRoot, ".venv"))
+
 	// Stage minimal isolated workspace so test never mutates the git working tree.
+	copyFileForTest(t, filepath.Join(realRoot, "pyproject.toml"), filepath.Join(ws, "pyproject.toml"))
+	copyFileForTest(t, filepath.Join(realRoot, "uv.lock"), filepath.Join(ws, "uv.lock"))
 	copyFileForTest(t, filepath.Join(realRoot, "model", "IEEE13Nodeckt.dss"), filepath.Join(ws, "model", "IEEE13Nodeckt.dss"))
 	copyFileForTest(t, filepath.Join(realRoot, "scripts", "export_feeder_graph.py"), filepath.Join(ws, "scripts", "export_feeder_graph.py"))
 	copyFileForTest(t, filepath.Join(realRoot, "scripts", "der_models.py"), filepath.Join(ws, "scripts", "der_models.py"))
+	copyFileForTest(t, filepath.Join(realRoot, "scripts", "dhw_coupling.py"), filepath.Join(ws, "scripts", "dhw_coupling.py"))
+	copyFileForTest(t, filepath.Join(realRoot, "scripts", "preview_house_profile.py"), filepath.Join(ws, "scripts", "preview_house_profile.py"))
 	copyFileForTest(t, filepath.Join(realRoot, "scripts", "analyze_privacy.py"), filepath.Join(ws, "scripts", "analyze_privacy.py"))
 	copyFileForTest(t, filepath.Join(realRoot, "scripts", "generate_dissertation_plots.py"), filepath.Join(ws, "scripts", "generate_dissertation_plots.py"))
 	copyFileForTest(t, filepath.Join(realRoot, "scripts", "egot_sim.py"), filepath.Join(ws, "scripts", "egot_sim.py"))
@@ -731,3 +740,286 @@ func TestWorkbenchAllSixViewsHTTP200(t *testing.T) {
 		}
 	}
 }
+
+func TestHouseAndDHWProfileRoundTripAndValidation(t *testing.T) {
+	realRoot := repoRootDir(t)
+	ws := t.TempDir()
+	copyFileForTest(
+		t,
+		filepath.Join(realRoot, "config", "der_topology.example.json"),
+		filepath.Join(ws, "config", "der_topology.example.json"),
+	)
+	sslDir := filepath.Join(ws, "ssl")
+	if err := os.MkdirAll(sslDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = makeClientCert(t, sslDir)
+
+	cs := webui.NewConfigStore(ws, sslDir, nil)
+
+	// 1. Valid house + DHW profile upsert & JSON round-trip.
+	dhw := webui.DHWProfileSpec{
+		Enabled:          true,
+		Bedrooms:         4,
+		ClimateLocation:  "Phoenix-Sky Harbor Intl AP, AZ",
+		TankTempF:        135.0,
+		MixedTempF:       110.0,
+		StartDay:         200,
+		NumDays:          2,
+		Seed:             777,
+		IncludeDryer:     true,
+		DryerDelayMin:    12.0,
+		DryerDurationMin: 50.0,
+	}
+	savedRel, err := cs.UpsertHouse("", "house_sec_12", webui.HouseSpec{
+		Bus:        "sec_12",
+		LoadName:   "load_sec_12",
+		DHWProfile: &dhw,
+	})
+	if err != nil {
+		t.Fatalf("UpsertHouse valid failed: %v", err)
+	}
+	if savedRel != "data/topologies/active_topology.json" {
+		t.Fatalf("savedRel = %q, want data/topologies/active_topology.json", savedRel)
+	}
+
+	// Link a clothes washer DER to house_sec_12 with appliance_role="cw".
+	_, err = cs.UpsertDER(savedRel, "der_cw_12", webui.DERSpec{
+		Bus:           "sec_12",
+		HouseID:       "house_sec_12",
+		KV:            0.24,
+		Phases:        1,
+		ApplianceRole: "cw",
+		RatedKW:       0.8,
+	})
+	if err != nil {
+		t.Fatalf("UpsertDER with house_id + appliance_role failed: %v", err)
+	}
+
+	doc, _, err := cs.LoadTopology(savedRel)
+	if err != nil {
+		t.Fatalf("LoadTopology after round-trip: %v", err)
+	}
+	gotHouse, ok := doc.Houses["house_sec_12"]
+	if !ok || gotHouse.DHWProfile == nil {
+		t.Fatalf("house_sec_12 missing after round-trip: %+v", doc.Houses)
+	}
+	if gotHouse.LoadName != "load_sec_12" || gotHouse.DHWProfile.Bedrooms != 4 || gotHouse.DHWProfile.Seed != 777 {
+		t.Fatalf("unexpected house_sec_12 round-trip values: %+v / %+v", gotHouse, gotHouse.DHWProfile)
+	}
+	gotDER, ok := doc.DERs["der_cw_12"]
+	if !ok || gotDER.HouseID != "house_sec_12" || gotDER.ApplianceRole != "cw" || gotDER.DERType != "appliance" {
+		t.Fatalf("unexpected der_cw_12 round-trip values: %+v", gotDER)
+	}
+
+	hViews := cs.BuildHouseViews(doc)
+	foundView := false
+	for _, hv := range hViews {
+		if hv.ID == "house_sec_12" {
+			foundView = true
+			if !hv.HasExplicit || len(hv.MemberDERs) != 1 || hv.MemberDERs[0] != "der_cw_12" {
+				t.Fatalf("unexpected HouseView for house_sec_12: %+v", hv)
+			}
+		}
+	}
+	if !foundView {
+		t.Fatal("BuildHouseViews did not include house_sec_12")
+	}
+
+	// 2. Validation rejections for out-of-range DHW parameters and invalid appliance_role.
+	badBedrooms := dhw
+	badBedrooms.Bedrooms = 9
+	if _, err := cs.UpsertHouse(savedRel, "house_bad_br", webui.HouseSpec{Bus: "671", DHWProfile: &badBedrooms}); err == nil {
+		t.Error("expected validation error for bedrooms=9, got nil")
+	}
+
+	badTemps := dhw
+	badTemps.TankTempF = 105.0
+	badTemps.MixedTempF = 110.0
+	if _, err := cs.UpsertHouse(savedRel, "house_bad_t", webui.HouseSpec{Bus: "671", DHWProfile: &badTemps}); err == nil {
+		t.Error("expected validation error when tank_temp_f <= mixed_temp_f, got nil")
+	}
+
+	badYear := dhw
+	badYear.StartDay = 365
+	badYear.NumDays = 2
+	if _, err := cs.UpsertHouse(savedRel, "house_bad_day", webui.HouseSpec{Bus: "671", DHWProfile: &badYear}); err == nil {
+		t.Error("expected validation error when start_day + num_days - 1 > 365, got nil")
+	}
+
+	if _, err := cs.UpsertDER(savedRel, "der_bad_role", webui.DERSpec{
+		Bus:           "sec_12",
+		ApplianceRole: "toaster",
+	}); err == nil {
+		t.Error("expected validation error for unsupported appliance_role='toaster', got nil")
+	}
+}
+
+func TestHouseProfilePreviewEndpointsWithMockRunner(t *testing.T) {
+	realRoot := repoRootDir(t)
+	ws := t.TempDir()
+	copyFileForTest(
+		t,
+		filepath.Join(realRoot, "model", "IEEE13Nodeckt.dss"),
+		filepath.Join(ws, "model", "IEEE13Nodeckt.dss"),
+	)
+	copyFileForTest(
+		t,
+		filepath.Join(realRoot, "config", "der_topology.example.json"),
+		filepath.Join(ws, "config", "der_topology.example.json"),
+	)
+	sslDir := filepath.Join(ws, "ssl")
+	if err := os.MkdirAll(sslDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = makeClientCert(t, sslDir)
+
+	repo := store.New(filepath.Join(ws, "egot.db"))
+	if err := repo.Load(); err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	reg := registry.NewWithDB(repo.DB())
+	_ = reg.Load()
+	opSvc := operator.NewService(repo, reg)
+
+	wb, err := webui.New(webui.Options{
+		RepoRoot: ws,
+		SSLDir:   sslDir,
+		MTLSAddr: "localhost:8443",
+		UIAddr:   "127.0.0.1:8080",
+		Operator: opSvc,
+		Registry: reg,
+	})
+	if err != nil {
+		t.Fatalf("webui.New: %v", err)
+	}
+
+	var capturedReq webui.HousePreviewRequest
+	var capturedSeed int
+	wb.Configs.SetProfilePreviewRunner(func(_ context.Context, req webui.HousePreviewRequest) (*webui.HouseProfilePreview, error) {
+		capturedReq = req
+		raw, rErr := os.ReadFile(req.TopologyPath)
+		if rErr != nil {
+			return nil, rErr
+		}
+		var doc webui.TopologyDoc
+		if jErr := json.Unmarshal(raw, &doc); jErr != nil {
+			return nil, jErr
+		}
+		dhw := webui.DefaultDHWProfileSpec()
+		if h, ok := doc.Houses[req.HouseID]; ok && h.DHWProfile != nil {
+			dhw = *h.DHWProfile
+		}
+		capturedSeed = dhw.Seed
+		return &webui.HouseProfilePreview{
+			HouseID:       req.HouseID,
+			Bus:           "671",
+			LoadName:      "671",
+			LoadSource:    "opendss",
+			LoadNote:      "Matched OpenDSS Load.671",
+			StepSeconds:   req.StepSeconds,
+			Steps:         4,
+			DHWProfile:    dhw,
+			Timestamps:    []string{"2007-06-29T00:00:00", "2007-06-29T00:05:00", "2007-06-29T00:10:00", "2007-06-29T00:15:00"},
+			OrigKW:        []float64{3.2, 4.0, 2.5, 3.0},
+			DisaggBaseKW:  []float64{3.2, 0.0, 1.7, 3.0},
+			DERUncoordKW:  []float64{0.0, 4.5, 0.8, 0.0},
+			ModifiedNetKW: []float64{3.2, 4.5, 2.5, 3.0},
+			DeltaKW:       []float64{0.0, 4.0, 0.8, 0.0},
+			DeviceKW: map[string][]float64{
+				"water_heater": {0.0, 4.5, 0.0, 0.0},
+				"cw":           {0.0, 0.0, 0.8, 0.0},
+			},
+			ClampedSteps: []int{1},
+			HotVolumeGal: []float64{0.0, 8.4, 2.1, 0.0},
+			MainsTempF:   []float64{64.5, 64.5, 64.5, 64.5},
+			TankTempC:    []float64{54.0, 49.2, 50.8, 52.4},
+			ApplianceEvents: []webui.HouseApplianceEvent{
+				{LoadID: "cw-1", Device: "cw", StartStep: 2, EndStep: 8, StartTime: "2007-06-29T00:10:00", DurationMin: 30, HotVolumeGal: 5.2},
+				{LoadID: "dryer-1", Device: "dryer", StartStep: 10, EndStep: 19, StartTime: "2007-06-29T00:50:00", DurationMin: 45, HotVolumeGal: 0},
+			},
+			Summary: webui.HouseProfileSummary{
+				OrigKWh:          1.058,
+				DisaggBaseKWh:    0.658,
+				DERUncoordKWh:    0.442,
+				SubtractedKWh:    0.400,
+				TotalHotGal:      10.5,
+				MeanMainsTempF:   64.5,
+				MinTankTempC:     49.2,
+				MaxTankTempC:     54.0,
+				ClampedStepCount: 1,
+			},
+		}, nil
+	})
+
+	handler := wb.Handler()
+
+	// 1. GET /ui/ders renders HTTP 200 with House DHW & Load Disaggregation Preview panel.
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/ui/ders", nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /ui/ders status = %d, want 200", getRec.Code)
+	}
+	if !strings.Contains(getRec.Body.String(), "House DHW &amp; Load Disaggregation Preview") {
+		t.Fatalf("GET /ui/ders missing House DHW preview panel")
+	}
+
+	// 2. POST /ui/api/ders/profile-preview JSON contract (with regen_seed=true).
+	jsonBody := `{"dss":"model/IEEE13Nodeckt.dss","topology":"config/der_topology.example.json","house_id":"house_671","step_seconds":300,"steps":288,"regen_seed":true}`
+	apiReq := httptest.NewRequest(http.MethodPost, "/ui/api/ders/profile-preview", strings.NewReader(jsonBody))
+	apiReq.Header.Set("Content-Type", "application/json")
+	apiRec := httptest.NewRecorder()
+	handler.ServeHTTP(apiRec, apiReq)
+	if apiRec.Code != http.StatusOK {
+		t.Fatalf("POST /ui/api/ders/profile-preview status = %d, body = %s", apiRec.Code, apiRec.Body.String())
+	}
+	var gotPreview webui.HouseProfilePreview
+	if err := json.Unmarshal(apiRec.Body.Bytes(), &gotPreview); err != nil {
+		t.Fatalf("decode preview JSON: %v", err)
+	}
+	if gotPreview.HouseID != "house_671" || len(gotPreview.OrigKW) != 4 || len(gotPreview.ClampedSteps) != 1 {
+		t.Fatalf("unexpected preview JSON payload: %+v", gotPreview)
+	}
+	if capturedReq.HouseID != "house_671" || capturedSeed == 42 || gotPreview.DHWProfile.Seed != capturedSeed {
+		t.Fatalf("expected regen_seed to rotate seed away from 42, got capturedSeed=%d previewSeed=%d", capturedSeed, gotPreview.DHWProfile.Seed)
+	}
+
+	// 3. POST /ui/partials/ders/profile-preview HTML fragment contract.
+	form := url.Values{
+		"dss":              {"model/IEEE13Nodeckt.dss"},
+		"topology":         {"config/der_topology.example.json"},
+		"house_id":         {"house_671"},
+		"bus":              {"671"},
+		"load_name":        {"671"},
+		"bedrooms":         {"3"},
+		"climate_location": {"Denver Intl AP, CO"},
+		"tank_temp_f":      {"130.0"},
+		"mixed_temp_f":     {"110.0"},
+		"start_day":        {"180"},
+		"num_days":         {"1"},
+		"seed":             {"42"},
+	}
+	partReq := httptest.NewRequest(http.MethodPost, "/ui/partials/ders/profile-preview", strings.NewReader(form.Encode()))
+	partReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	partReq.Header.Set("HX-Request", "true")
+	partRec := httptest.NewRecorder()
+	handler.ServeHTTP(partRec, partReq)
+	if partRec.Code != http.StatusOK {
+		t.Fatalf("POST /ui/partials/ders/profile-preview status = %d, body = %s", partRec.Code, partRec.Body.String())
+	}
+	htmlOut := partRec.Body.String()
+	for _, want := range []string{
+		"canvas-house-disagg",
+		"canvas-house-dhw-strip",
+		"drawHouseDisaggChart",
+		"Clamped: 1 / 4 steps",
+		"cw · step 2–8",
+		"dryer · step 10–19",
+	} {
+		if !strings.Contains(htmlOut, want) {
+			t.Errorf("preview HTML partial missing %q", want)
+		}
+	}
+}
+

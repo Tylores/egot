@@ -29,14 +29,20 @@ All active IEEE 2030.5 function sets and the operator scheduler/settlement engin
 
 ### Quick Start
 
-1. **Generate local mTLS certificates** (requires `openssl`):
+1. **Sync the `uv` Python environment** (installs `opendssdirect.py`, `Tylores/dhw-event-gen`, `numpy`, `pandas`, `matplotlib`, `pytest`, and `ruff` from `pyproject.toml` / `uv.lock`):
+   ```shell
+   uv sync   # or: make uv-sync
+   ```
+   All Go Workbench subprocesses invoke Python strictly via `uv run python <script>` (override the binary path via `EGOT_UV_BIN=/path/to/uv` if needed).
+
+2. **Generate local mTLS certificates** (requires `openssl`):
    ```shell
    make ssl-refresh
    make ssl-clients N=5   # ssl/client-0001.crt ... ssl/client-0005.crt
    ```
    `scripts/gen-ssl.sh` issues `ssl/server.crt` with SANs `DNS:egot.internal.com,DNS:localhost,IP:127.0.0.1` so Python clients connecting to `https://localhost:8443` verify the server certificate cleanly.
 
-2. **Build and run `egot-server` (mTLS protocol + embedded Workbench Web UI):**
+3. **Build and run `egot-server` (mTLS protocol + embedded Workbench Web UI):**
    ```shell
    make build-server
    make run-server
@@ -48,14 +54,12 @@ All active IEEE 2030.5 function sets and the operator scheduler/settlement engin
    # make run-server EGOT_ADDR=localhost:8443 EGOT_UI_ADDR=127.0.0.1:8080 EGOT_DB=data/egot.db EGOT_SSL=./ssl
    ```
 
-3. **Run tests:**
+4. **Run Go & Python test suites:**
    ```shell
    go vet ./...
    go test -race ./...
-   python3 -m py_compile scripts/der_models.py scripts/egot_sim.py scripts/analyze_privacy.py \
-     scripts/generate_dissertation_plots.py scripts/export_feeder_graph.py scripts/gen_topology.py \
-     scripts/test_egot_sim_live.py scripts/test_research_instrumentation.py
-   python3 -m unittest -v scripts/test_egot_sim_live.py scripts/test_research_instrumentation.py
+   uv run ruff check scripts/
+   uv run pytest
    ```
 
 ## Embedded Workbench Web UI (`internal/webui`)
@@ -65,8 +69,9 @@ All active IEEE 2030.5 function sets and the operator scheduler/settlement engin
 - **`/ui/feeders` — Network & Feeder Manager:**
   - Select local feeders (`model/IEEE13Nodeckt.dss` or downloaded `feeders/**/Master.dss`), overlay solved per-unit (`pu`) bus voltages from any saved run, pan/zoom an HTML5 `<canvas>` topology graph (1,000–5,000+ SMART-DS buses with spatial hit-testing and primary/secondary filtering), and click any bus to place or move a DER before running.
   - Browse `s3://oedi-data-lake/SMART-DS/v1.0/` over unsigned HTTPS (`2016/`, `2017/`, `2018/` → region → subregion → `scenarios/base_timeseries/opendss/` → feeder), read the cached `SMART-DS/v1.0/User_Guide/Readme.md` model selection guide, and download individual feeder prefixes (+ required parent `Master.dss`, `Buscoords.dss`, `LoadShapes.dss` **and all `LoadShapes.dss`-referenced time-series profile CSVs** into gitignored `feeders/<year>/<region>/<subregion>/profiles/<filename>`).
-- **`/ui/ders` — DER Fleet & Schedules:**
-  - Edit the active DER topology JSON (`bus`, `kv` defaulting to `0.24`, `phases`, `der_type`, `rated_kw`/`rated_kvar`, custom `[[v_pu, q_pu], ...]` Volt-Var curves, physics parameters, and `FlowReservation` schedule windows), or mint client certs and sync canonical `LFDI` / 12-digit §6.3.3 `SFDI` identities directly into the SQLite `authorized_devices` registry.
+- **`/ui/ders` — DER Fleet, House DHW Schedules & Load Disaggregation Preview:**
+  - Edit the active DER topology JSON (`bus`, `house_id`, `appliance_role`, `kv` defaulting to `0.24`, `phases`, `der_type`, `rated_kw`/`rated_kvar`, custom `[[v_pu, q_pu], ...]` Volt-Var curves, physics parameters, and `FlowReservation` schedule windows), or mint client certs and sync canonical `LFDI` / 12-digit §6.3.3 `SFDI` identities directly into the SQLite `authorized_devices` registry.
+  - Configure house-level [`Tylores/dhw-event-gen`](https://github.com/Tylores/dhw-event-gen) parameters (`bedrooms`, `climate_location`, `start_day`, `tank_temp_f`, `mixed_temp_f`, `seed`, `include_dryer`, `load_name`) and click **Preview Profile** or **New Seed** (`POST /ui/api/ders/profile-preview`) to inspect a 24-hour 5-minute **Original vs. Disaggregated Base Load** highlighted chart, clamp markers, hot-water draw bars (`gal / 5-min`), and color-coded `cw` / `dw` / `dryer` cycle timeline blocks.
 - **`/ui/scenarios` — Scenario Builder & Run Controls:**
   - Launch or stop managed runs (`baseline`, `volt-var`, `eim`, `day-ahead`, `reserve`, `blackstart`) with seeded presets (`config/scenarios/*.json`), `--mock-dss` toggle, **pre-run clean-slate DB reset** (clears operational `kv`, resets `SimClock`, preserves `authorized_devices`, and re-seeds `TariffProfile`), live SSE step/log streaming, and automatic post-run `traffic_stats.json` + ESI privacy report generation into `data/runs/<runID>/`.
 - **`/ui/traffic` — Protocol Traffic & Latency Inspector:**
@@ -80,6 +85,7 @@ All active IEEE 2030.5 function sets and the operator scheduler/settlement engin
 
 1. **Start `egot-server` with the Workbench UI:**
    ```shell
+   uv sync
    make ssl-refresh && make ssl-clients N=5
    ./bin/egot-server -addr localhost:8443 -ui-addr 127.0.0.1:8080 -db data/egot.db -ssl ./ssl
    ```
@@ -89,20 +95,31 @@ All active IEEE 2030.5 function sets and the operator scheduler/settlement engin
    - Drill down (e.g., `2018/` → `AUS/` → `P1R/` → `scenarios/` → `base_timeseries/` → `opendss/` → `p1rhs0_1247/` → `p1rhs0_1247--p1rdt5663/`) and click **Download Feeder** (automatically downloads feeder `.dss` files plus every `profiles/*.csv` referenced inside `LoadShapes.dss`).
    - Once completed, select the feeder in the top dropdown, filter to **Secondary Only (≤ 0.65 kV)** on the Canvas, and click buses to assign DERs at `0.24 kV`.
 
-3. **Run a Baseline + Grid Service Pair (UI or CLI):**
+3. **Preview House DHW & Disaggregated Base Load (UI or CLI):**
+   - In **DER Fleet & Schedules** (`/ui/ders`), select a house in the **House DHW & Load Disaggregation Preview** panel, map `load_name` to an OpenDSS residential `Load.<load_name>`, and click **Preview Profile** (or **New Seed**).
+   - Or generate the 24-hour preview JSON via CLI:
+     ```shell
+     uv run python scripts/preview_house_profile.py \
+       --dss model/IEEE13Nodeckt.dss \
+       --topology config/der_topology.example.json \
+       --house-id house_671 \
+       --step-seconds 300 --steps 288
+     ```
+
+4. **Run a Baseline + Grid Service Pair (UI or CLI):**
    - **In the UI (`/ui/scenarios`):** Click the **Baseline (Zero DER Dispatch, 12x5m)** preset → ensure **Clean-slate DB reset before run** is checked → click **Start Live mTLS Run**. After completion, select **Voltage Management — Closed-Loop Volt-Var (12x5m)** (or **EIM**) and click **Start Live mTLS Run**.
    - **Or via CLI into distinct run folders:**
      ```shell
-     python3 scripts/egot_sim.py --mode live --dss model/IEEE13Nodeckt.dss \
+     uv run python scripts/egot_sim.py --mode live --dss model/IEEE13Nodeckt.dss \
        --server https://localhost:8443 --ca ssl/ca.crt --topology config/der_topology.json \
        --scenario baseline --step-seconds 300 --steps 12 --workers 5 --out-dir data/runs/manual-baseline
 
-     python3 scripts/egot_sim.py --mode live --dss model/IEEE13Nodeckt.dss \
+     uv run python scripts/egot_sim.py --mode live --dss model/IEEE13Nodeckt.dss \
        --server https://localhost:8443 --ca ssl/ca.crt --topology config/der_topology.json \
        --scenario volt-var --step-seconds 300 --steps 12 --workers 5 --out-dir data/runs/manual-volt-var
      ```
 
-4. **Compare Baseline vs. Grid Service & Export LaTeX Figures:**
+5. **Compare Baseline vs. Grid Service & Export LaTeX Figures:**
    - Open **Baseline Comparison** (`/ui/compare`), select Run A (`baseline`) and Run B (`volt-var`), and click **Export Aligned Diff CSV** or **Export LaTeX Figures (PNG + EPS)**.
 
 ### Host Entry (Optional)
@@ -132,16 +149,17 @@ The 6 GMLC common grid services are documented across all 5 ESI phases in `lifec
 - `lifecycles/frequency_response.md` (`DER`/`DERP` Frequency-Watt — readable/configurable via `DER`/`DERCurve` routes; transient dynamics are out of scope for OpenDSS steady-state simulation)
 - `lifecycles/voltage_management.md` (`DER`/`DERP` Volt-Var `CurveType=11` — closed-loop in OpenDSS)
 
-## Physics-Based DER Models, ESI Privacy Post-Processing & LaTeX Figures
+## Physics-Based DER Models, DHW Disaggregation, ESI Privacy & LaTeX Figures
 
-### 1. Physics-Based DER State Models (`scripts/der_models.py` & `docs/der_models.md`)
+### 1. Physics-Based DER State Models & `dhw-event-gen` Coupling (`scripts/der_models.py`, `scripts/dhw_coupling.py` & `docs/der_models.md`)
 
-When `der_type` is specified on a DER entry in `--topology` (`water_heater`, `hvac`, `battery`, `pv`, or `appliance`), `scripts/egot_sim.py` steps an explicit discrete-time physical state model (and falls back to generic profile dispatch when `der_type` is omitted):
+When `der_type` (or `appliance_role`) is specified on a DER entry in `--topology` (`water_heater`, `hvac`, `battery`, `pv`, or `appliance`: `cw`, `dw`, `dryer`), `scripts/egot_sim.py` steps an explicit discrete-time physical state model (and falls back to generic profile dispatch when omitted):
 
-- **`water_heater` & `hvac`:** 1st-order Equivalent Thermal Parameter (ETP) model with hysteresis deadband $[T_{\min}, T_{\max}]$, dynamic thermal-headroom `/edev/{id}/lsl` & `FlowReservationRequest` sizing, safety comfort overrides, and emergent **post-DR thermal rebound** after load-shed events.
-- **`battery`:** State-of-charge ($\text{SoC}$) integrator with `capacity_kwh`, `[soc_min, soc_max]`, and asymmetric efficiencies $(\eta_c, \eta_d)$ clamping active bids/dispatch and inverter apparent-power reactive headroom.
-- **`pv`:** Simulated-clock solar irradiance profile $P_{\text{avail}}(t)$ with IEEE 1547-2018 apparent-power circle clamping $|Q| \le \sqrt{S_{\text{rated}}^2 - P^2}$ during closed-loop Volt-Var (`CurveType=11`).
-- **`appliance`:** Discrete multi-stage load cycle (`cycle_kw: [...]`, e.g., washer/dryer stages) bidding exact remaining cycle energy without padded bids.
+- **`water_heater` (`WaterHeaterModel`) & `hvac` (`ETPThermalModel`):** 1st-order Equivalent Thermal Parameter (ETP) model with hysteresis deadband $[T_{\min}, T_{\max}]$, physical hot-water draw heat removal $Q_{\text{draw}}(t)$ driven by `Tylores/dhw-event-gen` `(hot_volume_gal, mains_temp_f)` schedules, dynamic thermal-headroom `/edev/{id}/lsl` & `FlowReservationRequest` sizing, and emergent **post-DR thermal rebound**.
+- **`battery` (`BatteryStorageModel`):** State-of-charge ($\text{SoC}$) integrator with `capacity_kwh`, `[soc_min, soc_max]`, and asymmetric efficiencies $(\eta_c, \eta_d)$ clamping active bids/dispatch and inverter apparent-power reactive headroom.
+- **`pv` (`SolarPVModel`):** Simulated-clock solar irradiance profile $P_{\text{avail}}(t)$ with IEEE 1547-2018 apparent-power circle clamping $|Q| \le \sqrt{S_{\text{rated}}^2 - P^2}$ during closed-loop Volt-Var (`CurveType=11`).
+- **`appliance` (`ApplianceModel` — `cw`, `dw`, `dryer`):** Discrete multi-stage load cycles triggered by `extract_appliance_start_times` from the house's shared `(house_id, seed)` `dhw-event-gen` schedule, bidding exact remaining cycle energy without padded bids.
+- **Option B — Disaggregated Base Load (Zero CSV Mutation):** When a house enables `dhw_profile`, an uncoordinated shadow pass computes $P_{\text{der,uncoord}}(t) \ge 0\;\text{kW}$ and updates `Load.<load_name>.kW = max(0, P_orig(t) - P_der_uncoord(t))` in OpenDSS memory at every step (never mutating source SMART-DS `.csv` files) while applying each controllable DER's full physical load to `Generator.<der>.kW`.
 
 Full equations, parameter defaults, IEEE 2030.5 resource mappings, and academic references are documented in [docs/der_models.md](docs/der_models.md).
 
@@ -150,7 +168,7 @@ Full equations, parameter defaults, IEEE 2030.5 resource mappings, and academic 
 Every live run automatically writes `traffic_stats.json`, `privacy_report.json`, and a booktabs LaTeX table `privacy_table.tex` into `<out-dir>` (and can also be re-run standalone with custom quantization bins):
 
 ```shell
-python3 scripts/analyze_privacy.py \
+uv run python scripts/analyze_privacy.py \
   --run-dir data/runs/manual-volt-var \
   --baseline-run-dir data/runs/manual-baseline \
   --p-bin-kw 2.0 --t-bin-s 300 --e-bin-kwh 0.25
@@ -161,7 +179,7 @@ python3 scripts/analyze_privacy.py \
 Generate all four two-panel dissertation figures (`voltage_losses_comparison`, `energy_settlement`, `protocol_overhead`, and `privacy_analysis`) in **both 300-DPI `.png` and vector `.eps`** formats:
 
 ```shell
-python3 scripts/generate_dissertation_plots.py \
+uv run python scripts/generate_dissertation_plots.py \
   --baseline data/runs/manual-baseline \
   --service data/runs/manual-volt-var \
   --out-dir data/figures
@@ -177,7 +195,7 @@ python3 scripts/generate_dissertation_plots.py \
 make ssl-refresh
 make ssl-clients N=5
 
-python3 scripts/gen_topology.py \
+uv run python scripts/gen_topology.py \
   --ssl-dir ssl \
   --feeder IEEE13Nodeckt \
   --default-kv 0.24 \
@@ -186,7 +204,7 @@ python3 scripts/gen_topology.py \
   --output config/der_topology.json
 ```
 
-See [config/der_topology.example.json](config/der_topology.example.json) for the schema (`feeder`, `default_kv`, `node_capacities`, `ders` with `bus`, `kv`, `phases`, `cert`, `key`, `lfdi`, and 12-digit §6.3.3 `sfdi`, plus optional `der_type` and model overrides).
+See [config/der_topology.example.json](config/der_topology.example.json) for the schema (`feeder`, `default_kv`, `node_capacities`, optional `houses` with `dhw_profile`, and `ders` with `bus`, `house_id`, `appliance_role`, `kv`, `phases`, `cert`, `key`, `lfdi`, and 12-digit §6.3.3 `sfdi`, plus optional `der_type` and model overrides).
 
 > **Swapping in OEDISI / SMART-DS Feeders & Secondary Base Voltage (`0.24 kV`):**
 > No IEEE 13-node bus name (`671`) is hardcoded in live mode — point `--dss` at your OEDISI / SMART-DS master `.dss` file and pass a matching `--topology` JSON mapping DERs to secondary bus names. `default_kv` defaults to `0.24` kV (standard secondary) and is never silently overridden to `2.4` kV. On primary-only models such as `model/IEEE13Nodeckt.dss` where bus `671` operates at 4.16 kV L-L (2.4 kV L-N), either attach DERs to secondary buses behind a service transformer or explicitly set per-DER `kv` in your topology JSON.
@@ -201,7 +219,7 @@ make run-server
 
 ```shell
 # 5-minute EIM (alternating injection / load absorption across steps)
-python3 scripts/egot_sim.py \
+uv run python scripts/egot_sim.py \
   --mode live \
   --dss model/IEEE13Nodeckt.dss \
   --server https://localhost:8443 \
@@ -214,7 +232,7 @@ python3 scripts/egot_sim.py \
   --out-dir data/runs/eim-run
 
 # Closed-loop Volt-Var (CurveType=11: AllBusMagPu -> local curve eval -> kvar -> Solve -> MUP)
-python3 scripts/egot_sim.py \
+uv run python scripts/egot_sim.py \
   --mode live \
   --dss model/IEEE13Nodeckt.dss \
   --server https://localhost:8443 \
@@ -230,12 +248,12 @@ python3 scripts/egot_sim.py \
 # Use --workers 1 for deterministic debugging, or --mock-dss to smoke-test without opendssdirect.
 ```
 
-Each live run exports step-level metrics (bus min/avg/max `pu`, losses `kW`, scheduled vs. `MUP`-verified `kWh`/`kvarh`, settled `Bill`/`PPY` credit, per-DER internal physics `der_state_trace`, and per-step HTTP status counts + p50/p95 latency) to `<out-dir>/<scenario>_steps.csv`, `<out-dir>/<scenario>_summary.json`, `<out-dir>/traffic_stats.json`, `<out-dir>/privacy_report.json`, and `<out-dir>/privacy_table.tex`.
+Each live run exports step-level metrics (bus min/avg/max `pu`, losses `kW`, scheduled vs. `MUP`-verified `kWh`/`kvarh`, settled `Bill`/`PPY` credit, per-DER internal physics `der_state_trace`, Option B `disaggregation` diagnostics, and per-step HTTP status counts + p50/p95 latency) to `<out-dir>/<scenario>_steps.csv`, `<out-dir>/<scenario>_summary.json`, `<out-dir>/traffic_stats.json`, `<out-dir>/privacy_report.json`, and `<out-dir>/privacy_table.tex`.
 
 ### Offline CSV Replay (Backward Compatible)
 
 ```shell
-python3 scripts/egot_sim.py --mode offline --dss model/IEEE13Nodeckt.dss
+uv run python scripts/egot_sim.py --mode offline --dss model/IEEE13Nodeckt.dss
 ```
 
 ### IEEE 2030.5 `FlowDirection` Sign Conventions
