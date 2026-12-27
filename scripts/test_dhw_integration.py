@@ -444,6 +444,50 @@ class TestDHWPhysicsAndDisaggregation(unittest.TestCase):
         self.assertEqual(len(payload["mains_temp_f"]), 288)
         self.assertGreater(payload["summary"]["total_hot_gal"], 0.0)
 
+    def test_gen_topology_fleet_distributor_mirrors_go_schema(self) -> None:
+        """Verify scripts/gen_topology.py mirrors the Go FleetDistributionConfig schema."""
+        buses = [
+            {"id": "sourcebus", "x": 0.0, "y": 0.0, "has_coord": True, "kv_base": 115.0, "is_secondary": False},
+            {"id": "sub_pri", "x": 50.0, "y": 0.0, "has_coord": True, "kv_base": 12.47, "is_secondary": False},
+        ]
+        branches = [{"name": "sub_tx", "from": "sourcebus", "to": "sub_pri", "kind": "transformer"}]
+        for lat in range(1, 11):
+            pbus = f"pri_lat_{lat:02d}"
+            lx, ly = 200.0 + lat * 150.0, float((lat % 3) * 120.0)
+            buses.append({"id": pbus, "x": lx, "y": ly, "has_coord": True, "kv_base": 12.47, "is_secondary": False})
+            branches.append({"name": f"line_{lat:02d}", "from": "sub_pri", "to": pbus, "kind": "line"})
+            for h in range(1, 21):
+                sbus = f"sec_l{lat:02d}_h{h:02d}"
+                buses.append({"id": sbus, "x": lx + h * 5.0, "y": ly, "has_coord": True, "kv_base": 0.24, "is_secondary": True})
+                branches.append({"name": f"tx_{lat:02d}", "from": pbus, "to": sbus, "kind": "transformer"})
+        graph = {"feeder": "SMARTDS_200_homes", "buses": buses, "branches": branches}
+
+        cfg = gen_topology.default_fleet_distribution_config("mid_2030")
+        cfg["spatial_mode"] = "clustered"
+        cfg["peer_alpha"] = 0.70
+        cfg["pair_bess_with_pv"] = True
+        cfg["mtls_mode"] = "hems_per_home"
+        cfg["seed"] = 20305
+
+        topo_a = gen_topology.distribute_fleet_on_graph(graph, cfg, ssl_dir="")
+        topo_b = gen_topology.distribute_fleet_on_graph(graph, cfg, ssl_dir="")
+        self.assertEqual(topo_a, topo_b)
+        self.assertEqual(len(topo_a["houses"]), 200)
+        self.assertTrue(all(h["dhw_profile"]["enabled"] for h in topo_a["houses"].values()))
+        self.assertEqual(topo_a["mtls_mode"], "hems_per_home")
+
+        pv_houses = {d["house_id"] for d in topo_a["ders"].values() if d["der_type"] == "pv"}
+        bess_houses = {d["house_id"] for d in topo_a["ders"].values() if d["der_type"] == "battery"}
+        self.assertEqual(len(pv_houses), 40)
+        self.assertEqual(len(bess_houses), 20)
+        self.assertTrue(bess_houses.issubset(pv_houses))
+
+        # Verify HEMS-per-home shares one client cert across all DERs in the same house
+        certs_by_house: dict[str, set[str]] = {}
+        for d in topo_a["ders"].values():
+            certs_by_house.setdefault(d["house_id"], set()).add(d["cert"])
+        self.assertTrue(all(len(cset) == 1 for cset in certs_by_house.values()))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

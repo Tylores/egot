@@ -1023,3 +1023,311 @@ func TestHouseProfilePreviewEndpointsWithMockRunner(t *testing.T) {
 	}
 }
 
+func makeSyntheticSMARTDSGraph(numLaterals, homesPerLateral int) *webui.FeederGraph {
+	buses := make([]webui.FeederBus, 0, 2+numLaterals*(1+homesPerLateral))
+	branches := make([]webui.FeederBranch, 0, 1+numLaterals*(1+homesPerLateral))
+
+	x0, y0 := 0.0, 0.0
+	x1, y1 := 100.0, 0.0
+	buses = append(buses,
+		webui.FeederBus{ID: "sourcebus", X: &x0, Y: &y0, HasCoord: true, KVBase: 115.0, IsSecondary: false},
+		webui.FeederBus{ID: "sub_pri", X: &x1, Y: &y1, HasCoord: true, KVBase: 12.47, IsSecondary: false},
+	)
+	branches = append(branches, webui.FeederBranch{Name: "sub_tx", From: "sourcebus", To: "sub_pri", Kind: "transformer"})
+
+	for l := 0; l < numLaterals; l++ {
+		latBus := fmt.Sprintf("pri_lat_%02d", l+1)
+		lx := 300.0 + float64(l)*220.0
+		ly := float64((l%4)-1) * 180.0
+		buses = append(buses, webui.FeederBus{
+			ID: latBus, X: &lx, Y: &ly, HasCoord: true, KVBase: 12.47, IsSecondary: false,
+		})
+		branches = append(branches, webui.FeederBranch{
+			Name: fmt.Sprintf("line_lat_%02d", l+1), From: "sub_pri", To: latBus, Kind: "line",
+		})
+
+		txName := fmt.Sprintf("tx_lat_%02d", l+1)
+		for h := 0; h < homesPerLateral; h++ {
+			secBus := fmt.Sprintf("sec_l%02d_h%03d", l+1, h+1)
+			hx := lx + 40.0 + float64(h%10)*12.0
+			hy := ly + float64(h/10)*12.0
+			buses = append(buses, webui.FeederBus{
+				ID: secBus, X: &hx, Y: &hy, HasCoord: true, KVBase: 0.24, IsSecondary: true,
+			})
+			branches = append(branches, webui.FeederBranch{
+				Name: txName, From: latBus, To: secBus, Kind: "transformer",
+			})
+		}
+	}
+
+	return &webui.FeederGraph{
+		Feeder:         fmt.Sprintf("SMARTDS_%d_homes", numLaterals*homesPerLateral),
+		DSSPath:        "feeders/synthetic/Master.dss",
+		Source:         "synthetic",
+		HasCoordinates: true,
+		Buses:          buses,
+		Branches:       branches,
+	}
+}
+
+func lateralPVVariance(doc *webui.TopologyDoc, graph *webui.FeederGraph) float64 {
+	resBuses := make([]webui.FeederBus, 0)
+	for _, b := range graph.Buses {
+		if b.IsSecondary {
+			resBuses = append(resBuses, b)
+		}
+	}
+	busLat, latOrder, _ := webui.AssignBusLaterals(graph, resBuses)
+	latTotals := make(map[string]int, len(latOrder))
+	latPV := make(map[string]int, len(latOrder))
+	for _, b := range resBuses {
+		lat := busLat[strings.ToLower(b.ID)]
+		latTotals[lat]++
+	}
+	for _, sp := range doc.DERs {
+		if sp.DERType == "pv" {
+			lat := busLat[strings.ToLower(sp.Bus)]
+			latPV[lat]++
+		}
+	}
+	rates := make([]float64, 0, len(latOrder))
+	var sum float64
+	for _, lat := range latOrder {
+		if latTotals[lat] == 0 {
+			continue
+		}
+		r := float64(latPV[lat]) / float64(latTotals[lat])
+		rates = append(rates, r)
+		sum += r
+	}
+	if len(rates) == 0 {
+		return 0
+	}
+	mean := sum / float64(len(rates))
+	var sq float64
+	for _, r := range rates {
+		d := r - mean
+		sq += d * d
+	}
+	return sq / float64(len(rates))
+}
+
+func TestFleetDistributorEndpoint_ReproducibilityDHWPairingAndClustering(t *testing.T) {
+	realRoot := repoRootDir(t)
+	ws := t.TempDir()
+	copyFileForTest(
+		t,
+		filepath.Join(realRoot, "config", "der_topology.example.json"),
+		filepath.Join(ws, "config", "der_topology.example.json"),
+	)
+	sslDir := filepath.Join(ws, "ssl")
+	if err := os.MkdirAll(sslDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = makeClientCert(t, sslDir)
+
+	repo := store.New(filepath.Join(ws, "egot.db"))
+	if err := repo.Load(); err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	reg := registry.NewWithDB(repo.DB())
+	_ = reg.Load()
+	opSvc := operator.NewService(repo, reg)
+
+	wb, err := webui.New(webui.Options{
+		RepoRoot: ws,
+		SSLDir:   sslDir,
+		MTLSAddr: "localhost:8443",
+		UIAddr:   "127.0.0.1:8080",
+		Operator: opSvc,
+		Registry: reg,
+	})
+	if err != nil {
+		t.Fatalf("webui.New: %v", err)
+	}
+
+	// 16 laterals x 25 secondary homes = 400 residential homes.
+	synthGraph := makeSyntheticSMARTDSGraph(16, 25)
+	wb.Configs.SetGraphExtractor(func(_ context.Context, _, _ string) (*webui.FeederGraph, error) {
+		// Return a fresh copy of buses so enrichment doesn't mutate shared test state.
+		cp := *synthGraph
+		cp.Buses = append([]webui.FeederBus(nil), synthGraph.Buses...)
+		cp.Branches = append([]webui.FeederBranch(nil), synthGraph.Branches...)
+		return &cp, nil
+	})
+
+	handler := wb.Handler()
+
+	// 0. Verify embedded static house_schematic.jpg serves HTTP 200 JPEG bytes.
+	imgRec := httptest.NewRecorder()
+	handler.ServeHTTP(imgRec, httptest.NewRequest(http.MethodGet, "/ui/static/house_schematic.jpg", nil))
+	if imgRec.Code != http.StatusOK {
+		t.Fatalf("GET /ui/static/house_schematic.jpg status = %d, want 200", imgRec.Code)
+	}
+	if imgBytes := imgRec.Body.Bytes(); len(imgBytes) < 100 || imgBytes[0] != 0xFF || imgBytes[1] != 0xD8 {
+		t.Fatalf("house_schematic.jpg did not return valid JPEG data (len=%d)", len(imgBytes))
+	}
+
+	postDistribute := func(body string) (*webui.TopologyDoc, webui.DistributionSummary) {
+		req := httptest.NewRequest(http.MethodPost, "/ui/api/ders/distribute", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /ui/api/ders/distribute status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			TopologyPath string                    `json:"topology_path"`
+			Summary      webui.DistributionSummary `json:"summary"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode distribute response: %v", err)
+		}
+		doc, _, err := wb.Configs.LoadTopology(resp.TopologyPath)
+		if err != nil {
+			t.Fatalf("LoadTopology(%s): %v", resp.TopologyPath, err)
+		}
+		return doc, resp.Summary
+	}
+
+	// 1. Deterministic reproducibility for the same seed.
+	clusteredPayload := `{"preset":"mid_2030","feeder_dss":"feeders/synthetic/Master.dss","spatial_mode":"clustered","peer_alpha":0.70,"pair_bess_with_pv":true,"mtls_mode":"hems_per_home","seed":20305}`
+	docA, sumA := postDistribute(clusteredPayload)
+	docB, sumB := postDistribute(clusteredPayload)
+
+	rawA, _ := json.Marshal(docA)
+	rawB, _ := json.Marshal(docB)
+	if !bytes.Equal(rawA, rawB) {
+		t.Fatalf("expected deterministic identical topology for identical seed; summaries A=%+v B=%+v", sumA, sumB)
+	}
+
+	// 2. 100% dhw-event-gen assignment across all 400 homes.
+	if sumA.FeederHomes != 400 || sumA.DHWHomes != 400 || len(docA.Houses) != 400 {
+		t.Fatalf("expected 400/400 homes with dhw-event-gen enabled, got homes=%d dhw=%d map=%d", sumA.FeederHomes, sumA.DHWHomes, len(docA.Houses))
+	}
+	for hid, h := range docA.Houses {
+		if h.DHWProfile == nil || !h.DHWProfile.Enabled {
+			t.Fatalf("house %s missing enabled dhw_profile", hid)
+		}
+	}
+
+	// 3. Target fleet-wide adoption accuracy (+/- 1 home) in clustered mode: PV=20% (80), BESS=10% (40).
+	if math.Abs(float64(sumA.PVCount-80)) > 1 {
+		t.Errorf("clustered PV count = %d, want 80 (+/-1)", sumA.PVCount)
+	}
+	if math.Abs(float64(sumA.BESSCount-40)) > 1 {
+		t.Errorf("clustered BESS count = %d, want 40 (+/-1)", sumA.BESSCount)
+	}
+
+	// 4. BESS-with-PV pairing rate must be significantly higher than random (~20%) when enabled.
+	if sumA.BESSCount == 0 {
+		t.Fatal("expected non-zero BESS count")
+	}
+	pairingRate := float64(sumA.BESSPairedPV) / float64(sumA.BESSCount)
+	if pairingRate < 0.95 {
+		t.Errorf("expected BESS-with-PV pairing rate >= 0.95 (when BESS 10%% <= PV 20%%), got %.3f (%d/%d)", pairingRate, sumA.BESSPairedPV, sumA.BESSCount)
+	}
+
+	// 5. HEMS-per-home mTLS granularity uses fewer clients than total DERs.
+	if sumA.MTLSMode != webui.MTLSModeHEMSPerHome || sumA.MTLSClients >= sumA.DistributedDERs || sumA.MTLSClients == 0 {
+		t.Errorf("expected hems_per_home mTLS clients < DERs, got clients=%d ders=%d mode=%s", sumA.MTLSClients, sumA.DistributedDERs, sumA.MTLSMode)
+	}
+
+	// 6. Clustered peer-effect mode produces higher inter-lateral variance than Uniform mode at the same fleet adoption %.
+	uniformPayload := `{"preset":"mid_2030","feeder_dss":"feeders/synthetic/Master.dss","spatial_mode":"uniform","peer_alpha":0.0,"pair_bess_with_pv":true,"mtls_mode":"per_der","seed":20305}`
+	docUniform, sumUniform := postDistribute(uniformPayload)
+	if sumUniform.MTLSClients != sumUniform.DistributedDERs {
+		t.Errorf("expected per_der mTLS clients == DistributedDERs, got %d vs %d", sumUniform.MTLSClients, sumUniform.DistributedDERs)
+	}
+
+	varClustered := lateralPVVariance(docA, synthGraph)
+	varUniform := lateralPVVariance(docUniform, synthGraph)
+	if varClustered <= varUniform*2.0 {
+		t.Errorf("expected clustered inter-lateral PV variance (%.5f) >> uniform variance (%.5f)", varClustered, varUniform)
+	}
+
+	// 7. GET /ui/ders renders interactive cutaway studio (1344x756 SVG, 6 zones, ESI 2030.5, 3 presets).
+	dersRec := httptest.NewRecorder()
+	handler.ServeHTTP(dersRec, httptest.NewRequest(http.MethodGet, "/ui/ders", nil))
+	if dersRec.Code != http.StatusOK {
+		t.Fatalf("GET /ui/ders status = %d, want 200", dersRec.Code)
+	}
+	dersHTML := dersRec.Body.String()
+	for _, want := range []string{
+		`viewBox="0 0 1344 756"`,
+		`/ui/static/house_schematic.jpg`,
+		`data-zone="pv"`,
+		`data-zone="bess"`,
+		`data-zone="hvac"`,
+		`data-zone="ev"`,
+		`data-zone="wh"`,
+		`data-zone="appliances"`,
+		`ESI 2030.5`,
+		`Current / RECS Baseline`,
+		`2030 Mid-Electrification`,
+		`2040 High-DER`,
+		`Distribute Across Feeder`,
+	} {
+		if !strings.Contains(dersHTML, want) {
+			t.Errorf("GET /ui/ders missing expected studio element %q", want)
+		}
+	}
+
+	// 8. GET /ui/api/feeders/graph returns DER density enrichment fields.
+	graphRec := httptest.NewRecorder()
+	handler.ServeHTTP(graphRec, httptest.NewRequest(http.MethodGet, "/ui/api/feeders/graph?dss=feeders/synthetic/Master.dss", nil))
+	if graphRec.Code != http.StatusOK {
+		t.Fatalf("GET /ui/api/feeders/graph status = %d, body=%s", graphRec.Code, graphRec.Body.String())
+	}
+	var enriched webui.FeederGraph
+	if err := json.Unmarshal(graphRec.Body.Bytes(), &enriched); err != nil {
+		t.Fatalf("decode enriched feeder graph: %v", err)
+	}
+	enrichedWithDER := 0
+	for _, b := range enriched.Buses {
+		if b.DERCount > 0 && b.DERKW > 0 && b.HouseCount > 0 && b.LateralID != "" {
+			enrichedWithDER++
+		}
+	}
+	if enrichedWithDER == 0 {
+		t.Fatal("expected /ui/api/feeders/graph buses to include non-zero der_count, der_kw, house_count, and lateral_id")
+	}
+}
+
+func TestFleetDistributorPerformance_2000Homes(t *testing.T) {
+	// 25 laterals x 80 secondary homes = 2,000 synthetic residential homes.
+	graph := makeSyntheticSMARTDSGraph(25, 80)
+	cfg := webui.FleetPresetConfig(webui.PresetMid2030)
+	cfg.SpatialMode = webui.SpatialModeClustered
+	cfg.PeerAlpha = 0.70
+	cfg.PairBESSWithPV = true
+	cfg.MTLSMode = webui.MTLSModeHEMSPerHome
+	cfg.Seed = 424242
+
+	start := time.Now()
+	doc, summary, err := webui.DistributeFleetOnGraph(graph, cfg, nil)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("DistributeFleetOnGraph(2000 homes): %v", err)
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("expected 2,000-home distribution to finish well under 1s, took %v", elapsed)
+	}
+	if summary.FeederHomes != 2000 || summary.DHWHomes != 2000 || len(doc.Houses) != 2000 {
+		t.Fatalf("expected 2000 homes with 100%% DHW, got homes=%d dhw=%d", summary.FeederHomes, summary.DHWHomes)
+	}
+	if math.Abs(float64(summary.PVCount-400)) > 1 {
+		t.Errorf("2000-home PV count = %d, want 400 (+/-1)", summary.PVCount)
+	}
+	if math.Abs(float64(summary.BESSCount-200)) > 1 {
+		t.Errorf("2000-home BESS count = %d, want 200 (+/-1)", summary.BESSCount)
+	}
+	if summary.BESSPairedPV != summary.BESSCount {
+		t.Errorf("expected all %d BESS paired with PV (since 10%% <= 20%%), got %d", summary.BESSCount, summary.BESSPairedPV)
+	}
+	t.Logf("Distributed %d DERs across %d homes (%d mTLS clients, %.1f kW) in %v",
+		summary.DistributedDERs, summary.FeederHomes, summary.MTLSClients, summary.TotalRatedKW, elapsed)
+}
+
+
