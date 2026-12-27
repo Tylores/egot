@@ -236,6 +236,7 @@ func (wb *Workbench) registerRoutes() {
 	mux.HandleFunc("GET /ui/api/feeders/graph", wb.handleFeederGraphAPI)
 	mux.HandleFunc("POST /ui/api/smartds/download", wb.handleSmartDSDownload)
 
+	mux.HandleFunc("POST /ui/api/ders/distribute", wb.handleDERDistribute)
 	mux.HandleFunc("POST /ui/api/ders/upsert", wb.handleDERUpsert)
 	mux.HandleFunc("POST /ui/api/ders/delete", wb.handleDERDelete)
 	mux.HandleFunc("POST /ui/api/ders/regen-certs", wb.handleDERRegenCerts)
@@ -423,6 +424,7 @@ func (wb *Workbench) handleFeedersPage(w http.ResponseWriter, r *http.Request) {
 		if gErr != nil {
 			graphErr = gErr.Error()
 		} else {
+			EnrichFeederGraphWithTopology(g, topoDoc)
 			graph = g
 			for _, b := range g.Buses {
 				if b.IsSecondary {
@@ -458,6 +460,7 @@ func (wb *Workbench) handleFeedersPage(w http.ResponseWriter, r *http.Request) {
 func (wb *Workbench) handleFeederGraphAPI(w http.ResponseWriter, r *http.Request) {
 	dssPath := r.URL.Query().Get("dss")
 	runID := r.URL.Query().Get("run")
+	topoPath := r.URL.Query().Get("topology")
 	var sumPath string
 	if runID != "" {
 		if rd, err := wb.Runs.LoadRun(runID); err == nil {
@@ -468,6 +471,9 @@ func (wb *Workbench) handleFeederGraphAPI(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
+	}
+	if topoDoc, _, tErr := wb.Configs.LoadTopology(topoPath); tErr == nil && topoDoc != nil {
+		EnrichFeederGraphWithTopology(graph, topoDoc)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(graph)
@@ -541,11 +547,17 @@ type dersPageData struct {
 	TopologyPath       string
 	TopologyDoc        *TopologyDoc
 	DERViews           []DERView
+	TotalDERCount      int
+	DERTableTruncated  bool
 	HouseViews         []HouseView
+	QuickHouseViews    []HouseView
 	SelectedHouse      HouseView
 	Feeders            []FeederEntry
 	SelectedDSS        string
 	ClimateLocations   []string
+	DistConfig         FleetDistributionConfig
+	DistPresets        map[string]FleetDistributionConfig
+	FleetSummary       DistributionSummary
 	TotalRatedKW       float64
 	TotalRatedKVar     float64
 	AuthorizedCount    int
@@ -569,13 +581,31 @@ func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
 			DERs:           map[string]DERSpec{},
 		}
 	}
-	views := wb.Configs.BuildDERViews(topoDoc)
+	allViews := wb.Configs.BuildDERViews(topoDoc)
 	houseViews := wb.Configs.BuildHouseViews(topoDoc)
+	fleetSummary := ComputeFleetSummary(topoDoc)
 
 	feeders := wb.Configs.ListLocalFeeders()
 	selectedDSS := strings.TrimSpace(r.URL.Query().Get("dss"))
+	if selectedDSS == "" && topoDoc.Distribution != nil && strings.TrimSpace(topoDoc.Distribution.FeederDSS) != "" {
+		selectedDSS = topoDoc.Distribution.FeederDSS
+	}
 	if selectedDSS == "" && len(feeders) > 0 {
 		selectedDSS = feeders[0].RelPath
+	}
+
+	distCfg := DefaultFleetDistributionConfig()
+	if topoDoc.Distribution != nil {
+		distCfg = *topoDoc.Distribution
+		_ = NormalizeAndValidateFleetDistributionConfig(&distCfg)
+	}
+	if distCfg.FeederDSS == "" {
+		distCfg.FeederDSS = selectedDSS
+	}
+	presets := map[string]FleetDistributionConfig{
+		PresetRECSBaseline: FleetPresetConfig(PresetRECSBaseline),
+		PresetMid2030:      FleetPresetConfig(PresetMid2030),
+		PresetHigh2040:     FleetPresetConfig(PresetHigh2040),
 	}
 
 	reqHouseID := strings.TrimSpace(r.URL.Query().Get("house"))
@@ -599,16 +629,31 @@ func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
 
 	var totalKW, totalKVar float64
 	var authCount int
-	for _, v := range views {
+	for _, v := range allViews {
 		totalKW += v.Spec.RatedKW
 		totalKVar += v.Spec.RatedKVar
 		if v.Authorized {
 			authCount++
 		}
 	}
-	certCount := len(views)
+	certCount := fleetSummary.MTLSClients
 	if certCount < 5 {
 		certCount = 5
+	}
+	if certCount > 200 {
+		certCount = 200
+	}
+
+	const maxTableDERs = 200
+	shownViews := allViews
+	truncated := false
+	if len(allViews) > maxTableDERs {
+		shownViews = allViews[:maxTableDERs]
+		truncated = true
+	}
+	quickHouses := houseViews
+	if len(quickHouses) > 20 {
+		quickHouses = quickHouses[:20]
 	}
 
 	data := dersPageData{
@@ -616,24 +661,188 @@ func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
 			r,
 			"ders",
 			"DER Fleet & Schedules",
-			"Configure per-DER bus placement, house-level NREL DHW schedules, Option B OpenDSS base-load disaggregation, Volt-Var curves, and mTLS certificates.",
+			"House-centric statistical DER fleet distributor, interactive residential cutaway studio, Option B NREL DHW schedules, and per-bus debug overrides.",
 		),
 		TopologyFiles:      files,
 		TopologyPath:       topoRel,
 		TopologyDoc:        topoDoc,
-		DERViews:           views,
+		DERViews:           shownViews,
+		TotalDERCount:      len(allViews),
+		DERTableTruncated:  truncated,
 		HouseViews:         houseViews,
+		QuickHouseViews:    quickHouses,
 		SelectedHouse:      selectedHouse,
 		Feeders:            feeders,
 		SelectedDSS:        selectedDSS,
 		ClimateLocations:   commonClimateLocations,
+		DistConfig:         distCfg,
+		DistPresets:        presets,
+		FleetSummary:       fleetSummary,
 		TotalRatedKW:       totalKW,
 		TotalRatedKVar:     totalKVar,
 		AuthorizedCount:    authCount,
 		SuggestedCertCount: certCount,
-		SuggestedNextDERID: fmt.Sprintf("der_%04d", len(views)+1),
+		SuggestedNextDERID: fmt.Sprintf("der_%04d", len(allViews)+1),
 	}
 	wb.renderPage(w, "ders", data)
+}
+
+type distributeRequestPayload struct {
+	Topology        string                            `json:"topology,omitempty"`
+	FeederDSS       string                            `json:"feeder_dss,omitempty"`
+	Preset          string                            `json:"preset,omitempty"`
+	SpatialMode     string                            `json:"spatial_mode,omitempty"`
+	PeerAlpha       *float64                          `json:"peer_alpha,omitempty"`
+	PairBESSWithPV  *bool                             `json:"pair_bess_with_pv,omitempty"`
+	EnforceAllDHW   *bool                             `json:"enforce_all_dhw,omitempty"`
+	MTLSMode        string                            `json:"mtls_mode,omitempty"`
+	Seed            *int64                            `json:"seed,omitempty"`
+	ClimateLocation string                            `json:"climate_location,omitempty"`
+	StartDay        *int                              `json:"start_day,omitempty"`
+	Devices         map[string]DeviceDistributionSpec `json:"devices,omitempty"`
+}
+
+type distributeResponsePayload struct {
+	TopologyPath string                  `json:"topology_path"`
+	Summary      DistributionSummary     `json:"summary"`
+	Distribution FleetDistributionConfig `json:"distribution"`
+}
+
+func (wb *Workbench) handleDERDistribute(w http.ResponseWriter, r *http.Request) {
+	ct := strings.ToLower(r.Header.Get("Content-Type"))
+	wantsJSON := strings.Contains(ct, "application/json") || strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json")
+
+	if wb.Runs.IsRunning() {
+		if wantsJSON {
+			http.Error(w, "Cannot distribute DER fleet while a simulation run is active.", http.StatusConflict)
+			return
+		}
+		redirectWithFlash(w, r, "/ui/ders", "err", "Cannot distribute DER fleet while a simulation run is active.")
+		return
+	}
+
+	var topoRel string
+	var redir string
+	cfg := DefaultFleetDistributionConfig()
+
+	if strings.Contains(ct, "application/json") {
+		var payload distributeRequestPayload
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, fmt.Sprintf("invalid JSON body: %v", err), http.StatusBadRequest)
+			return
+		}
+		topoRel = payload.Topology
+		if payload.Preset != "" {
+			cfg = FleetPresetConfig(payload.Preset)
+		}
+		if payload.FeederDSS != "" {
+			cfg.FeederDSS = payload.FeederDSS
+		}
+		if payload.SpatialMode != "" {
+			cfg.SpatialMode = payload.SpatialMode
+		}
+		if payload.PeerAlpha != nil {
+			cfg.PeerAlpha = *payload.PeerAlpha
+		}
+		if payload.PairBESSWithPV != nil {
+			cfg.PairBESSWithPV = *payload.PairBESSWithPV
+		}
+		if payload.MTLSMode != "" {
+			cfg.MTLSMode = payload.MTLSMode
+		}
+		if payload.Seed != nil {
+			cfg.Seed = *payload.Seed
+		}
+		if payload.ClimateLocation != "" {
+			cfg.ClimateLocation = payload.ClimateLocation
+		}
+		if payload.StartDay != nil {
+			cfg.StartDay = *payload.StartDay
+		}
+		if len(payload.Devices) > 0 {
+			for k, v := range payload.Devices {
+				cfg.Devices[strings.ToLower(strings.TrimSpace(k))] = v
+			}
+		}
+	} else {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "invalid form", http.StatusBadRequest)
+			return
+		}
+		topoRel = r.FormValue("topology")
+		redir = r.FormValue("redirect")
+		if rawJSON := strings.TrimSpace(r.FormValue("distribution_json")); rawJSON != "" {
+			var parsed FleetDistributionConfig
+			if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
+				redirectWithFlash(w, r, "/ui/ders?topology="+url.QueryEscape(topoRel), "err", fmt.Sprintf("Invalid distribution config: %v", err))
+				return
+			}
+			cfg = parsed
+		}
+		if dss := strings.TrimSpace(r.FormValue("feeder_dss")); dss != "" {
+			cfg.FeederDSS = dss
+		}
+		if preset := strings.TrimSpace(r.FormValue("preset")); preset != "" {
+			cfg.Preset = preset
+		}
+		if sm := strings.TrimSpace(r.FormValue("spatial_mode")); sm != "" {
+			cfg.SpatialMode = sm
+		}
+		if rawAlpha := strings.TrimSpace(r.FormValue("peer_alpha")); rawAlpha != "" {
+			if a, err := strconv.ParseFloat(rawAlpha, 64); err == nil {
+				cfg.PeerAlpha = a
+			}
+		}
+		if r.FormValue("pair_bess_with_pv_present") != "" {
+			v := r.FormValue("pair_bess_with_pv")
+			cfg.PairBESSWithPV = v == "on" || v == "true" || v == "1"
+		}
+		if mode := strings.TrimSpace(r.FormValue("mtls_mode")); mode != "" {
+			cfg.MTLSMode = mode
+		}
+		if rawSeed := strings.TrimSpace(r.FormValue("seed")); rawSeed != "" {
+			if s, err := strconv.ParseInt(rawSeed, 10, 64); err == nil {
+				cfg.Seed = s
+			}
+		}
+	}
+
+	savedRel, doc, summary, err := wb.Configs.DistributeFleet(r.Context(), topoRel, cfg)
+	if err != nil {
+		if wantsJSON {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		target := "/ui/ders?topology=" + url.QueryEscape(topoRel)
+		redirectWithFlash(w, r, target, "err", err.Error())
+		return
+	}
+
+	if wantsJSON {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(distributeResponsePayload{
+			TopologyPath: savedRel,
+			Summary:      summary,
+			Distribution: *doc.Distribution,
+		})
+		return
+	}
+
+	if redir == "" {
+		redir = fmt.Sprintf("/ui/ders?topology=%s&dss=%s", url.QueryEscape(savedRel), url.QueryEscape(doc.Distribution.FeederDSS))
+	}
+	msg := fmt.Sprintf(
+		"Distributed %d DERs across %d residential homes (%s, α=%.2f, %d/%d BESS paired w/ PV, %d mTLS clients) into %s",
+		summary.DistributedDERs,
+		summary.FeederHomes,
+		summary.SpatialMode,
+		summary.PeerAlpha,
+		summary.BESSPairedPV,
+		summary.BESSCount,
+		summary.MTLSClients,
+		savedRel,
+	)
+	redirectWithFlash(w, r, redir, "msg", msg)
 }
 
 func (wb *Workbench) handleDERUpsert(w http.ResponseWriter, r *http.Request) {
@@ -656,6 +865,7 @@ func (wb *Workbench) handleDERUpsert(w http.ResponseWriter, r *http.Request) {
 	phases, _ := strconv.Atoi(r.FormValue("phases"))
 	ratedKW, _ := strconv.ParseFloat(r.FormValue("rated_kw"), 64)
 	ratedKVar, _ := strconv.ParseFloat(r.FormValue("rated_kvar"), 64)
+	capKWh, _ := strconv.ParseFloat(r.FormValue("capacity_kwh"), 64)
 
 	spec := DERSpec{
 		Bus:           strings.TrimSpace(r.FormValue("bus")),
@@ -666,6 +876,7 @@ func (wb *Workbench) handleDERUpsert(w http.ResponseWriter, r *http.Request) {
 		ApplianceRole: strings.TrimSpace(r.FormValue("appliance_role")),
 		RatedKW:       ratedKW,
 		RatedKVar:     ratedKVar,
+		CapacityKWh:   capKWh,
 		Cert:          strings.TrimSpace(r.FormValue("cert")),
 	}
 
@@ -704,16 +915,26 @@ func (wb *Workbench) handleDERDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	topoRel := r.FormValue("topology")
 	derID := r.FormValue("der_id")
+	redir := strings.TrimSpace(r.FormValue("redirect"))
 	if wb.Runs.IsRunning() {
-		redirectWithFlash(w, r, "/ui/ders?topology="+url.QueryEscape(topoRel), "err", "Cannot remove DER while a run is active.")
+		if redir == "" {
+			redir = "/ui/ders?topology=" + url.QueryEscape(topoRel)
+		}
+		redirectWithFlash(w, r, redir, "err", "Cannot remove DER while a run is active.")
 		return
 	}
 	savedRel, err := wb.Configs.DeleteDER(topoRel, derID)
 	if err != nil {
-		redirectWithFlash(w, r, "/ui/ders", "err", err.Error())
+		if redir == "" {
+			redir = "/ui/ders"
+		}
+		redirectWithFlash(w, r, redir, "err", err.Error())
 		return
 	}
-	redirectWithFlash(w, r, "/ui/ders?topology="+url.QueryEscape(savedRel), "msg", fmt.Sprintf("Removed %s from %s", derID, savedRel))
+	if redir == "" {
+		redir = "/ui/ders?topology=" + url.QueryEscape(savedRel)
+	}
+	redirectWithFlash(w, r, redir, "msg", fmt.Sprintf("Removed %s from %s", derID, savedRel))
 }
 
 func (wb *Workbench) handleDERRegenCerts(w http.ResponseWriter, r *http.Request) {

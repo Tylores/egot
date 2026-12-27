@@ -29,6 +29,7 @@ var ValidApplianceRoles = map[string]bool{
 	"pv":           true,
 	"battery":      true,
 	"hvac":         true,
+	"ev":           true,
 }
 
 // uvPythonCommand builds an *exec.Cmd executing `uv run python <scriptAndArgs...>`
@@ -226,6 +227,7 @@ type DERSpec struct {
 	ApplianceRole string               `json:"appliance_role,omitempty"`
 	RatedKW       float64              `json:"rated_kw"`
 	RatedKVar     float64              `json:"rated_kvar"`
+	CapacityKWh   float64              `json:"capacity_kwh,omitempty"`
 	Cert          string               `json:"cert"`
 	Key           string               `json:"key"`
 	LFDI          string               `json:"lfdi"`
@@ -249,12 +251,14 @@ type DERView struct {
 // TopologyDoc models the shared DER & house topology JSON schema (compatible with
 // scripts/gen_topology.py, scripts/egot_sim.py, and scripts/preview_house_profile.py).
 type TopologyDoc struct {
-	Notes          string               `json:"_notes,omitempty"`
-	Feeder         string               `json:"feeder"`
-	DefaultKV      float64              `json:"default_kv"`
-	NodeCapacities map[string]float64   `json:"node_capacities"`
-	Houses         map[string]HouseSpec `json:"houses,omitempty"`
-	DERs           map[string]DERSpec   `json:"ders"`
+	Notes          string                   `json:"_notes,omitempty"`
+	Feeder         string                   `json:"feeder"`
+	DefaultKV      float64                  `json:"default_kv"`
+	MTLSMode       string                   `json:"mtls_mode,omitempty"` // "hems_per_home" | "per_der"
+	Distribution   *FleetDistributionConfig `json:"distribution,omitempty"`
+	NodeCapacities map[string]float64       `json:"node_capacities"`
+	Houses         map[string]HouseSpec     `json:"houses,omitempty"`
+	DERs           map[string]DERSpec       `json:"ders"`
 }
 
 // FeederEntry describes a selectable local OpenDSS feeder circuit.
@@ -274,6 +278,10 @@ type FeederBus struct {
 	KVBase      float64  `json:"kv_base"`
 	IsSecondary bool     `json:"is_secondary"`
 	PU          *float64 `json:"pu"`
+	DERCount    int      `json:"der_count,omitempty"`
+	DERKW       float64  `json:"der_kw,omitempty"`
+	HouseCount  int      `json:"house_count,omitempty"`
+	LateralID   string   `json:"lateral_id,omitempty"`
 }
 
 // FeederBranch represents one line or transformer edge in the feeder graph JSON.
@@ -312,14 +320,18 @@ type ScenarioPreset struct {
 	BuiltIn      bool     `json:"built_in,omitempty"`
 }
 
+// GraphExtractorFunc allows unit tests to supply synthetic FeederGraphs (e.g. 2,000-home SMART-DS) without OpenDSS.
+type GraphExtractorFunc func(ctx context.Context, dssPath, runSummaryPath string) (*FeederGraph, error)
+
 // ConfigStore manages local OpenDSS feeders, DER/house topology JSONs, SSL client certificate
 // regeneration, house DHW profile previews, and scenario presets.
 type ConfigStore struct {
-	mu            sync.Mutex
-	repoRoot      string
-	sslDir        string
-	reg           *registry.Registry
-	previewRunner ProfilePreviewRunnerFunc
+	mu             sync.Mutex
+	repoRoot       string
+	sslDir         string
+	reg            *registry.Registry
+	previewRunner  ProfilePreviewRunnerFunc
+	graphExtractor GraphExtractorFunc
 }
 
 // NewConfigStore constructs a ConfigStore rooted at repoRoot.
@@ -335,6 +347,13 @@ func NewConfigStore(repoRoot, sslDir string, reg *registry.Registry) *ConfigStor
 func (cs *ConfigStore) SetProfilePreviewRunner(fn ProfilePreviewRunnerFunc) {
 	cs.mu.Lock()
 	cs.previewRunner = fn
+	cs.mu.Unlock()
+}
+
+// SetGraphExtractor overrides ExtractFeederGraph for unit tests.
+func (cs *ConfigStore) SetGraphExtractor(fn GraphExtractorFunc) {
+	cs.mu.Lock()
+	cs.graphExtractor = fn
 	cs.mu.Unlock()
 }
 
@@ -757,7 +776,7 @@ func (cs *ConfigStore) UpsertDER(relPath, derID string, spec DERSpec) (string, e
 	spec.DERType = strings.ToLower(strings.TrimSpace(spec.DERType))
 	spec.ApplianceRole = strings.ToLower(strings.TrimSpace(spec.ApplianceRole))
 	if spec.ApplianceRole != "" && !ValidApplianceRoles[spec.ApplianceRole] {
-		return "", fmt.Errorf("invalid appliance_role %q (allowed: water_heater, cw, dw, dryer, pv, battery, hvac)", spec.ApplianceRole)
+		return "", fmt.Errorf("invalid appliance_role %q (allowed: water_heater, cw, dw, dryer, pv, battery, hvac, ev)", spec.ApplianceRole)
 	}
 	if spec.DERType == "" && spec.ApplianceRole != "" {
 		switch spec.ApplianceRole {
@@ -842,8 +861,9 @@ func (cs *ConfigStore) RegenerateCertsAndSync(ctx context.Context, relPath strin
 	if err != nil {
 		return "", err
 	}
+	mtlsMode := effectiveMTLSMode(doc)
 	if clientCount <= 0 {
-		clientCount = len(doc.DERs)
+		clientCount = CountMTLSClients(doc)
 		if clientCount < 5 {
 			clientCount = 5
 		}
@@ -874,26 +894,48 @@ func (cs *ConfigStore) RegenerateCertsAndSync(ctx context.Context, relPath strin
 		}
 	}
 
-	// Sync each DER's LFDI/SFDI against its assigned client-XXXX.crt (or assign numbered certs).
+	certCache := cs.scanClientCertIDs()
+
 	ids := make([]string, 0, len(doc.DERs))
 	for id := range doc.DERs {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+
+	houseCertIdx := make(map[string]int)
+	nextHouseIdx := 1
 	for i, id := range ids {
 		sp := doc.DERs[id]
-		if sp.Cert == "" {
-			sp.Cert = fmt.Sprintf("ssl/client-%04d.crt", i+1)
-			sp.Key = fmt.Sprintf("ssl/client-%04d.key", i+1)
+		if mtlsMode == MTLSModeHEMSPerHome {
+			hid := EffectiveDERHouseID(sp)
+			idx, ok := houseCertIdx[hid]
+			if !ok {
+				idx = nextHouseIdx
+				houseCertIdx[hid] = idx
+				nextHouseIdx++
+			}
+			sp.Cert = fmt.Sprintf("ssl/client-%04d.crt", idx)
+			sp.Key = fmt.Sprintf("ssl/client-%04d.key", idx)
+		} else {
+			if sp.Cert == "" {
+				sp.Cert = fmt.Sprintf("ssl/client-%04d.crt", i+1)
+				sp.Key = fmt.Sprintf("ssl/client-%04d.key", i+1)
+			}
 		}
-		certAbs := sp.Cert
-		if !filepath.IsAbs(certAbs) {
-			certAbs = filepath.Join(cs.repoRoot, filepath.FromSlash(sp.Cert))
-		}
-		if data, rErr := os.ReadFile(certAbs); rErr == nil {
-			if lfdi, sfdi := parseCertIDs(data); lfdi != "" {
-				sp.LFDI = lfdi
-				sp.SFDI = sfdi
+		if pair, ok := certCache[filepath.ToSlash(sp.Cert)]; ok {
+			sp.LFDI = pair[0]
+			sp.SFDI = pair[1]
+		} else {
+			certAbs := sp.Cert
+			if !filepath.IsAbs(certAbs) {
+				certAbs = filepath.Join(cs.repoRoot, filepath.FromSlash(sp.Cert))
+			}
+			if data, rErr := os.ReadFile(certAbs); rErr == nil {
+				if lfdi, sfdi := parseCertIDs(data); lfdi != "" {
+					sp.LFDI = lfdi
+					sp.SFDI = sfdi
+					certCache[filepath.ToSlash(sp.Cert)] = [2]string{lfdi, sfdi}
+				}
 			}
 		}
 		doc.DERs[id] = sp
@@ -1014,6 +1056,12 @@ func (cs *ConfigStore) ResolveFeederDSS(dssRelOrAbs string) (string, string, err
 // ExtractFeederGraph invokes `uv run python scripts/export_feeder_graph.py` to obtain
 // bus/branch topology and optional solved per-unit voltages from runSummaryPath.
 func (cs *ConfigStore) ExtractFeederGraph(ctx context.Context, dssPath, runSummaryPath string) (*FeederGraph, error) {
+	cs.mu.Lock()
+	extractor := cs.graphExtractor
+	cs.mu.Unlock()
+	if extractor != nil {
+		return extractor(ctx, dssPath, runSummaryPath)
+	}
 	absDSS, _, err := cs.ResolveFeederDSS(dssPath)
 	if err != nil {
 		return nil, err
