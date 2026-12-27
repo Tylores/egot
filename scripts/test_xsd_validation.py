@@ -13,7 +13,6 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import warnings
 import zipfile
 
 from lxml import etree
@@ -44,18 +43,6 @@ requires_ieee_xsd = pytest.mark.skipif(
 
 def _load_schema() -> etree.XMLSchema:
     return etree.XMLSchema(etree.parse(str(XSD_PATH)))
-
-
-def _attach_sep_namespace(xml_bytes: bytes) -> etree._Element:
-    """Parse XML bytes and apply default ``urn:ieee:std:2030.5:ns`` namespace if omitted."""
-    root = etree.fromstring(xml_bytes)
-    if root.tag.startswith("{"):
-        return root
-    for elem in root.iter():
-        if isinstance(elem.tag, str) and not elem.tag.startswith("{"):
-            elem.tag = f"{{{SEP_NS}}}{elem.tag}"
-    etree.cleanup_namespaces(root, top_nsmap={None: SEP_NS})
-    return etree.fromstring(etree.tostring(root))
 
 
 def test_fetch_ieee_schemas_extracts_from_local_zip(tmp_path: Path) -> None:
@@ -265,23 +252,11 @@ def test_egot_server_live_xml_validation_and_2023_schema_audit() -> None:
                 ).status_code in (200, 201)
                 assert sess.post_json("/operator/settlement", {}).status_code == 200
 
-                # 1. Strictly conformant endpoints (must pass IEEE 2030.5-2023 sep.xsd).
+                # Strictly validate all 15 live egot-server endpoints directly against
+                # IEEE 2030.5-2023 sep.xsd without any namespace-injection workaround.
                 strict_paths = [
                     "/dcap",
                     "/tm",
-                    f"/bill/{sfdi_num}/ca/1/actbp",
-                    f"/ppy/{sfdi_num}/ab",
-                ]
-                for path in strict_paths:
-                    resp = sess.get(path)
-                    assert resp.status_code == 200, f"GET {path} returned {resp.status_code}"
-                    doc = _attach_sep_namespace(resp.content)
-                    assert schema.validate(doc), (
-                        f"GET {path} failed IEEE 2030.5-2023 XSD validation: {schema.error_log}"
-                    )
-
-                # 2. Audit remaining endpoints and surface concrete sep/sep.go schema mismatches.
-                audit_paths = [
                     f"/edev/{sfdi_num}",
                     f"/edev/{sfdi_num}/rg",
                     f"/edev/{sfdi_num}/lsl",
@@ -292,24 +267,20 @@ def test_egot_server_live_xml_validation_and_2023_schema_audit() -> None:
                     f"/edev/{sfdi_num}/frp",
                     "/mup",
                     "/tp",
+                    f"/bill/{sfdi_num}/ca/1/actbp",
                     f"/bill/{sfdi_num}/ca/1/ver",
+                    f"/ppy/{sfdi_num}/ab",
                 ]
-                mismatches: dict[str, str] = {}
-                for path in audit_paths:
+                for path in strict_paths:
                     resp = sess.get(path)
                     assert resp.status_code == 200, f"GET {path} returned {resp.status_code}"
-                    doc = _attach_sep_namespace(resp.content)
-                    if not schema.validate(doc):
-                        err = schema.error_log.last_error
-                        mismatches[path] = err.message if err is not None else str(schema.error_log)
-
-                if mismatches:
-                    summary_lines = [f"  {p}: {msg}" for p, msg in mismatches.items()]
-                    warnings.warn(
-                        "IEEE 2030.5-2023 sep.xsd mismatches detected in sep/sep.go marshaling:\n"
-                        + "\n".join(summary_lines),
-                        UserWarning,
-                        stacklevel=1,
+                    doc = etree.fromstring(resp.content)
+                    assert doc.tag.startswith(f"{{{SEP_NS}}}"), (
+                        f"GET {path} root element missing xmlns=\"{SEP_NS}\": tag={doc.tag}"
+                    )
+                    assert schema.validate(doc), (
+                        f"GET {path} failed IEEE 2030.5-2023 XSD validation: {schema.error_log}\n"
+                        f"Payload:\n{resp.content.decode('utf-8', errors='replace')}"
                     )
             finally:
                 sess.close()
