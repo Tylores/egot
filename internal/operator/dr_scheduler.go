@@ -82,7 +82,8 @@ func (s *DRScheduler) ScheduleDR(gridReq GridServiceRequest) ([]ScheduledDREvent
 		if len(prefix) > 8 {
 			prefix = prefix[:8]
 		}
-		mrid := "dr-event-" + prefix // Shortened MRID for simplicity
+		mrid := sep.NormalizeMRID("dr-event-" + prefix)
+		devCat := sep.DeviceCategoryType("00000008")
 
 		edc := &sep.EndDeviceControl{
 			RandomizableEvent: &sep.RandomizableEvent{
@@ -90,13 +91,18 @@ func (s *DRScheduler) ScheduleDR(gridReq GridServiceRequest) ([]ScheduledDREvent
 					RespondableSubscribableIdentifiedObject: &sep.RespondableSubscribableIdentifiedObject{
 						MRID: &sep.MRIDType{HexBinary128: &mrid},
 					},
+					CreationTime: &nowUnix,
+					EventStatus: &sep.EventStatus{
+						CurrentStatus: 0, // Scheduled
+						DateTime:      &nowUnix,
+					},
 					Interval: &sep.DateTimeInterval{
 						Start:    &nowUnix,
 						Duration: durationSec,
 					},
 				},
 			},
-			// ApplianceLoadReduction can be added if needed, or simply let the event interval dictate the shed time
+			DeviceCategory: &devCat,
 		}
 
 		scheduled = append(scheduled, ScheduledDREvent{

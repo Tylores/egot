@@ -29,16 +29,15 @@ func NewHandler(repo *store.Store, reg *registry.Registry) *Handler {
 
 // DefaultTariffProfile returns the default IEEE 2030.5 grid-service tariff profile ($0.150/kWh USD).
 func DefaultTariffProfile() *sep.TariffProfile {
-	mrid := "tp-1"
+	mrid := sep.NormalizeMRID("tp-1")
 	currency := sep.CurrencyCode(840) // USD (ISO 4217)
 	mult := sep.PowerOfTenMultiplierType(-3)
 	primacy := sep.PrimacyType(1)
-	svcKind := sep.ServiceKind(0) // Electricity
 	return &sep.TariffProfile{
 		IdentifiedObject: &sep.IdentifiedObject{
 			Resource:    &sep.Resource{HrefAttr: "/tp/1"},
 			MRID:        &sep.MRIDType{HexBinary128: &mrid},
-			Description: "EGoT Default Grid Service Tariff ($0.15/kWh)",
+			Description: "EGoT Default Tariff ($0.15/kWh)",
 		},
 		Currency:                  &currency,
 		PricePowerOfTenMultiplier: &mult,
@@ -47,7 +46,7 @@ func DefaultTariffProfile() *sep.TariffProfile {
 		RateComponentListLink: &sep.RateComponentListLink{
 			ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/tp/1/rc"}},
 		},
-		ServiceCategoryKind: &svcKind,
+		ServiceCategoryKind: sep.ServiceKind(0), // Electricity
 	}
 }
 
@@ -127,7 +126,7 @@ func (h *Handler) GETTariffProfileList(w http.ResponseWriter, req *http.Request)
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADTariffProfileList(w http.ResponseWriter, req *http.Request) {
@@ -239,7 +238,7 @@ func (h *Handler) GETTariffProfile(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(tp)
+	_ = sep.WriteXML(w, tp)
 }
 
 func (h *Handler) HEADTariffProfile(w http.ResponseWriter, req *http.Request) {
@@ -302,7 +301,7 @@ func (h *Handler) DELETETariffProfile(w http.ResponseWriter, req *http.Request) 
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.TariffProfile{})
+	sep.WriteXML(w, &sep.TariffProfile{})
 }
 
 // RateComponentList resource handlers
@@ -326,7 +325,7 @@ func (h *Handler) GETRateComponentList(w http.ResponseWriter, req *http.Request)
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.RateComponentList{})
+	sep.WriteXML(w, &sep.RateComponentList{})
 }
 
 func (h *Handler) HEADRateComponentList(w http.ResponseWriter, req *http.Request) {
@@ -417,7 +416,7 @@ func (h *Handler) GETRateComponent(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.RateComponent{})
+	sep.WriteXML(w, &sep.RateComponent{})
 }
 
 func (h *Handler) HEADRateComponent(w http.ResponseWriter, req *http.Request) {
@@ -488,7 +487,7 @@ func (h *Handler) DELETERateComponent(w http.ResponseWriter, req *http.Request) 
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.RateComponent{})
+	sep.WriteXML(w, &sep.RateComponent{})
 }
 
 // ActiveTimeTariffIntervalList resource handlers
@@ -516,7 +515,7 @@ func (h *Handler) GETActiveTimeTariffIntervalList(w http.ResponseWriter, req *ht
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.TimeTariffIntervalList{})
+	sep.WriteXML(w, &sep.TimeTariffIntervalList{})
 }
 
 func (h *Handler) HEADActiveTimeTariffIntervalList(w http.ResponseWriter, req *http.Request) {
@@ -599,7 +598,7 @@ func (h *Handler) GETTimeTariffIntervalList(w http.ResponseWriter, req *http.Req
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.TimeTariffIntervalList{})
+	sep.WriteXML(w, &sep.TimeTariffIntervalList{})
 }
 
 func (h *Handler) HEADTimeTariffIntervalList(w http.ResponseWriter, req *http.Request) {
@@ -702,7 +701,7 @@ func (h *Handler) GETTimeTariffInterval(w http.ResponseWriter, req *http.Request
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.TimeTariffInterval{})
+	sep.WriteXML(w, &sep.TimeTariffInterval{})
 }
 
 func (h *Handler) HEADTimeTariffInterval(w http.ResponseWriter, req *http.Request) {
@@ -781,7 +780,7 @@ func (h *Handler) DELETETimeTariffInterval(w http.ResponseWriter, req *http.Requ
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.TimeTariffInterval{})
+	sep.WriteXML(w, &sep.TimeTariffInterval{})
 }
 
 // ConsumptionTariffIntervalList resource handlers
@@ -825,7 +824,7 @@ func (h *Handler) GETConsumptionTariffIntervalList(w http.ResponseWriter, req *h
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADConsumptionTariffIntervalList(w http.ResponseWriter, req *http.Request) {
@@ -950,7 +949,7 @@ func (h *Handler) GETConsumptionTariffInterval(w http.ResponseWriter, req *http.
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.ConsumptionTariffInterval{})
+	sep.WriteXML(w, &sep.ConsumptionTariffInterval{})
 }
 
 func (h *Handler) HEADConsumptionTariffInterval(w http.ResponseWriter, req *http.Request) {
@@ -1037,5 +1036,5 @@ func (h *Handler) DELETEConsumptionTariffInterval(w http.ResponseWriter, req *ht
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.ConsumptionTariffInterval{})
+	sep.WriteXML(w, &sep.ConsumptionTariffInterval{})
 }

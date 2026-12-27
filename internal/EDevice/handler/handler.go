@@ -94,7 +94,7 @@ func (h *Handler) GETEndDeviceList(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADEndDeviceList(w http.ResponseWriter, req *http.Request) {
@@ -162,6 +162,10 @@ func (h *Handler) POSTEndDeviceList(w http.ResponseWriter, req *http.Request) {
 	ed.ExternalDevice.AbstractDevice.SubscribableResource.Resource.HrefAttr = edevHref
 	ed.ExternalDevice.AbstractDevice.LFDI = lfdi
 	ed.ExternalDevice.AbstractDevice.SFDI = &sfdi
+	if ed.ExternalDevice.ChangedTime == nil {
+		now := sep.GetTime()
+		ed.ExternalDevice.ChangedTime = &now
+	}
 	ed.ExternalDevice.Enabled = true
 	ed.ExternalDevice.RegistrationLink = &sep.RegistrationLink{Link: &sep.Link{HrefAttr: edevHref + "/rg"}}
 	ed.ExternalDevice.AbstractDevice.LoadShedAvailabilityListLink = &sep.LoadShedAvailabilityListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: edevHref + "/lsl"}}}
@@ -211,24 +215,33 @@ func (h *Handler) GETEndDevice(w http.ResponseWriter, req *http.Request) {
 
 	if val, ok := h.repo.Get("edev:" + id); ok {
 		if ed, ok := val.(*sep.EndDevice); ok {
+			if ed.ExternalDevice != nil && ed.ExternalDevice.ChangedTime == nil {
+				now := sep.GetTime()
+				ed.ExternalDevice.ChangedTime = &now
+			}
 			w.Header().Set("Content-Type", sep.ContentType)
 			w.WriteHeader(http.StatusOK)
-			_ = xml.NewEncoder(w).Encode(ed)
+			_ = sep.WriteXML(w, ed)
 			return
 		}
 	}
 	if val, ok := h.repo.Get(fmt.Sprintf("edev:%d", sfdi)); ok {
 		if ed, ok := val.(*sep.EndDevice); ok {
+			if ed.ExternalDevice != nil && ed.ExternalDevice.ChangedTime == nil {
+				now := sep.GetTime()
+				ed.ExternalDevice.ChangedTime = &now
+			}
 			w.Header().Set("Content-Type", sep.ContentType)
 			w.WriteHeader(http.StatusOK)
-			_ = xml.NewEncoder(w).Encode(ed)
+			_ = sep.WriteXML(w, ed)
 			return
 		}
 	}
 
+	now := sep.GetTime()
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(&sep.EndDevice{
+	_ = sep.WriteXML(w, &sep.EndDevice{
 		ExternalDevice: &sep.ExternalDevice{
 			AbstractDevice: &sep.AbstractDevice{
 				SubscribableResource: &sep.SubscribableResource{
@@ -237,6 +250,8 @@ func (h *Handler) GETEndDevice(w http.ResponseWriter, req *http.Request) {
 				LFDI: lfdi,
 				SFDI: &sfdi,
 			},
+			ChangedTime:      &now,
+			Enabled:          true,
 			RegistrationLink: &sep.RegistrationLink{Link: &sep.Link{HrefAttr: "/edev/" + id + "/rg"}},
 		},
 	})
@@ -313,7 +328,7 @@ func (h *Handler) DELETEEndDevice(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.EndDevice{})
+	sep.WriteXML(w, &sep.EndDevice{})
 }
 
 // Registration resource handlers
@@ -336,11 +351,13 @@ func (h *Handler) GETRegistration(w http.ResponseWriter, req *http.Request) {
 	}
 
 	pinVal := sep.PINType(111115)
+	now := sep.GetTime()
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.Registration{
-		Resource: &sep.Resource{HrefAttr: "/edev/" + req.PathValue("id1") + "/rg"},
-		PIN:      &pinVal,
+	sep.WriteXML(w, &sep.Registration{
+		Resource:           &sep.Resource{HrefAttr: "/edev/" + req.PathValue("id1") + "/rg"},
+		DateTimeRegistered: &now,
+		PIN:                &pinVal,
 	})
 }
 
@@ -441,7 +458,7 @@ func (h *Handler) DELETERegistration(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.Registration{})
+	sep.WriteXML(w, &sep.Registration{})
 }
 
 // DeviceStatus resource handlers
@@ -465,7 +482,7 @@ func (h *Handler) GETDeviceStatus(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DeviceStatus{})
+	sep.WriteXML(w, &sep.DeviceStatus{})
 }
 
 func (h *Handler) HEADDeviceStatus(w http.ResponseWriter, req *http.Request) {
@@ -539,7 +556,7 @@ func (h *Handler) DELETEDeviceStatus(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DeviceStatus{})
+	sep.WriteXML(w, &sep.DeviceStatus{})
 }
 
 // ProxiedDeviceList resource handlers
@@ -563,7 +580,7 @@ func (h *Handler) GETProxiedDeviceList(w http.ResponseWriter, req *http.Request)
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.ProxiedDeviceList{})
+	sep.WriteXML(w, &sep.ProxiedDeviceList{})
 }
 
 func (h *Handler) HEADProxiedDeviceList(w http.ResponseWriter, req *http.Request) {
@@ -654,7 +671,7 @@ func (h *Handler) GETProxiedDevice(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.ProxiedDevice{})
+	sep.WriteXML(w, &sep.ProxiedDevice{})
 }
 
 func (h *Handler) HEADProxiedDevice(w http.ResponseWriter, req *http.Request) {
@@ -740,7 +757,7 @@ func (h *Handler) DELETEProxiedDevice(w http.ResponseWriter, req *http.Request) 
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.ProxiedDevice{})
+	sep.WriteXML(w, &sep.ProxiedDevice{})
 }
 
 // AggregationPriority resource handlers
@@ -764,7 +781,7 @@ func (h *Handler) GETAggregationPriority(w http.ResponseWriter, req *http.Reques
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.AggregationPriority{})
+	sep.WriteXML(w, &sep.AggregationPriority{})
 }
 
 func (h *Handler) HEADAggregationPriority(w http.ResponseWriter, req *http.Request) {
@@ -838,7 +855,7 @@ func (h *Handler) DELETEAggregationPriority(w http.ResponseWriter, req *http.Req
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.AggregationPriority{})
+	sep.WriteXML(w, &sep.AggregationPriority{})
 }
 
 // AggregatedDeviceList resource handlers
@@ -862,7 +879,7 @@ func (h *Handler) GETAggregatedDeviceList(w http.ResponseWriter, req *http.Reque
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.AggregatedDeviceList{})
+	sep.WriteXML(w, &sep.AggregatedDeviceList{})
 }
 
 func (h *Handler) HEADAggregatedDeviceList(w http.ResponseWriter, req *http.Request) {
@@ -953,7 +970,7 @@ func (h *Handler) GETAggregatedDevice(w http.ResponseWriter, req *http.Request) 
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.AggregatedDevice{})
+	sep.WriteXML(w, &sep.AggregatedDevice{})
 }
 
 func (h *Handler) HEADAggregatedDevice(w http.ResponseWriter, req *http.Request) {
@@ -1039,7 +1056,7 @@ func (h *Handler) DELETEAggregatedDevice(w http.ResponseWriter, req *http.Reques
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.AggregatedDevice{})
+	sep.WriteXML(w, &sep.AggregatedDevice{})
 }
 
 // FunctionSetAssignmentsList resource handlers
@@ -1063,7 +1080,7 @@ func (h *Handler) GETFunctionSetAssignmentsList(w http.ResponseWriter, req *http
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.FunctionSetAssignmentsList{})
+	sep.WriteXML(w, &sep.FunctionSetAssignmentsList{})
 }
 
 func (h *Handler) HEADFunctionSetAssignmentsList(w http.ResponseWriter, req *http.Request) {
@@ -1154,7 +1171,7 @@ func (h *Handler) GETFunctionSetAssignments(w http.ResponseWriter, req *http.Req
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.FunctionSetAssignments{})
+	sep.WriteXML(w, &sep.FunctionSetAssignments{})
 }
 
 func (h *Handler) HEADFunctionSetAssignments(w http.ResponseWriter, req *http.Request) {
@@ -1225,7 +1242,7 @@ func (h *Handler) DELETEFunctionSetAssignments(w http.ResponseWriter, req *http.
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.FunctionSetAssignments{})
+	sep.WriteXML(w, &sep.FunctionSetAssignments{})
 }
 
 // SubscriptionList resource handlers
@@ -1249,7 +1266,7 @@ func (h *Handler) GETSubscriptionList(w http.ResponseWriter, req *http.Request) 
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.SubscriptionList{})
+	sep.WriteXML(w, &sep.SubscriptionList{})
 }
 
 func (h *Handler) HEADSubscriptionList(w http.ResponseWriter, req *http.Request) {
@@ -1340,7 +1357,7 @@ func (h *Handler) GETSubscription(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.Subscription{})
+	sep.WriteXML(w, &sep.Subscription{})
 }
 
 func (h *Handler) HEADSubscription(w http.ResponseWriter, req *http.Request) {
@@ -1426,7 +1443,7 @@ func (h *Handler) DELETESubscription(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.Subscription{})
+	sep.WriteXML(w, &sep.Subscription{})
 }
 
 // DeviceInformation resource handlers
@@ -1450,7 +1467,7 @@ func (h *Handler) GETDeviceInformation(w http.ResponseWriter, req *http.Request)
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DeviceInformation{})
+	sep.WriteXML(w, &sep.DeviceInformation{})
 }
 
 func (h *Handler) HEADDeviceInformation(w http.ResponseWriter, req *http.Request) {
@@ -1524,7 +1541,7 @@ func (h *Handler) DELETEDeviceInformation(w http.ResponseWriter, req *http.Reque
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DeviceInformation{})
+	sep.WriteXML(w, &sep.DeviceInformation{})
 }
 
 // SupportedLocaleList resource handlers
@@ -1548,7 +1565,7 @@ func (h *Handler) GETSupportedLocaleList(w http.ResponseWriter, req *http.Reques
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.SupportedLocaleList{})
+	sep.WriteXML(w, &sep.SupportedLocaleList{})
 }
 
 func (h *Handler) HEADSupportedLocaleList(w http.ResponseWriter, req *http.Request) {
@@ -1639,7 +1656,7 @@ func (h *Handler) GETSupportedLocale(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.SupportedLocale{})
+	sep.WriteXML(w, &sep.SupportedLocale{})
 }
 
 func (h *Handler) HEADSupportedLocale(w http.ResponseWriter, req *http.Request) {
@@ -1725,7 +1742,7 @@ func (h *Handler) DELETESupportedLocale(w http.ResponseWriter, req *http.Request
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.SupportedLocale{})
+	sep.WriteXML(w, &sep.SupportedLocale{})
 }
 
 // PowerStatus resource handlers
@@ -1749,7 +1766,7 @@ func (h *Handler) GETPowerStatus(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.PowerStatus{})
+	sep.WriteXML(w, &sep.PowerStatus{})
 }
 
 func (h *Handler) HEADPowerStatus(w http.ResponseWriter, req *http.Request) {
@@ -1835,7 +1852,7 @@ func (h *Handler) GETIPInterfaceList(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.IPInterfaceList{})
+	sep.WriteXML(w, &sep.IPInterfaceList{})
 }
 
 func (h *Handler) HEADIPInterfaceList(w http.ResponseWriter, req *http.Request) {
@@ -1926,7 +1943,7 @@ func (h *Handler) GETIPInterface(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.IPInterface{})
+	sep.WriteXML(w, &sep.IPInterface{})
 }
 
 func (h *Handler) HEADIPInterface(w http.ResponseWriter, req *http.Request) {
@@ -2012,7 +2029,7 @@ func (h *Handler) DELETEIPInterface(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.IPInterface{})
+	sep.WriteXML(w, &sep.IPInterface{})
 }
 
 // IPAddrList resource handlers
@@ -2040,7 +2057,7 @@ func (h *Handler) GETIPAddrList(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.IPAddrList{})
+	sep.WriteXML(w, &sep.IPAddrList{})
 }
 
 func (h *Handler) HEADIPAddrList(w http.ResponseWriter, req *http.Request) {
@@ -2143,7 +2160,7 @@ func (h *Handler) GETIPAddr(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.IPAddr{})
+	sep.WriteXML(w, &sep.IPAddr{})
 }
 
 func (h *Handler) HEADIPAddr(w http.ResponseWriter, req *http.Request) {
@@ -2241,7 +2258,7 @@ func (h *Handler) DELETEIPAddr(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.IPAddr{})
+	sep.WriteXML(w, &sep.IPAddr{})
 }
 
 // RPLInstanceList resource handlers
@@ -2273,7 +2290,7 @@ func (h *Handler) GETRPLInstanceList(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.RPLInstanceList{})
+	sep.WriteXML(w, &sep.RPLInstanceList{})
 }
 
 func (h *Handler) HEADRPLInstanceList(w http.ResponseWriter, req *http.Request) {
@@ -2388,7 +2405,7 @@ func (h *Handler) GETRPLInstance(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.RPLInstance{})
+	sep.WriteXML(w, &sep.RPLInstance{})
 }
 
 func (h *Handler) HEADRPLInstance(w http.ResponseWriter, req *http.Request) {
@@ -2498,7 +2515,7 @@ func (h *Handler) DELETERPLInstance(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.RPLInstance{})
+	sep.WriteXML(w, &sep.RPLInstance{})
 }
 
 // RPLSourceRoutesList resource handlers
@@ -2534,7 +2551,7 @@ func (h *Handler) GETRPLSourceRoutesList(w http.ResponseWriter, req *http.Reques
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.RPLSourceRoutesList{})
+	sep.WriteXML(w, &sep.RPLSourceRoutesList{})
 }
 
 func (h *Handler) HEADRPLSourceRoutesList(w http.ResponseWriter, req *http.Request) {
@@ -2661,7 +2678,7 @@ func (h *Handler) GETRPLSourceRoutes(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.RPLSourceRoutes{})
+	sep.WriteXML(w, &sep.RPLSourceRoutes{})
 }
 
 func (h *Handler) HEADRPLSourceRoutes(w http.ResponseWriter, req *http.Request) {
@@ -2783,7 +2800,7 @@ func (h *Handler) DELETERPLSourceRoutes(w http.ResponseWriter, req *http.Request
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.RPLSourceRoutes{})
+	sep.WriteXML(w, &sep.RPLSourceRoutes{})
 }
 
 // LLInterfaceList resource handlers
@@ -2811,7 +2828,7 @@ func (h *Handler) GETLLInterfaceList(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.LLInterfaceList{})
+	sep.WriteXML(w, &sep.LLInterfaceList{})
 }
 
 func (h *Handler) HEADLLInterfaceList(w http.ResponseWriter, req *http.Request) {
@@ -2914,7 +2931,7 @@ func (h *Handler) GETLLInterface(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.LLInterface{})
+	sep.WriteXML(w, &sep.LLInterface{})
 }
 
 func (h *Handler) HEADLLInterface(w http.ResponseWriter, req *http.Request) {
@@ -3012,7 +3029,7 @@ func (h *Handler) DELETELLInterface(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.LLInterface{})
+	sep.WriteXML(w, &sep.LLInterface{})
 }
 
 // NeighborList resource handlers
@@ -3044,7 +3061,7 @@ func (h *Handler) GETNeighborList(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.NeighborList{})
+	sep.WriteXML(w, &sep.NeighborList{})
 }
 
 func (h *Handler) HEADNeighborList(w http.ResponseWriter, req *http.Request) {
@@ -3159,7 +3176,7 @@ func (h *Handler) GETNeighbor(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.Neighbor{})
+	sep.WriteXML(w, &sep.Neighbor{})
 }
 
 func (h *Handler) HEADNeighbor(w http.ResponseWriter, req *http.Request) {
@@ -3269,7 +3286,7 @@ func (h *Handler) DELETENeighbor(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.Neighbor{})
+	sep.WriteXML(w, &sep.Neighbor{})
 }
 
 // LogEventList resource handlers
@@ -3293,7 +3310,7 @@ func (h *Handler) GETLogEventList(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.LogEventList{})
+	sep.WriteXML(w, &sep.LogEventList{})
 }
 
 func (h *Handler) HEADLogEventList(w http.ResponseWriter, req *http.Request) {
@@ -3384,7 +3401,7 @@ func (h *Handler) GETLogEvent(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.LogEvent{})
+	sep.WriteXML(w, &sep.LogEvent{})
 }
 
 func (h *Handler) HEADLogEvent(w http.ResponseWriter, req *http.Request) {
@@ -3470,7 +3487,7 @@ func (h *Handler) DELETELogEvent(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.LogEvent{})
+	sep.WriteXML(w, &sep.LogEvent{})
 }
 
 // Configuration resource handlers
@@ -3494,7 +3511,7 @@ func (h *Handler) GETConfiguration(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.Configuration{})
+	sep.WriteXML(w, &sep.Configuration{})
 }
 
 func (h *Handler) HEADConfiguration(w http.ResponseWriter, req *http.Request) {
@@ -3580,7 +3597,7 @@ func (h *Handler) GETPriceResponseCfgList(w http.ResponseWriter, req *http.Reque
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.PriceResponseCfgList{})
+	sep.WriteXML(w, &sep.PriceResponseCfgList{})
 }
 
 func (h *Handler) HEADPriceResponseCfgList(w http.ResponseWriter, req *http.Request) {
@@ -3671,7 +3688,7 @@ func (h *Handler) GETPriceResponseCfg(w http.ResponseWriter, req *http.Request) 
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.PriceResponseCfg{})
+	sep.WriteXML(w, &sep.PriceResponseCfg{})
 }
 
 func (h *Handler) HEADPriceResponseCfg(w http.ResponseWriter, req *http.Request) {
@@ -3757,7 +3774,7 @@ func (h *Handler) DELETEPriceResponseCfg(w http.ResponseWriter, req *http.Reques
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.PriceResponseCfg{})
+	sep.WriteXML(w, &sep.PriceResponseCfg{})
 }
 
 // FileStatus resource handlers
@@ -3781,7 +3798,7 @@ func (h *Handler) GETFileStatus(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.FileStatus{})
+	sep.WriteXML(w, &sep.FileStatus{})
 }
 
 func (h *Handler) HEADFileStatus(w http.ResponseWriter, req *http.Request) {
@@ -3886,7 +3903,7 @@ func (h *Handler) GETLoadShedAvailabilityList(w http.ResponseWriter, req *http.R
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(list)
+	sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADLoadShedAvailabilityList(w http.ResponseWriter, req *http.Request) {
@@ -3998,7 +4015,7 @@ func (h *Handler) GETLoadShedAvailability(w http.ResponseWriter, req *http.Reque
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(lsa)
+	sep.WriteXML(w, lsa)
 }
 
 func (h *Handler) HEADLoadShedAvailability(w http.ResponseWriter, req *http.Request) {
@@ -4084,6 +4101,6 @@ func (h *Handler) DELETELoadShedAvailability(w http.ResponseWriter, req *http.Re
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.LoadShedAvailability{})
+	sep.WriteXML(w, &sep.LoadShedAvailability{})
 }
 

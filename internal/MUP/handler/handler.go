@@ -97,7 +97,7 @@ func (h *Handler) GETMirrorUsagePointList(w http.ResponseWriter, req *http.Reque
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADMirrorUsagePointList(w http.ResponseWriter, req *http.Request) {
@@ -176,9 +176,11 @@ func (h *Handler) POSTMirrorUsagePointList(w http.ResponseWriter, req *http.Requ
 		mup.UsagePointBase.IdentifiedObject.Resource = &sep.Resource{}
 	}
 	mup.UsagePointBase.IdentifiedObject.Resource.HrefAttr = "/mup/" + id
-	if mup.UsagePointBase.IdentifiedObject.MRID == nil {
-		m := id
-		mup.UsagePointBase.IdentifiedObject.MRID = &sep.MRIDType{HexBinary128: &m}
+	normMRID := sep.NormalizeMRID(id)
+	mup.UsagePointBase.IdentifiedObject.MRID = &sep.MRIDType{HexBinary128: &normMRID}
+	if mup.UsagePointBase.RoleFlags == nil || *mup.UsagePointBase.RoleFlags == "" {
+		rf := sep.RoleFlagsType("00")
+		mup.UsagePointBase.RoleFlags = &rf
 	}
 
 	key := h.buildStoreKey(sfdi, id)
@@ -234,7 +236,7 @@ func (h *Handler) GETMirrorUsagePoint(w http.ResponseWriter, req *http.Request) 
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(mup)
+	_ = sep.WriteXML(w, mup)
 }
 
 func (h *Handler) HEADMirrorUsagePoint(w http.ResponseWriter, req *http.Request) {
@@ -354,7 +356,7 @@ func (h *Handler) GETMirrorMeterReadingList(w http.ResponseWriter, req *http.Req
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 // POSTMirrorMeterReadingList appends MirrorMeterReading(s) posted to /mup/{id1}/mr.
@@ -437,16 +439,41 @@ func (h *Handler) appendMeterReadings(w http.ResponseWriter, req *http.Request) 
 		}
 	}
 	if mup == nil {
-		m := id
+		m := sep.NormalizeMRID(id)
+		rf := sep.RoleFlagsType("00")
 		mup = &sep.MirrorUsagePoint{
 			UsagePointBase: &sep.UsagePointBase{
 				IdentifiedObject: &sep.IdentifiedObject{
 					Resource: &sep.Resource{HrefAttr: "/mup/" + id},
 					MRID:     &sep.MRIDType{HexBinary128: &m},
 				},
+				RoleFlags:           &rf,
+				ServiceCategoryKind: sep.ServiceKind(0),
 			},
 			DeviceLFDI: lfdi,
 		}
+	}
+
+	baseIdx := len(mup.MirrorMeterReading)
+	for i, mmr := range incoming {
+		if mmr == nil {
+			continue
+		}
+		if mmr.MeterReadingBase == nil {
+			mmr.MeterReadingBase = &sep.MeterReadingBase{}
+		}
+		if mmr.MeterReadingBase.IdentifiedObject == nil {
+			mmr.MeterReadingBase.IdentifiedObject = &sep.IdentifiedObject{}
+		}
+		var rawMRID string
+		if mmr.MeterReadingBase.IdentifiedObject.MRID != nil && mmr.MeterReadingBase.IdentifiedObject.MRID.HexBinary128 != nil {
+			rawMRID = *mmr.MeterReadingBase.IdentifiedObject.MRID.HexBinary128
+		}
+		if rawMRID == "" {
+			rawMRID = fmt.Sprintf("%s-mr-%d", id, baseIdx+i+1)
+		}
+		norm := sep.NormalizeMRID(rawMRID)
+		mmr.MeterReadingBase.IdentifiedObject.MRID = &sep.MRIDType{HexBinary128: &norm}
 	}
 
 	mup.MirrorMeterReading = append(mup.MirrorMeterReading, incoming...)
@@ -489,6 +516,6 @@ func (h *Handler) DELETEMirrorUsagePoint(w http.ResponseWriter, req *http.Reques
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
 	if mup, ok := val.(*sep.MirrorUsagePoint); ok {
-		_ = xml.NewEncoder(w).Encode(mup)
+		_ = sep.WriteXML(w, mup)
 	}
 }

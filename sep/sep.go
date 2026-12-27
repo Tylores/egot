@@ -32,7 +32,7 @@ type AbstractDevice struct {
 	Distribution                 *AggregationDistributionType  `xml:"distribution"`
 	FileStatusLink               *FileStatusLink               `xml:"FileStatusLink"`
 	IPInterfaceListLink          *IPInterfaceListLink          `xml:"IPInterfaceListLink"`
-	LFDI                         string                        `xml:"lFDI"`
+	LFDI                         string                        `xml:"lFDI,omitempty"`
 	LoadShedAvailabilityListLink *LoadShedAvailabilityListLink `xml:"LoadShedAvailabilityListLink"`
 	LogEventListLink             *LogEventListLink             `xml:"LogEventListLink"`
 	Phase                        *PhaseCode                    `xml:"phase"`
@@ -74,7 +74,7 @@ type ExternalDevice struct {
 	FlowReservationRequestListLink  *FlowReservationRequestListLink  `xml:"FlowReservationRequestListLink"`
 	FlowReservationResponseListLink *FlowReservationResponseListLink `xml:"FlowReservationResponseListLink"`
 	FunctionSetAssignmentsListLink  *FunctionSetAssignmentsListLink  `xml:"FunctionSetAssignmentsListLink"`
-	PostRate                        uint32                           `xml:"postRate"`
+	PostRate                        uint32                           `xml:"postRate,omitempty"`
 	RegistrationLink                *RegistrationLink                `xml:"RegistrationLink"`
 }
 
@@ -654,7 +654,7 @@ type EndDeviceControl struct {
 	DutyCycle              *DutyCycle              `xml:"DutyCycle"`
 	LoadShiftForward       bool                    `xml:"loadShiftForward"`
 	Offset                 *Offset                 `xml:"Offset"`
-	OverrideDuration       uint16                  `xml:"overrideDuration"`
+	OverrideDuration       uint16                  `xml:"overrideDuration,omitempty"`
 	SetPoint               *SetPoint               `xml:"SetPoint"`
 	TargetReduction        *TargetReduction        `xml:"TargetReduction"`
 }
@@ -668,7 +668,7 @@ type EndDeviceControlList struct {
 // LoadShedAvailability is Maximum amount of current operating load that is estimated to be sheddable, in Watts.
 type LoadShedAvailability struct {
 	*Resource
-	AvailabilityDuration      uint32                     `xml:"availabilityDuration"`
+	AvailabilityDuration      uint32                     `xml:"availabilityDuration,omitempty"`
 	DemandResponseProgramLink *DemandResponseProgramLink `xml:"DemandResponseProgramLink"`
 	SheddablePercent          *PerCent                   `xml:"sheddablePercent"`
 	SheddablePower            *ActivePower               `xml:"sheddablePower"`
@@ -712,7 +712,7 @@ type MeterReadingList struct {
 type Reading struct {
 	*ReadingBase
 	SubscribableAttr *UInt8 `xml:"subscribable,attr,omitempty"`
-	LocalID          string `xml:"localID"`
+	LocalID          string `xml:"localID,omitempty"`
 }
 
 // ReadingList is A List element to hold Reading objects.
@@ -742,16 +742,16 @@ type ReadingType struct {
 	ConversionFactor          *UnitValueType             `xml:"conversionFactor"`
 	DataQualifier             *DataQualifierType         `xml:"dataQualifier"`
 	FlowDirection             *FlowDirectionType         `xml:"flowDirection"`
-	IntervalLength            uint32                     `xml:"intervalLength"`
+	IntervalLength            uint32                     `xml:"intervalLength,omitempty"`
 	Kind                      *KindType                  `xml:"kind"`
-	MaxNumberOfIntervals      uint8                      `xml:"maxNumberOfIntervals"`
-	NumberOfConsumptionBlocks uint8                      `xml:"numberOfConsumptionBlocks"`
-	NumberOfTouTiers          uint8                      `xml:"numberOfTouTiers"`
+	MaxNumberOfIntervals      uint8                      `xml:"maxNumberOfIntervals,omitempty"`
+	NumberOfConsumptionBlocks uint8                      `xml:"numberOfConsumptionBlocks,omitempty"`
+	NumberOfTouTiers          uint8                      `xml:"numberOfTouTiers,omitempty"`
 	Phase                     *PhaseCode                 `xml:"phase"`
 	PowerOfTenMultiplier      *PowerOfTenMultiplierType  `xml:"powerOfTenMultiplier"`
-	SubIntervalLength         uint32                     `xml:"subIntervalLength"`
-	SupplyLimit               uint64                     `xml:"supplyLimit"`
-	TieredConsumptionBlocks   bool                       `xml:"tieredConsumptionBlocks"`
+	SubIntervalLength         uint32                     `xml:"subIntervalLength,omitempty"`
+	SupplyLimit               uint64                     `xml:"supplyLimit,omitempty"`
+	TieredConsumptionBlocks   bool                       `xml:"tieredConsumptionBlocks,omitempty"`
 	Uom                       *UomType                   `xml:"uom"`
 }
 
@@ -819,24 +819,23 @@ type RateComponentList struct {
 	RateComponent []*RateComponent `xml:"RateComponent"`
 }
 
-// TariffProfile is URI for information regarding the tariff. This may be a web page with a description of the tariff in machine or human readable form. This should describe the current tariff if there are multiple versions.
+// TariffProfile is A schedule of charges; structure that allows the definition of tariff structures such as step (block) and time of use (tier) when used in conjunction with TimeTariffInterval and ConsumptionTariffInterval.
 type TariffProfile struct {
 	*IdentifiedObject
-	BindingPrices                bool                      `xml:"bindingPrices"`
-	Currency                     *CurrencyCode             `xml:"currency"`
-	DateAnnounced                *TimeType                 `xml:"dateAnnounced"`
-	DateEffective                *TimeType                 `xml:"dateEffective"`
-	LocalPrice                   bool                      `xml:"localPrice"`
-	Location                     *GeographicLocationType   `xml:"location"`
-	PricePowerOfTenMultiplier    *PowerOfTenMultiplierType `xml:"pricePowerOfTenMultiplier"`
-	Primacy                      *PrimacyType              `xml:"primacy"`
-	RateCode                     string                    `xml:"rateCode"`
-	RateCodeLong                 string                    `xml:"rateCodeLong"`
-	RateComponentListLink        *RateComponentListLink    `xml:"RateComponentListLink"`
-	Retailer                     string                    `xml:"retailer"`
-	RetailerLong                 string                    `xml:"retailerLong"`
-	ServiceCategoryKind          *ServiceKind              `xml:"serviceCategoryKind"`
-	TariffDescriptionExternalURI string                    `xml:"tariffDescriptionExternalURI"`
+	BindingPrices             bool                      `xml:"bindingPrices,omitempty"`
+	Currency                  *CurrencyCode             `xml:"currency"`
+	DateAnnounced             *TimeType                 `xml:"dateAnnounced"`
+	DateEffective             *TimeType                 `xml:"dateEffective"`
+	LocalPrice                bool                      `xml:"localPrice,omitempty"`
+	Location                  *GeographicLocationType   `xml:"location"`
+	PricePowerOfTenMultiplier *PowerOfTenMultiplierType `xml:"pricePowerOfTenMultiplier"`
+	Primacy                   *PrimacyType              `xml:"primacy"`
+	RateCode                  string                    `xml:"rateCode,omitempty"`
+	RateCodeLong              string                    `xml:"rateCodeLong,omitempty"`
+	RateComponentListLink     *RateComponentListLink    `xml:"RateComponentListLink"`
+	Retailer                  string                    `xml:"retailer,omitempty"`
+	RetailerLong              string                    `xml:"retailerLong,omitempty"`
+	ServiceCategoryKind       ServiceKind               `xml:"serviceCategoryKind"`
 }
 
 // TariffProfileList is A List element to hold TariffProfile objects.
@@ -1408,10 +1407,10 @@ type DERProgram struct {
 
 // DERControlBase is Requested ramp time, in hundredths of a second, for the device to transition from the current DERControl Mode(s) to the new DERControl Mode(s). If absent, use default ramp rate (setGradW).  Resolution is 1/100 sec.
 type DERControlBase struct {
-	OpModConnect                bool                                  `xml:"opModConnect"`
+	OpModConnect                bool                                  `xml:"opModConnect,omitempty"`
 	OpModDeltaVar               *ReactivePowerDeltaControlType        `xml:"opModDeltaVar"`
 	OpModDeltaW                 *ActivePowerDeltaControlType          `xml:"opModDeltaW"`
-	OpModEnergize               bool                                  `xml:"opModEnergize"`
+	OpModEnergize               bool                                  `xml:"opModEnergize,omitempty"`
 	OpModFixedPFAbsorbW         *PowerFactorWithExcitationControlType `xml:"opModFixedPFAbsorbW"`
 	OpModFixedPFInjectW         *PowerFactorWithExcitationControlType `xml:"opModFixedPFInjectW"`
 	OpModFixedV                 *SignedPerCentControlType             `xml:"opModFixedV"`
@@ -1419,13 +1418,13 @@ type DERControlBase struct {
 	OpModFixedW                 *SignedPerCentControlType             `xml:"opModFixedW"`
 	OpModFreqDroop              *FreqDroopType                        `xml:"opModFreqDroop"`
 	OpModFreqWatt               *DERCurveLink                         `xml:"opModFreqWatt"`
-	OpModGridConnectPermit      bool                                  `xml:"opModGridConnectPermit"`
+	OpModGridConnectPermit      bool                                  `xml:"opModGridConnectPermit,omitempty"`
 	OpModHFRTMayTrip            *DERCurveLink                         `xml:"opModHFRTMayTrip"`
 	OpModHFRTMustTrip           *DERCurveLink                         `xml:"opModHFRTMustTrip"`
 	OpModHVRTMayTrip            *DERCurveLink                         `xml:"opModHVRTMayTrip"`
 	OpModHVRTMomentaryCessation *DERCurveLink                         `xml:"opModHVRTMomentaryCessation"`
 	OpModHVRTMustTrip           *DERCurveLink                         `xml:"opModHVRTMustTrip"`
-	OpModIslandPermit           bool                                  `xml:"opModIslandPermit"`
+	OpModIslandPermit           bool                                  `xml:"opModIslandPermit,omitempty"`
 	OpModLFRTMayTrip            *DERCurveLink                         `xml:"opModLFRTMayTrip"`
 	OpModLFRTMustTrip           *DERCurveLink                         `xml:"opModLFRTMustTrip"`
 	OpModLVRTMayTrip            *DERCurveLink                         `xml:"opModLVRTMayTrip"`
@@ -1448,7 +1447,7 @@ type DERControlBase struct {
 	OpModVoltWatt               *DERCurveLink                         `xml:"opModVoltWatt"`
 	OpModWattPF                 *DERCurveLink                         `xml:"opModWattPF"`
 	OpModWattVar                *DERCurveLink                         `xml:"opModWattVar"`
-	RampTms                     uint16                                `xml:"rampTms"`
+	RampTms                     uint16                                `xml:"rampTms,omitempty"`
 }
 
 // DefaultDERControl is Specifies the time at which the DefaultDERControl was last updated. Provides an additional mechanism to mRID and version for clients to determine when a DefaultDERControl has been updated.
@@ -1489,19 +1488,19 @@ type DERCurveList struct {
 // DERCurve is The Y-axis units context.
 type DERCurve struct {
 	*IdentifiedObject
-	AutonomousVRefEnable       bool                      `xml:"autonomousVRefEnable"`
-	AutonomousVRefTimeConstant uint32                    `xml:"autonomousVRefTimeConstant"`
-	CreationTime               *TimeType                 `xml:"creationTime"`
-	CurveData                  []*CurveData              `xml:"CurveData"`
-	CurveType                  *DERCurveType             `xml:"curveType"`
-	OpenLoopTms                uint16                    `xml:"openLoopTms"`
-	RampDecTms                 uint16                    `xml:"rampDecTms"`
-	RampIncTms                 uint16                    `xml:"rampIncTms"`
-	RampPT1Tms                 uint16                    `xml:"rampPT1Tms"`
-	VRef                       *PerCent                  `xml:"vRef"`
-	XMultiplier                *PowerOfTenMultiplierType `xml:"xMultiplier"`
-	YMultiplier                *PowerOfTenMultiplierType `xml:"yMultiplier"`
-	YRefType                   *DERUnitRefType           `xml:"yRefType"`
+	AutonomousVRefEnable       bool                     `xml:"autonomousVRefEnable,omitempty"`
+	AutonomousVRefTimeConstant uint32                   `xml:"autonomousVRefTimeConstant,omitempty"`
+	CreationTime               *TimeType                `xml:"creationTime"`
+	CurveData                  []*CurveData             `xml:"CurveData"`
+	CurveType                  *DERCurveType            `xml:"curveType"`
+	OpenLoopTms                uint16                   `xml:"openLoopTms,omitempty"`
+	RampDecTms                 uint16                   `xml:"rampDecTms,omitempty"`
+	RampIncTms                 uint16                   `xml:"rampIncTms,omitempty"`
+	RampPT1Tms                 uint16                   `xml:"rampPT1Tms,omitempty"`
+	VRef                       *PerCent                 `xml:"vRef"`
+	XMultiplier                PowerOfTenMultiplierType `xml:"xMultiplier"`
+	YMultiplier                PowerOfTenMultiplierType `xml:"yMultiplier"`
+	YRefType                   *DERUnitRefType          `xml:"yRefType"`
 }
 
 // DERCurveControlType ...
@@ -1512,7 +1511,7 @@ type DERCurveControlType struct {
 
 // CurveData is The data value of the Y-axis (dependent) variable, depending on the curve type. See definitions in DERControlBase for further information. If yvalue is Power Factor, the excitation field SHALL be present and yvalue SHALL be a positive value. If yvalue is not Power Factor, the excitation field SHALL NOT be present.
 type CurveData struct {
-	Excitation bool `xml:"excitation"`
+	Excitation bool `xml:"excitation,omitempty"`
 	Xvalue     int  `xml:"xvalue"`
 	Yvalue     int  `xml:"yvalue"`
 }
@@ -1537,8 +1536,8 @@ type DERCurveType = UInt8
 
 // ActivePower is Value in watts (uom 38)
 type ActivePower struct {
-	Multiplier *PowerOfTenMultiplierType `xml:"multiplier"`
-	Value      int16                     `xml:"value"`
+	Multiplier PowerOfTenMultiplierType `xml:"multiplier"`
+	Value      int16                    `xml:"value"`
 }
 
 // ActivePowerControlType ...
@@ -2418,7 +2417,7 @@ type ActiveTimeTariffIntervalListLink struct {
 type IdentifiedObject struct {
 	*Resource
 	MRID        *MRIDType    `xml:"mRID"`
-	Description string       `xml:"description"`
+	Description string       `xml:"description,omitempty"`
 	Version     *VersionType `xml:"version"`
 }
 
@@ -2465,7 +2464,7 @@ type RespondableSubscribableIdentifiedObject struct {
 	*RespondableResource
 	SubscribableAttr *UInt8       `xml:"subscribable,attr,omitempty"`
 	MRID             *MRIDType    `xml:"mRID"`
-	Description      string       `xml:"description"`
+	Description      string       `xml:"description,omitempty"`
 	Version          *VersionType `xml:"version"`
 }
 
@@ -2473,7 +2472,7 @@ type RespondableSubscribableIdentifiedObject struct {
 type SubscribableIdentifiedObject struct {
 	*SubscribableResource
 	MRID        *MRIDType    `xml:"mRID"`
-	Description string       `xml:"description"`
+	Description string       `xml:"description,omitempty"`
 	Version     *VersionType `xml:"version"`
 }
 
@@ -2517,7 +2516,7 @@ type EventStatus struct {
 	DateTime                  *TimeType `xml:"dateTime"`
 	PotentiallySuperseded     bool      `xml:"potentiallySuperseded"`
 	PotentiallySupersededTime *TimeType `xml:"potentiallySupersededTime"`
-	Reason                    string    `xml:"reason"`
+	Reason                    string    `xml:"reason,omitempty"`
 }
 
 // RandomizableEvent is Number of seconds boundary inside which a random value must be selected to be applied to the associated interval start time, to avoid sudden synchronized demand changes. If related to price level changes, sign may be ignored. Valid range is -3600 to 3600. If not specified, 0 is the default.
@@ -2835,8 +2834,8 @@ type SignedPerCent = Int16
 
 // SignedRealEnergy is Value of the energy in Watt-hours. (uom 72)
 type SignedRealEnergy struct {
-	Multiplier *PowerOfTenMultiplierType `xml:"multiplier"`
-	Value      int64                     `xml:"value"`
+	Multiplier PowerOfTenMultiplierType `xml:"multiplier"`
+	Value      int64                    `xml:"value"`
 }
 
 // SubdivisionType is [ISO 3166-2] subdivision code of a country
@@ -3051,7 +3050,7 @@ type MirrorUsagePoint struct {
 	SubscribableAttr   uint8                 `xml:"subscribable,attr,omitempty"`
 	DeviceLFDI         string                `xml:"deviceLFDI"`
 	MirrorMeterReading []*MirrorMeterReading `xml:"MirrorMeterReading"`
-	PostRate           uint32                `xml:"postRate"`
+	PostRate           uint32                `xml:"postRate,omitempty"`
 	UsagePointLink     *UsagePointLink       `xml:"UsagePointLink"`
 }
 
@@ -3066,7 +3065,7 @@ type MirrorUsagePointList struct {
 type ReadingBase struct {
 	*Resource
 	ConsumptionBlock *ConsumptionBlockType `xml:"consumptionBlock"`
-	QualityFlags     string                `xml:"qualityFlags"`
+	QualityFlags     string                `xml:"qualityFlags,omitempty"`
 	TimePeriod       *DateTimeInterval     `xml:"timePeriod"`
 	TouTier          *TOUType              `xml:"touTier"`
 	Value            int64                 `xml:"value"`
@@ -3084,7 +3083,7 @@ type ReadingSetBase struct {
 type UsagePointBase struct {
 	*IdentifiedObject
 	RoleFlags           *RoleFlagsType `xml:"roleFlags"`
-	ServiceCategoryKind *ServiceKind   `xml:"serviceCategoryKind"`
+	ServiceCategoryKind ServiceKind    `xml:"serviceCategoryKind"`
 	Status              uint8          `xml:"status"`
 }
 

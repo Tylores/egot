@@ -94,7 +94,7 @@ func (h *Handler) GETFlowReservationRequestList(w http.ResponseWriter, req *http
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADFlowReservationRequestList(w http.ResponseWriter, req *http.Request) {
@@ -209,20 +209,32 @@ func (h *Handler) POSTFlowReservationRequestList(w http.ResponseWriter, req *htt
 		}
 	}
 
-	mrid := "frq-" + strconv.FormatUint(uint64(sfdi), 10) + "-" + strconv.Itoa(len(results)+1)
+	mrid := sep.NormalizeMRID("frq-" + strconv.FormatUint(uint64(sfdi), 10) + "-" + strconv.Itoa(len(results)+1))
 	if frq.IdentifiedObject != nil && frq.MRID != nil && frq.MRID.HexBinary128 != nil && *frq.MRID.HexBinary128 != "" {
-		mrid = string(*frq.MRID.HexBinary128)
-	} else {
-		if frq.IdentifiedObject == nil {
-			frq.IdentifiedObject = &sep.IdentifiedObject{}
-		}
-		m := mrid
-		frq.MRID = &sep.MRIDType{HexBinary128: &m}
+		mrid = sep.NormalizeMRID(string(*frq.MRID.HexBinary128))
 	}
+	if frq.IdentifiedObject == nil {
+		frq.IdentifiedObject = &sep.IdentifiedObject{}
+	}
+	m := mrid
+	frq.MRID = &sep.MRIDType{HexBinary128: &m}
 	if frq.IdentifiedObject.Resource == nil {
 		frq.IdentifiedObject.Resource = &sep.Resource{}
 	}
 	frq.IdentifiedObject.Resource.HrefAttr = "/frq/" + mrid
+
+	now := sep.GetTime()
+	if frq.CreationTime == nil {
+		frq.CreationTime = &now
+	}
+	if frq.RequestStatus == nil {
+		frq.RequestStatus = &sep.RequestStatus{
+			DateTime:      &now,
+			RequestStatus: 0, // Requested
+		}
+	} else if frq.RequestStatus.DateTime == nil {
+		frq.RequestStatus.DateTime = &now
+	}
 
 	key := h.buildStoreKey(sfdi, mrid)
 	if err := h.repo.SetWithOwner(key, &frq, ownerID); err != nil {
@@ -276,7 +288,7 @@ func (h *Handler) GETFlowReservationRequest(w http.ResponseWriter, req *http.Req
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(frq)
+	_ = sep.WriteXML(w, frq)
 }
 
 func (h *Handler) HEADFlowReservationRequest(w http.ResponseWriter, req *http.Request) {
@@ -396,7 +408,7 @@ func (h *Handler) GETFlowReservationResponseList(w http.ResponseWriter, req *htt
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADFlowReservationResponseList(w http.ResponseWriter, req *http.Request) {
@@ -505,7 +517,7 @@ func (h *Handler) GETFlowReservationResponse(w http.ResponseWriter, req *http.Re
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(frp)
+	_ = sep.WriteXML(w, frp)
 }
 
 func (h *Handler) HEADFlowReservationResponse(w http.ResponseWriter, req *http.Request) {
@@ -580,7 +592,7 @@ func (h *Handler) DELETEFlowReservationResponse(w http.ResponseWriter, req *http
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
 	if frp, ok := val.(*sep.FlowReservationResponse); ok {
-		_ = xml.NewEncoder(w).Encode(frp)
+		_ = sep.WriteXML(w, frp)
 	}
 }
 

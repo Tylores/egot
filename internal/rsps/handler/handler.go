@@ -72,7 +72,7 @@ func (h *Handler) GETResponseSetList(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.ResponseSetList{})
+	sep.WriteXML(w, &sep.ResponseSetList{})
 }
 
 func (h *Handler) HEADResponseSetList(w http.ResponseWriter, req *http.Request) {
@@ -151,7 +151,7 @@ func (h *Handler) GETResponseSet(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.ResponseSet{})
+	sep.WriteXML(w, &sep.ResponseSet{})
 }
 
 func (h *Handler) HEADResponseSet(w http.ResponseWriter, req *http.Request) {
@@ -214,7 +214,7 @@ func (h *Handler) DELETEResponseSet(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.ResponseSet{})
+	sep.WriteXML(w, &sep.ResponseSet{})
 }
 
 // ResponseList resource handlers
@@ -255,7 +255,7 @@ func (h *Handler) GETResponseList(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADResponseList(w http.ResponseWriter, req *http.Request) {
@@ -365,7 +365,7 @@ func (h *Handler) GETResponse(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.Response{})
+	sep.WriteXML(w, &sep.Response{})
 }
 
 func (h *Handler) HEADResponse(w http.ResponseWriter, req *http.Request) {
@@ -436,7 +436,7 @@ func (h *Handler) DELETEResponse(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.Response{})
+	sep.WriteXML(w, &sep.Response{})
 }
 
 // PriceResponse resource handlers
@@ -464,7 +464,7 @@ func (h *Handler) GETPriceResponse(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.PriceResponse{})
+	sep.WriteXML(w, &sep.PriceResponse{})
 }
 
 func (h *Handler) HEADPriceResponse(w http.ResponseWriter, req *http.Request) {
@@ -535,7 +535,7 @@ func (h *Handler) DELETEPriceResponse(w http.ResponseWriter, req *http.Request) 
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.PriceResponse{})
+	sep.WriteXML(w, &sep.PriceResponse{})
 }
 
 // TextResponse resource handlers
@@ -563,7 +563,7 @@ func (h *Handler) GETTextResponse(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.TextResponse{})
+	sep.WriteXML(w, &sep.TextResponse{})
 }
 
 func (h *Handler) HEADTextResponse(w http.ResponseWriter, req *http.Request) {
@@ -634,7 +634,7 @@ func (h *Handler) DELETETextResponse(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.TextResponse{})
+	sep.WriteXML(w, &sep.TextResponse{})
 }
 
 // DefaultDERControlResponse resource handlers
@@ -662,7 +662,7 @@ func (h *Handler) GETDefaultDERControlResponse(w http.ResponseWriter, req *http.
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DefaultDERControlResponse{})
+	sep.WriteXML(w, &sep.DefaultDERControlResponse{})
 }
 
 func (h *Handler) HEADDefaultDERControlResponse(w http.ResponseWriter, req *http.Request) {
@@ -733,7 +733,7 @@ func (h *Handler) DELETEDefaultDERControlResponse(w http.ResponseWriter, req *ht
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DefaultDERControlResponse{})
+	sep.WriteXML(w, &sep.DefaultDERControlResponse{})
 }
 
 // DERControlResponse resource handlers
@@ -761,7 +761,7 @@ func (h *Handler) GETDERControlResponse(w http.ResponseWriter, req *http.Request
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERControlResponse{})
+	sep.WriteXML(w, &sep.DERControlResponse{})
 }
 
 func (h *Handler) HEADDERControlResponse(w http.ResponseWriter, req *http.Request) {
@@ -832,7 +832,7 @@ func (h *Handler) DELETEDERControlResponse(w http.ResponseWriter, req *http.Requ
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERControlResponse{})
+	sep.WriteXML(w, &sep.DERControlResponse{})
 }
 
 // FlowReservationResponseResponse resource handlers
@@ -860,7 +860,7 @@ func (h *Handler) GETFlowReservationResponseResponse(w http.ResponseWriter, req 
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.FlowReservationResponseResponse{})
+	sep.WriteXML(w, &sep.FlowReservationResponseResponse{})
 }
 
 func (h *Handler) HEADFlowReservationResponseResponse(w http.ResponseWriter, req *http.Request) {
@@ -931,7 +931,7 @@ func (h *Handler) DELETEFlowReservationResponseResponse(w http.ResponseWriter, r
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.FlowReservationResponseResponse{})
+	sep.WriteXML(w, &sep.FlowReservationResponseResponse{})
 }
 
 // DrResponse resource handlers
@@ -959,7 +959,7 @@ func (h *Handler) GETDrResponse(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DrResponse{})
+	sep.WriteXML(w, &sep.DrResponse{})
 }
 
 func (h *Handler) HEADDrResponse(w http.ResponseWriter, req *http.Request) {
@@ -1030,5 +1030,5 @@ func (h *Handler) DELETEDrResponse(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DrResponse{})
+	sep.WriteXML(w, &sep.DrResponse{})
 }

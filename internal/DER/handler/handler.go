@@ -112,7 +112,7 @@ func (h *Handler) GETDERProgramList(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADDERProgramList(w http.ResponseWriter, req *http.Request) {
@@ -191,7 +191,7 @@ func (h *Handler) GETDERProgram(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERProgram{})
+	sep.WriteXML(w, &sep.DERProgram{})
 }
 
 func (h *Handler) HEADDERProgram(w http.ResponseWriter, req *http.Request) {
@@ -254,7 +254,7 @@ func (h *Handler) DELETEDERProgram(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERProgram{})
+	sep.WriteXML(w, &sep.DERProgram{})
 }
 
 // ActiveDERControlList resource handlers
@@ -301,7 +301,7 @@ func (h *Handler) GETActiveDERControlList(w http.ResponseWriter, req *http.Reque
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADActiveDERControlList(w http.ResponseWriter, req *http.Request) {
@@ -388,7 +388,7 @@ func (h *Handler) GETDERControlList(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADDERControlList(w http.ResponseWriter, req *http.Request) {
@@ -508,7 +508,7 @@ func (h *Handler) GETDERControl(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(ctrl)
+	_ = sep.WriteXML(w, ctrl)
 }
 
 func (h *Handler) HEADDERControl(w http.ResponseWriter, req *http.Request) {
@@ -579,7 +579,7 @@ func (h *Handler) DELETEDERControl(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERControl{})
+	sep.WriteXML(w, &sep.DERControl{})
 }
 
 // DefaultDERControl resource handlers
@@ -603,7 +603,7 @@ func (h *Handler) GETDefaultDERControl(w http.ResponseWriter, req *http.Request)
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DefaultDERControl{})
+	sep.WriteXML(w, &sep.DefaultDERControl{})
 }
 
 func (h *Handler) HEADDefaultDERControl(w http.ResponseWriter, req *http.Request) {
@@ -708,7 +708,7 @@ func (h *Handler) GETDERCurveList(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADDERCurveList(w http.ResponseWriter, req *http.Request) {
@@ -840,7 +840,7 @@ func (h *Handler) GETDERCurve(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(curve)
+	sep.WriteXML(w, curve)
 }
 
 func (h *Handler) HEADDERCurve(w http.ResponseWriter, req *http.Request) {
@@ -911,7 +911,7 @@ func (h *Handler) DELETEDERCurve(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERCurve{})
+	sep.WriteXML(w, &sep.DERCurve{})
 }
 
 // DERList resource handlers
@@ -961,7 +961,7 @@ func (h *Handler) GETDERList(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADDERList(w http.ResponseWriter, req *http.Request) {
@@ -1040,7 +1040,7 @@ func (h *Handler) GETDER(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DER{})
+	sep.WriteXML(w, &sep.DER{})
 }
 
 func (h *Handler) HEADDER(w http.ResponseWriter, req *http.Request) {
@@ -1114,7 +1114,7 @@ func (h *Handler) DELETEDER(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DER{})
+	sep.WriteXML(w, &sep.DER{})
 }
 
 // AssociatedUsagePoint resource handlers
@@ -1138,7 +1138,7 @@ func (h *Handler) GETAssociatedUsagePoint(w http.ResponseWriter, req *http.Reque
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.UsagePoint{})
+	sep.WriteXML(w, &sep.UsagePoint{})
 }
 
 func (h *Handler) HEADAssociatedUsagePoint(w http.ResponseWriter, req *http.Request) {
@@ -1201,7 +1201,7 @@ func (h *Handler) DELETEAssociatedUsagePoint(w http.ResponseWriter, req *http.Re
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.UsagePoint{})
+	sep.WriteXML(w, &sep.UsagePoint{})
 }
 
 // AssociatedDERProgramList resource handlers
@@ -1225,7 +1225,7 @@ func (h *Handler) GETAssociatedDERProgramList(w http.ResponseWriter, req *http.R
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERProgramList{})
+	sep.WriteXML(w, &sep.DERProgramList{})
 }
 
 func (h *Handler) HEADAssociatedDERProgramList(w http.ResponseWriter, req *http.Request) {
@@ -1312,7 +1312,7 @@ func (h *Handler) GETCurrentDERControls(w http.ResponseWriter, req *http.Request
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.CurrentDERControls{})
+	sep.WriteXML(w, &sep.CurrentDERControls{})
 }
 
 func (h *Handler) HEADCurrentDERControls(w http.ResponseWriter, req *http.Request) {
@@ -1398,7 +1398,7 @@ func (h *Handler) GETCurrentDERProgram(w http.ResponseWriter, req *http.Request)
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERProgram{})
+	sep.WriteXML(w, &sep.DERProgram{})
 }
 
 func (h *Handler) HEADCurrentDERProgram(w http.ResponseWriter, req *http.Request) {
@@ -1461,7 +1461,7 @@ func (h *Handler) DELETECurrentDERProgram(w http.ResponseWriter, req *http.Reque
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERProgram{})
+	sep.WriteXML(w, &sep.DERProgram{})
 }
 
 // DERSettings resource handlers
@@ -1485,7 +1485,7 @@ func (h *Handler) GETDERSettings(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERSettings{})
+	sep.WriteXML(w, &sep.DERSettings{})
 }
 
 func (h *Handler) HEADDERSettings(w http.ResponseWriter, req *http.Request) {
@@ -1571,7 +1571,7 @@ func (h *Handler) GETDERStatus(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERStatus{})
+	sep.WriteXML(w, &sep.DERStatus{})
 }
 
 func (h *Handler) HEADDERStatus(w http.ResponseWriter, req *http.Request) {
@@ -1657,7 +1657,7 @@ func (h *Handler) GETDERAvailability(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERAvailability{})
+	sep.WriteXML(w, &sep.DERAvailability{})
 }
 
 func (h *Handler) HEADDERAvailability(w http.ResponseWriter, req *http.Request) {
@@ -1743,7 +1743,7 @@ func (h *Handler) GETDERCapability(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERCapability{})
+	sep.WriteXML(w, &sep.DERCapability{})
 }
 
 func (h *Handler) HEADDERCapability(w http.ResponseWriter, req *http.Request) {
@@ -1829,7 +1829,7 @@ func (h *Handler) GETDERComponentList(w http.ResponseWriter, req *http.Request) 
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERComponentList{})
+	sep.WriteXML(w, &sep.DERComponentList{})
 }
 
 func (h *Handler) HEADDERComponentList(w http.ResponseWriter, req *http.Request) {
@@ -1920,7 +1920,7 @@ func (h *Handler) GETDERComponent(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERComponent{})
+	sep.WriteXML(w, &sep.DERComponent{})
 }
 
 func (h *Handler) HEADDERComponent(w http.ResponseWriter, req *http.Request) {
@@ -2006,6 +2006,6 @@ func (h *Handler) DELETEDERComponent(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DERComponent{})
+	sep.WriteXML(w, &sep.DERComponent{})
 }
 

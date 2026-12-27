@@ -155,10 +155,7 @@ func (e *SettlementEngine) CalculatePerformance(lfdi string, controls []*sep.DER
 				c.RandomizableEvent.Event.Interval.Duration > 0 {
 				dt = float64(c.RandomizableEvent.Event.Interval.Duration)
 			}
-			scale := 1.0
-			if c.DERControlBase.OpModTargetW.Multiplier != nil {
-				scale = math.Pow10(int(*c.DERControlBase.OpModTargetW.Multiplier))
-			}
+			scale := math.Pow10(int(c.DERControlBase.OpModTargetW.Multiplier))
 			watts := float64(c.DERControlBase.OpModTargetW.Value) * scale
 			energyKWh := (watts * dt) / (3600.0 * 1000.0)
 			totalScheduled += energyKWh

@@ -77,10 +77,7 @@ func activePowerKW(p *sep.ActivePower) float64 {
 	if p == nil {
 		return 0
 	}
-	scale := 1.0
-	if p.Multiplier != nil {
-		scale = math.Pow10(int(*p.Multiplier))
-	}
+	scale := math.Pow10(int(p.Multiplier))
 	return float64(p.Value) * scale * 1e-3
 }
 

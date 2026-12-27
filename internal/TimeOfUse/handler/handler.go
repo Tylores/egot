@@ -2,7 +2,6 @@ package handler
 
 import (
 	"crypto/sha256"
-	"encoding/xml"
 	"fmt"
 	"net/http"
 
@@ -76,7 +75,7 @@ func (h *Handler) GETTime(w http.ResponseWriter, req *http.Request) {
 	now := h.clock.Unix()
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(&sep.Time{
+	_ = sep.WriteXML(w, &sep.Time{
 		Resource:    &sep.Resource{HrefAttr: "/tm"},
 		CurrentTime: sep.TimeType(now),
 		LocalTime:   sep.TimeType(now),

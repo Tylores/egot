@@ -2,7 +2,6 @@ package handler
 
 import (
 	"crypto/sha256"
-	"encoding/xml"
 	"fmt"
 	"net/http"
 	"time"
@@ -103,7 +102,7 @@ func (h *Handler) GETDeviceCapability(w http.ResponseWriter, req *http.Request) 
 			ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/mup"}},
 		},
 	}
-	data, _ := xml.Marshal(dcap)
+	data, _ := sep.MarshalXML(dcap)
 	h.cache.Set(cacheKey, data, 5*time.Minute)
 
 	w.Header().Set("Content-Type", sep.ContentType)

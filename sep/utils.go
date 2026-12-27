@@ -1,17 +1,139 @@
 package sep
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/xml"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	PollRate = 900
+	PollRate  = 900
+	Namespace = "urn:ieee:std:2030.5:ns"
 )
+
+// MarshalXML marshals an IEEE 2030.5 resource and ensures the root element
+// declares xmlns="urn:ieee:std:2030.5:ns" without emitting xmlns="" on child
+// elements.
+func MarshalXML(v any) ([]byte, error) {
+	data, err := xml.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	return injectRootNamespace(data), nil
+}
+
+// WriteXML sets the IEEE 2030.5 Content-Type header (application/sep+xml) and
+// writes the marshaled XML payload with the root xmlns declaration.
+func WriteXML(w http.ResponseWriter, v any) error {
+	data, err := MarshalXML(v)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", ContentType)
+	_, err = w.Write(data)
+	return err
+}
+
+func injectRootNamespace(data []byte) []byte {
+	i := 0
+	n := len(data)
+	for i < n {
+		// Skip whitespace.
+		for i < n && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
+			i++
+		}
+		if i >= n || data[i] != '<' {
+			return data
+		}
+		// Skip XML declarations (<?...?>) or comments (<!--...-->).
+		if i+1 < n && data[i+1] == '?' {
+			end := bytes.Index(data[i+2:], []byte("?>"))
+			if end < 0 {
+				return data
+			}
+			i += 2 + end + 2
+			continue
+		}
+		if i+3 < n && bytes.Equal(data[i:i+4], []byte("<!--")) {
+			end := bytes.Index(data[i+4:], []byte("-->"))
+			if end < 0 {
+				return data
+			}
+			i += 4 + end + 3
+			continue
+		}
+		break
+	}
+	if i >= n || data[i] != '<' {
+		return data
+	}
+	tagEndRel := bytes.IndexByte(data[i:], '>')
+	if tagEndRel < 0 {
+		return data
+	}
+	tagEnd := i + tagEndRel
+	// If root already declares xmlns=, leave untouched.
+	if bytes.Contains(data[i:tagEnd], []byte("xmlns=")) {
+		return data
+	}
+	// Find end of root element tag name.
+	nameEnd := i + 1
+	for nameEnd < tagEnd && data[nameEnd] != ' ' && data[nameEnd] != '\t' && data[nameEnd] != '\r' && data[nameEnd] != '\n' && data[nameEnd] != '/' {
+		nameEnd++
+	}
+	nsAttr := []byte(` xmlns="` + Namespace + `"`)
+	out := make([]byte, 0, len(data)+len(nsAttr))
+	out = append(out, data[:nameEnd]...)
+	out = append(out, nsAttr...)
+	out = append(out, data[nameEnd:]...)
+	return out
+}
+
+// NormalizeMRID ensures an mRID string is a valid IEEE 2030.5 HexBinary128
+// (even-length uppercase hex string, 2..32 hex chars). If raw is already valid
+// even-length hex within 32 chars, it is returned uppercased; otherwise a
+// deterministic 32-char uppercase hex digest (SHA-256 truncated to 128 bits)
+// is derived from raw.
+func NormalizeMRID(raw string) HexBinary128 {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && len(s) <= 32 && len(s)%2 == 0 {
+		valid := true
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return strings.ToUpper(s)
+		}
+	}
+	sum := sha256.Sum256([]byte(s))
+	return strings.ToUpper(hex.EncodeToString(sum[:16]))
+}
+
+// MarshalText serializes MRIDType as plain hexBinary text rather than a nested
+// <HexBinary128> child element.
+func (m MRIDType) MarshalText() ([]byte, error) {
+	if m.HexBinary128 == nil {
+		return nil, nil
+	}
+	return []byte(*m.HexBinary128), nil
+}
+
+// UnmarshalText parses plain hexBinary text into MRIDType.
+func (m *MRIDType) UnmarshalText(text []byte) error {
+	s := HexBinary128(strings.TrimSpace(string(text)))
+	m.HexBinary128 = &s
+	return nil
+}
 
 func GetTime() TimeType {
 	return TimeType(time.Now().Unix())

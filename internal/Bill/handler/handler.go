@@ -3,7 +3,6 @@ package handler
 import (
 	"crypto/sha256"
 	"encoding/gob"
-	"encoding/xml"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -94,7 +93,7 @@ func (h *Handler) GETCustomerAccountList(w http.ResponseWriter, req *http.Reques
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADCustomerAccountList(w http.ResponseWriter, req *http.Request) {
@@ -187,7 +186,7 @@ func (h *Handler) GETCustomerAccount(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(acct)
+	_ = sep.WriteXML(w, acct)
 }
 
 func (h *Handler) HEADCustomerAccount(w http.ResponseWriter, req *http.Request) {
@@ -250,7 +249,7 @@ func (h *Handler) DELETECustomerAccount(w http.ResponseWriter, req *http.Request
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(&sep.CustomerAccount{})
+	_ = sep.WriteXML(w, &sep.CustomerAccount{})
 }
 
 // CustomerAgreementList resource handlers
@@ -293,7 +292,7 @@ func (h *Handler) GETCustomerAgreementList(w http.ResponseWriter, req *http.Requ
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADCustomerAgreementList(w http.ResponseWriter, req *http.Request) {
@@ -391,7 +390,7 @@ func (h *Handler) GETCustomerAgreement(w http.ResponseWriter, req *http.Request)
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(ca)
+	_ = sep.WriteXML(w, ca)
 }
 
 func (h *Handler) HEADCustomerAgreement(w http.ResponseWriter, req *http.Request) {
@@ -462,7 +461,7 @@ func (h *Handler) DELETECustomerAgreement(w http.ResponseWriter, req *http.Reque
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.CustomerAgreement{})
+	sep.WriteXML(w, &sep.CustomerAgreement{})
 }
 
 // ActiveBillingPeriodList resource handlers
@@ -509,7 +508,7 @@ func (h *Handler) GETActiveBillingPeriodList(w http.ResponseWriter, req *http.Re
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADActiveBillingPeriodList(w http.ResponseWriter, req *http.Request) {
@@ -600,7 +599,7 @@ func (h *Handler) GETBillingPeriodList(w http.ResponseWriter, req *http.Request)
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADBillingPeriodList(w http.ResponseWriter, req *http.Request) {
@@ -706,7 +705,7 @@ func (h *Handler) GETBillingPeriod(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(bp)
+	_ = sep.WriteXML(w, bp)
 }
 
 func (h *Handler) HEADBillingPeriod(w http.ResponseWriter, req *http.Request) {
@@ -804,7 +803,7 @@ func (h *Handler) DELETEBillingPeriod(w http.ResponseWriter, req *http.Request) 
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.BillingPeriod{})
+	sep.WriteXML(w, &sep.BillingPeriod{})
 }
 
 // ProjectionReadingList resource handlers
@@ -832,7 +831,7 @@ func (h *Handler) GETProjectionReadingList(w http.ResponseWriter, req *http.Requ
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.ProjectionReadingList{})
+	sep.WriteXML(w, &sep.ProjectionReadingList{})
 }
 
 func (h *Handler) HEADProjectionReadingList(w http.ResponseWriter, req *http.Request) {
@@ -935,7 +934,7 @@ func (h *Handler) GETProjectionReading(w http.ResponseWriter, req *http.Request)
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.ProjectionReading{})
+	sep.WriteXML(w, &sep.ProjectionReading{})
 }
 
 func (h *Handler) HEADProjectionReading(w http.ResponseWriter, req *http.Request) {
@@ -1033,7 +1032,7 @@ func (h *Handler) DELETEProjectionReading(w http.ResponseWriter, req *http.Reque
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.ProjectionReading{})
+	sep.WriteXML(w, &sep.ProjectionReading{})
 }
 
 // TargetReadingList resource handlers
@@ -1061,7 +1060,7 @@ func (h *Handler) GETTargetReadingList(w http.ResponseWriter, req *http.Request)
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.TargetReadingList{})
+	sep.WriteXML(w, &sep.TargetReadingList{})
 }
 
 func (h *Handler) HEADTargetReadingList(w http.ResponseWriter, req *http.Request) {
@@ -1164,7 +1163,7 @@ func (h *Handler) GETTargetReading(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.TargetReading{})
+	sep.WriteXML(w, &sep.TargetReading{})
 }
 
 func (h *Handler) HEADTargetReading(w http.ResponseWriter, req *http.Request) {
@@ -1243,7 +1242,7 @@ func (h *Handler) DELETETargetReading(w http.ResponseWriter, req *http.Request) 
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.TargetReading{})
+	sep.WriteXML(w, &sep.TargetReading{})
 }
 
 // HistoricalReadingList resource handlers
@@ -1284,7 +1283,7 @@ func (h *Handler) GETHistoricalReadingList(w http.ResponseWriter, req *http.Requ
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADHistoricalReadingList(w http.ResponseWriter, req *http.Request) {
@@ -1390,7 +1389,7 @@ func (h *Handler) GETHistoricalReading(w http.ResponseWriter, req *http.Request)
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(hr)
+	_ = sep.WriteXML(w, hr)
 }
 
 func (h *Handler) HEADHistoricalReading(w http.ResponseWriter, req *http.Request) {
@@ -1469,7 +1468,7 @@ func (h *Handler) DELETEHistoricalReading(w http.ResponseWriter, req *http.Reque
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.HistoricalReading{})
+	sep.WriteXML(w, &sep.HistoricalReading{})
 }
 
 // ServiceSupplier resource handlers
@@ -1493,7 +1492,7 @@ func (h *Handler) GETServiceSupplier(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.ServiceSupplier{})
+	sep.WriteXML(w, &sep.ServiceSupplier{})
 }
 
 func (h *Handler) HEADServiceSupplier(w http.ResponseWriter, req *http.Request) {
@@ -1556,5 +1555,5 @@ func (h *Handler) DELETEServiceSupplier(w http.ResponseWriter, req *http.Request
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.ServiceSupplier{})
+	sep.WriteXML(w, &sep.ServiceSupplier{})
 }

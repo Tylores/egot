@@ -3,6 +3,9 @@ package sep
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/xml"
+	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -141,3 +144,79 @@ func TestFormatSFDI_Errors(t *testing.T) {
 		t.Error("expected error for short digest (<5 bytes)")
 	}
 }
+
+func TestMarshalXML_RootNamespaceAndMRIDAndZeroMultipliers(t *testing.T) {
+	mrid := NormalizeMRID("0123456789abcdef0123456789abcdef")
+	subj := NormalizeMRID("frq-subject-1")
+	now := TimeType(1735128000)
+
+	frp := &FlowReservationResponse{
+		Event: &Event{
+			RespondableSubscribableIdentifiedObject: &RespondableSubscribableIdentifiedObject{
+				RespondableResource: &RespondableResource{
+					Resource: &Resource{HrefAttr: "/frp/1"},
+				},
+				MRID: &MRIDType{HexBinary128: &mrid},
+			},
+			CreationTime: &now,
+			EventStatus: &EventStatus{
+				CurrentStatus: 0,
+				DateTime:      &now,
+			},
+			Interval: &DateTimeInterval{Duration: 300, Start: &now},
+		},
+		EnergyAvailable: &SignedRealEnergy{Multiplier: 0, Value: 417},
+		PowerAvailable:  &ActivePower{Multiplier: 0, Value: 5000},
+		Subject:         &MRIDType{HexBinary128: &subj},
+	}
+
+	raw, err := MarshalXML(frp)
+	if err != nil {
+		t.Fatalf("MarshalXML error: %v", err)
+	}
+	xmlStr := string(raw)
+
+	if !strings.HasPrefix(xmlStr, `<FlowReservationResponse xmlns="urn:ieee:std:2030.5:ns"`) {
+		t.Fatalf("missing root xmlns on FlowReservationResponse: %s", xmlStr)
+	}
+	if strings.Contains(xmlStr, `xmlns=""`) {
+		t.Fatalf("unexpected child xmlns=\"\" in marshaled XML: %s", xmlStr)
+	}
+	if strings.Contains(xmlStr, "<HexBinary128>") {
+		t.Fatalf("MRIDType must not emit nested <HexBinary128>: %s", xmlStr)
+	}
+	if !strings.Contains(xmlStr, "<mRID>0123456789ABCDEF0123456789ABCDEF</mRID>") {
+		t.Fatalf("expected plain hex <mRID>, got: %s", xmlStr)
+	}
+	if !strings.Contains(xmlStr, "<subject>"+subj+"</subject>") {
+		t.Fatalf("expected plain hex <subject>, got: %s", xmlStr)
+	}
+	if strings.Count(xmlStr, "<multiplier>0</multiplier>") != 2 {
+		t.Fatalf("expected zero <multiplier>0</multiplier> for both energyAvailable and powerAvailable: %s", xmlStr)
+	}
+
+	// Verify round-trip Unmarshal restores MRID and Subject cleanly.
+	var decoded FlowReservationResponse
+	if err := xml.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("xml.Unmarshal error: %v", err)
+	}
+	if decoded.MRID == nil || decoded.MRID.HexBinary128 == nil || *decoded.MRID.HexBinary128 != mrid {
+		t.Fatalf("round-trip MRID mismatch: got %+v, want %q", decoded.MRID, mrid)
+	}
+	if decoded.Subject == nil || decoded.Subject.HexBinary128 == nil || *decoded.Subject.HexBinary128 != subj {
+		t.Fatalf("round-trip Subject mismatch: got %+v, want %q", decoded.Subject, subj)
+	}
+
+	// Verify WriteXML sets Content-Type: application/sep+xml and root xmlns.
+	rec := httptest.NewRecorder()
+	if err := WriteXML(rec, frp); err != nil {
+		t.Fatalf("WriteXML error: %v", err)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != ContentType {
+		t.Fatalf("WriteXML Content-Type = %q, want %q", ct, ContentType)
+	}
+	if !strings.Contains(rec.Body.String(), `xmlns="urn:ieee:std:2030.5:ns"`) {
+		t.Fatalf("WriteXML body missing root xmlns: %s", rec.Body.String())
+	}
+}
+

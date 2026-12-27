@@ -93,7 +93,7 @@ func (h *Handler) GETPrepaymentList(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADPrepaymentList(w http.ResponseWriter, req *http.Request) {
@@ -186,7 +186,7 @@ func (h *Handler) GETPrepayment(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(p)
+	_ = sep.WriteXML(w, p)
 }
 
 func (h *Handler) HEADPrepayment(w http.ResponseWriter, req *http.Request) {
@@ -249,7 +249,7 @@ func (h *Handler) DELETEPrepayment(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(&sep.Prepayment{})
+	_ = sep.WriteXML(w, &sep.Prepayment{})
 }
 
 // AccountBalance resource handlers
@@ -287,7 +287,7 @@ func (h *Handler) GETAccountBalance(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(ab)
+	_ = sep.WriteXML(w, ab)
 }
 
 func (h *Handler) HEADAccountBalance(w http.ResponseWriter, req *http.Request) {
@@ -383,7 +383,7 @@ func (h *Handler) GETPrepayOperationStatus(w http.ResponseWriter, req *http.Requ
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.PrepayOperationStatus{})
+	sep.WriteXML(w, &sep.PrepayOperationStatus{})
 }
 
 func (h *Handler) HEADPrepayOperationStatus(w http.ResponseWriter, req *http.Request) {
@@ -469,7 +469,7 @@ func (h *Handler) GETActiveSupplyInterruptionOverrideList(w http.ResponseWriter,
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.SupplyInterruptionOverrideList{})
+	sep.WriteXML(w, &sep.SupplyInterruptionOverrideList{})
 }
 
 func (h *Handler) HEADActiveSupplyInterruptionOverrideList(w http.ResponseWriter, req *http.Request) {
@@ -544,7 +544,7 @@ func (h *Handler) GETSupplyInterruptionOverrideList(w http.ResponseWriter, req *
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.SupplyInterruptionOverrideList{})
+	sep.WriteXML(w, &sep.SupplyInterruptionOverrideList{})
 }
 
 func (h *Handler) HEADSupplyInterruptionOverrideList(w http.ResponseWriter, req *http.Request) {
@@ -635,7 +635,7 @@ func (h *Handler) GETSupplyInterruptionOverride(w http.ResponseWriter, req *http
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.SupplyInterruptionOverride{})
+	sep.WriteXML(w, &sep.SupplyInterruptionOverride{})
 }
 
 func (h *Handler) HEADSupplyInterruptionOverride(w http.ResponseWriter, req *http.Request) {
@@ -721,7 +721,7 @@ func (h *Handler) DELETESupplyInterruptionOverride(w http.ResponseWriter, req *h
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.SupplyInterruptionOverride{})
+	sep.WriteXML(w, &sep.SupplyInterruptionOverride{})
 }
 
 // CreditRegisterList resource handlers
@@ -762,7 +762,7 @@ func (h *Handler) GETCreditRegisterList(w http.ResponseWriter, req *http.Request
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADCreditRegisterList(w http.ResponseWriter, req *http.Request) {
@@ -853,7 +853,7 @@ func (h *Handler) GETCreditRegister(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.CreditRegister{})
+	sep.WriteXML(w, &sep.CreditRegister{})
 }
 
 func (h *Handler) HEADCreditRegister(w http.ResponseWriter, req *http.Request) {
@@ -924,5 +924,5 @@ func (h *Handler) DELETECreditRegister(w http.ResponseWriter, req *http.Request)
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.CreditRegister{})
+	sep.WriteXML(w, &sep.CreditRegister{})
 }

@@ -85,7 +85,7 @@ func (h *Handler) GETDemandResponseProgramList(w http.ResponseWriter, req *http.
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(list)
+	sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADDemandResponseProgramList(w http.ResponseWriter, req *http.Request) {
@@ -194,7 +194,7 @@ func (h *Handler) GETDemandResponseProgram(w http.ResponseWriter, req *http.Requ
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(drp)
+	sep.WriteXML(w, drp)
 }
 
 func (h *Handler) HEADDemandResponseProgram(w http.ResponseWriter, req *http.Request) {
@@ -257,7 +257,7 @@ func (h *Handler) DELETEDemandResponseProgram(w http.ResponseWriter, req *http.R
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.DemandResponseProgram{})
+	sep.WriteXML(w, &sep.DemandResponseProgram{})
 }
 
 // ActiveEndDeviceControlList resource handlers
@@ -300,7 +300,7 @@ func (h *Handler) GETActiveEndDeviceControlList(w http.ResponseWriter, req *http
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADActiveEndDeviceControlList(w http.ResponseWriter, req *http.Request) {
@@ -382,7 +382,7 @@ func (h *Handler) GETEndDeviceControlList(w http.ResponseWriter, req *http.Reque
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(list)
+	sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADEndDeviceControlList(w http.ResponseWriter, req *http.Request) {
@@ -491,7 +491,7 @@ func (h *Handler) GETEndDeviceControl(w http.ResponseWriter, req *http.Request) 
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.EndDeviceControl{})
+	sep.WriteXML(w, &sep.EndDeviceControl{})
 }
 
 func (h *Handler) HEADEndDeviceControl(w http.ResponseWriter, req *http.Request) {
@@ -562,5 +562,5 @@ func (h *Handler) DELETEEndDeviceControl(w http.ResponseWriter, req *http.Reques
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.EndDeviceControl{})
+	sep.WriteXML(w, &sep.EndDeviceControl{})
 }

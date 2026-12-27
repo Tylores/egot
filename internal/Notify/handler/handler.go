@@ -88,7 +88,7 @@ func (h *Handler) GETNotificationList(w http.ResponseWriter, req *http.Request) 
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	_ = xml.NewEncoder(w).Encode(list)
+	_ = sep.WriteXML(w, list)
 }
 
 func (h *Handler) HEADNotificationList(w http.ResponseWriter, req *http.Request) {
@@ -177,7 +177,7 @@ func (h *Handler) GETNotification(w http.ResponseWriter, req *http.Request) {
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
-	xml.NewEncoder(w).Encode(&sep.Notification{})
+	sep.WriteXML(w, &sep.Notification{})
 }
 
 func (h *Handler) HEADNotification(w http.ResponseWriter, req *http.Request) {

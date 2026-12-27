@@ -132,7 +132,7 @@ func TestGMLCGridServices_FullFlow(t *testing.T) {
 	// 7. Client Response: Flexible Flow Reservations
 
 	// FRQ 1: 5 minutes, 10kW
-	mrid1 := "frq-001"
+	mrid1 := "00000000000000000000000000000001"
 	frq1 := &sep.FlowReservationRequest{
 		IdentifiedObject: &sep.IdentifiedObject{
 			MRID: &sep.MRIDType{HexBinary128: &mrid1},
@@ -167,7 +167,7 @@ func TestGMLCGridServices_FullFlow(t *testing.T) {
 	}
 
 	// FRQ 2: 15 minutes, 5kW
-	mrid2 := "frq-002"
+	mrid2 := "00000000000000000000000000000002"
 	frq2 := &sep.FlowReservationRequest{
 		IdentifiedObject: &sep.IdentifiedObject{
 			MRID: &sep.MRIDType{HexBinary128: &mrid2},

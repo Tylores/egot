@@ -199,16 +199,15 @@ func (s *Service) HandleClock(w http.ResponseWriter, r *http.Request) {
 // and standard IEEE 1547 Category B Volt-Var DERCurve (CurveType=11) exist in the store.
 func (s *Service) SeedDefaultTariff() error {
 	if _, ok := s.repo.Get("tp:1"); !ok {
-		mrid := "tp-1"
+		mrid := sep.NormalizeMRID("tp-1")
 		currency := sep.CurrencyCode(840)
 		mult := sep.PowerOfTenMultiplierType(-3)
 		primacy := sep.PrimacyType(1)
-		svcKind := sep.ServiceKind(0)
 		tp := &sep.TariffProfile{
 			IdentifiedObject: &sep.IdentifiedObject{
 				Resource:    &sep.Resource{HrefAttr: "/tp/1"},
 				MRID:        &sep.MRIDType{HexBinary128: &mrid},
-				Description: "EGoT Default Grid Service Tariff ($0.15/kWh)",
+				Description: "EGoT Default Tariff ($0.15/kWh)",
 			},
 			Currency:                  &currency,
 			PricePowerOfTenMultiplier: &mult,
@@ -217,7 +216,7 @@ func (s *Service) SeedDefaultTariff() error {
 			RateComponentListLink: &sep.RateComponentListLink{
 				ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/tp/1/rc"}},
 			},
-			ServiceCategoryKind: &svcKind,
+			ServiceCategoryKind: sep.ServiceKind(0),
 		}
 		if err := s.repo.SetWithOwner("tp:1", tp, "global"); err != nil {
 			return err
@@ -234,10 +233,9 @@ func (s *Service) SeedDefaultTariff() error {
 		}
 	}
 	if _, ok := s.repo.Get("global:dc:volt-var-1"); !ok {
-		curveMRID := "volt-var-1"
+		curveMRID := sep.NormalizeMRID("volt-var-1")
 		curveType := sep.DERCurveType(11) // Volt-Var
-		xMult := sep.PowerOfTenMultiplierType(0)
-		yMult := sep.PowerOfTenMultiplierType(0)
+		yRefType := sep.DERUnitRefType(4) // %setMaxVar
 		now := sep.TimeType(s.clock.Unix())
 		// Standard IEEE 1547 Category B Volt-Var curve (% Vnom -> % Qmax):
 		//   92% V -> +44% Qmax (inject vars to boost voltage)
@@ -248,12 +246,13 @@ func (s *Service) SeedDefaultTariff() error {
 			IdentifiedObject: &sep.IdentifiedObject{
 				Resource:    &sep.Resource{HrefAttr: "/derp/1/dc/volt-var-1"},
 				MRID:        &sep.MRIDType{HexBinary128: &curveMRID},
-				Description: "IEEE 1547 Category B Volt-Var Curve",
+				Description: "IEEE 1547 Cat B Volt-Var Curve",
 			},
 			CreationTime: &now,
 			CurveType:    &curveType,
-			XMultiplier:  &xMult,
-			YMultiplier:  &yMult,
+			XMultiplier:  sep.PowerOfTenMultiplierType(0),
+			YMultiplier:  sep.PowerOfTenMultiplierType(0),
+			YRefType:     &yRefType,
 			CurveData: []*sep.CurveData{
 				{Xvalue: 92, Yvalue: 44},
 				{Xvalue: 98, Yvalue: 0},
@@ -447,8 +446,8 @@ func (s *Service) HandleSchedule(w http.ResponseWriter, r *http.Request) {
 
 		// Build and persist matching FlowReservationResponse (/frp/<mrid>).
 		frq := mridToReq[mrid]
-		respMRID := "frp-" + mrid
-		subjMRID := mrid
+		respMRID := sep.NormalizeMRID("frp-" + mrid)
+		subjMRID := sep.NormalizeMRID(mrid)
 		var interval *sep.DateTimeInterval
 		var powerAvail *sep.ActivePower
 		var energyAvail *sep.SignedRealEnergy
@@ -585,13 +584,14 @@ func (s *Service) HandleDR(w http.ResponseWriter, r *http.Request) {
 		if ownerSFDI == "" {
 			continue
 		}
-		mrid := fmt.Sprintf("dr-%s-%d", ownerSFDI, now)
+		mrid := sep.NormalizeMRID(fmt.Sprintf("dr-%s-%d", ownerSFDI, now))
 		if ev.Control != nil && ev.Control.RandomizableEvent != nil && ev.Control.RandomizableEvent.Event != nil &&
 			ev.Control.RandomizableEvent.Event.RespondableSubscribableIdentifiedObject != nil {
 			rsio := ev.Control.RandomizableEvent.Event.RespondableSubscribableIdentifiedObject
 			if rsio.MRID != nil && rsio.MRID.HexBinary128 != nil && *rsio.MRID.HexBinary128 != "" {
-				mrid = *rsio.MRID.HexBinary128
+				mrid = sep.NormalizeMRID(*rsio.MRID.HexBinary128)
 			}
+			rsio.MRID = &sep.MRIDType{HexBinary128: &mrid}
 			if rsio.RespondableResource == nil {
 				rsio.RespondableResource = &sep.RespondableResource{}
 			}
@@ -604,6 +604,10 @@ func (s *Service) HandleDR(w http.ResponseWriter, r *http.Request) {
 			ev.Control.RandomizableEvent.Event.EventStatus = &sep.EventStatus{
 				CurrentStatus: 0, // Scheduled
 				DateTime:      &now,
+			}
+			if ev.Control.DeviceCategory == nil {
+				devCat := sep.DeviceCategoryType("00000008")
+				ev.Control.DeviceCategory = &devCat
 			}
 		}
 
@@ -752,7 +756,7 @@ func (s *Service) persistSettlement20305(
 	currency := sep.CurrencyCode(840)        // USD
 
 	// 1. CustomerAccount (/bill/<sfdi>)
-	acctMRID := "bill-" + ownerSFDI
+	acctMRID := sep.NormalizeMRID("bill-" + ownerSFDI)
 	acct := &sep.CustomerAccount{
 		IdentifiedObject: &sep.IdentifiedObject{
 			Resource:    &sep.Resource{HrefAttr: acctHref},
@@ -772,12 +776,12 @@ func (s *Service) persistSettlement20305(
 	}
 
 	// 2. CustomerAgreement (/bill/<sfdi>/ca/1)
-	caMRID := "ca-" + ownerSFDI + "-1"
+	caMRID := sep.NormalizeMRID("ca-" + ownerSFDI + "-1")
 	ca := &sep.CustomerAgreement{
 		IdentifiedObject: &sep.IdentifiedObject{
 			Resource:    &sep.Resource{HrefAttr: caHref},
 			MRID:        &sep.MRIDType{HexBinary128: &caMRID},
-			Description: "Grid Service Settlement Agreement",
+			Description: "EGoT Settlement Agreement",
 		},
 		ActiveBillingPeriodListLink: &sep.ActiveBillingPeriodListLink{
 			ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: actBPHref}},
@@ -814,17 +818,21 @@ func (s *Service) persistSettlement20305(
 	existingVer := s.repo.GetByOwnerAndPrefix(ownerSFDI, fmt.Sprintf("bill:%s:ca:1:ver:", ownerSFDI))
 	verID := strconv.Itoa(len(existingVer) + 1)
 	verHref := verListHref + "/" + verID
-	verMRID := fmt.Sprintf("settle-%s-%s", ownerSFDI, verID)
+	verMRID := sep.NormalizeMRID(fmt.Sprintf("settle-%s-%s", ownerSFDI, verID))
+	verDesc := fmt.Sprintf("kWh=%.2f credit_milli_usd=%d", report.EnergyDelivered, creditMilliUSD)
+	if len(verDesc) > 32 {
+		verDesc = fmt.Sprintf("credit_milli_usd=%d", creditMilliUSD)
+	}
+	if len(verDesc) > 32 {
+		verDesc = verDesc[:32]
+	}
 	hr := &sep.HistoricalReading{
 		BillingMeterReadingBase: &sep.BillingMeterReadingBase{
 			MeterReadingBase: &sep.MeterReadingBase{
 				IdentifiedObject: &sep.IdentifiedObject{
-					Resource: &sep.Resource{HrefAttr: verHref},
-					MRID:     &sep.MRIDType{HexBinary128: &verMRID},
-					Description: fmt.Sprintf(
-						"delivered_kwh=%.4f scheduled_kwh=%.4f accuracy=%.4f rate_usd_kwh=%.4f credit_usd=%.4f credit_milli_usd=%d",
-						report.EnergyDelivered, report.EnergyScheduled, report.Accuracy, report.RateUSDPerKWh, report.CreditUSD, creditMilliUSD,
-					),
+					Resource:    &sep.Resource{HrefAttr: verHref},
+					MRID:        &sep.MRIDType{HexBinary128: &verMRID},
+					Description: verDesc,
 				},
 			},
 		},
@@ -834,13 +842,13 @@ func (s *Service) persistSettlement20305(
 	}
 
 	// 5. Prepayment (/ppy/<sfdi>), AccountBalance (/ppy/<sfdi>/ab), CreditRegister (/ppy/<sfdi>/cr/<idx>)
-	ppyMRID := "ppy-" + ownerSFDI
+	ppyMRID := sep.NormalizeMRID("ppy-" + ownerSFDI)
 	ppyMode := sep.PrepayModeType(1) // Credit / ESI wallet
 	ppy := &sep.Prepayment{
 		IdentifiedObject: &sep.IdentifiedObject{
 			Resource:    &sep.Resource{HrefAttr: ppyHref},
 			MRID:        &sep.MRIDType{HexBinary128: &ppyMRID},
-			Description: "EGoT DER Settlement Credit Wallet",
+			Description: "EGoT DER Settlement Wallet",
 		},
 		AccountBalanceLink:     &sep.AccountBalanceLink{Link: &sep.Link{HrefAttr: abHref}},
 		CreditRegisterListLink: &sep.CreditRegisterListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: crListHref}}},
@@ -864,12 +872,16 @@ func (s *Service) persistSettlement20305(
 		return SettlementRecord{}, err
 	}
 
-	crMRID := fmt.Sprintf("cr-%s-%s", ownerSFDI, verID)
+	crMRID := sep.NormalizeMRID(fmt.Sprintf("cr-%s-%s", ownerSFDI, verID))
+	crDesc := fmt.Sprintf("Settlement credit $%.4f", report.CreditUSD)
+	if len(crDesc) > 32 {
+		crDesc = crDesc[:32]
+	}
 	cr := &sep.CreditRegister{
 		IdentifiedObject: &sep.IdentifiedObject{
 			Resource:    &sep.Resource{HrefAttr: crListHref + "/" + verID},
 			MRID:        &sep.MRIDType{HexBinary128: &crMRID},
-			Description: fmt.Sprintf("Settlement credit $%.4f", report.CreditUSD),
+			Description: crDesc,
 		},
 		CreditAmount: &sep.AccountingUnit{
 			MonetaryUnit: &currency,

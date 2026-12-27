@@ -245,12 +245,18 @@ func (d *FeederAwareDispatcher) ScheduleDR(gridReq GridServiceRequest) ([]Schedu
 		if len(prefix) > 8 {
 			prefix = prefix[:8]
 		}
-		mrid := "dr-event-" + prefix
+		mrid := sep.NormalizeMRID("dr-event-" + prefix)
+		devCat := sep.DeviceCategoryType("00000008")
 		edc := &sep.EndDeviceControl{
 			RandomizableEvent: &sep.RandomizableEvent{
 				Event: &sep.Event{
 					RespondableSubscribableIdentifiedObject: &sep.RespondableSubscribableIdentifiedObject{
 						MRID: &sep.MRIDType{HexBinary128: &mrid},
+					},
+					CreationTime: &nowUnix,
+					EventStatus: &sep.EventStatus{
+						CurrentStatus: 0, // Scheduled
+						DateTime:      &nowUnix,
 					},
 					Interval: &sep.DateTimeInterval{
 						Start:    &nowUnix,
@@ -258,6 +264,7 @@ func (d *FeederAwareDispatcher) ScheduleDR(gridReq GridServiceRequest) ([]Schedu
 					},
 				},
 			},
+			DeviceCategory: &devCat,
 		}
 
 		scheduled = append(scheduled, ScheduledDREvent{
