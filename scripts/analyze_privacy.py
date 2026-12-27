@@ -27,7 +27,7 @@ Outputs:
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
+from collections import defaultdict
 import glob
 import json
 import math

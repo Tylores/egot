@@ -1,5 +1,5 @@
 {
-  "_notes": "Feeder-agnostic DER topology mapping. default_kv is 0.24 kV (secondary). On primary-only circuits such as IEEE13Nodeckt (4.16 kV L-L / 2.4 kV L-N at bus 671), either attach DERs to secondary buses behind a service transformer (as in OEDISI / SMART-DS feeders) or explicitly override kv per DER. Regenerate after rotating client certs via: python3 scripts/gen_topology.py --ssl-dir ssl --output config/der_topology.json",
+  "_notes": "Feeder-agnostic DER & house topology mapping. default_kv is 0.24 kV (secondary). DERs sharing a house_id share one coherent dhw-event-gen schedule (water draws + cw/dw/dryer start times) and Option B OpenDSS Load disaggregation. Regenerate certs via: uv run python scripts/gen_topology.py --ssl-dir ssl --output config/der_topology.json",
   "feeder": "IEEE13Nodeckt",
   "default_kv": 0.24,
   "node_capacities": {
@@ -7,13 +7,35 @@
     "632": 50.0,
     "680": 50.0
   },
+  "houses": {
+    "house_671": {
+      "bus": "671",
+      "load_name": "671",
+      "dhw_profile": {
+        "enabled": true,
+        "bedrooms": 3,
+        "climate_location": "Denver Intl AP, CO",
+        "tank_temp_f": 130.0,
+        "mixed_temp_f": 110.0,
+        "start_day": 180,
+        "num_days": 1,
+        "seed": 42,
+        "include_dryer": true,
+        "dryer_delay_min": 10.0,
+        "dryer_duration_min": 45.0
+      }
+    }
+  },
   "ders": {
     "der_0001": {
       "bus": "671",
+      "house_id": "house_671",
+      "der_type": "water_heater",
+      "appliance_role": "water_heater",
       "kv": 0.24,
       "phases": 1,
-      "rated_kw": 10.0,
-      "rated_kvar": 5.0,
+      "rated_kw": 4.5,
+      "rated_kvar": 0.0,
       "cert": "ssl/client-0001.crt",
       "key": "ssl/client-0001.key",
       "lfdi": "D583AA504D818C849AFBFEC38D6B17CFCA5AB25A",
@@ -43,10 +65,13 @@
     },
     "der_0004": {
       "bus": "671",
+      "house_id": "house_671",
+      "der_type": "appliance",
+      "appliance_role": "cw",
       "kv": 0.24,
       "phases": 1,
-      "rated_kw": 10.0,
-      "rated_kvar": 5.0,
+      "rated_kw": 0.8,
+      "rated_kvar": 0.0,
       "cert": "ssl/client-0004.crt",
       "key": "ssl/client-0004.key",
       "lfdi": "08DA4C4B9D3AB69D3AC0D67DF9B59E3A113D6812",

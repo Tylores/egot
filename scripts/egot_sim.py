@@ -63,6 +63,18 @@ from der_models import (  # noqa: E402
     DERPhysicalModel,
     create_der_model,
 )
+from dhw_coupling import (  # noqa: E402
+    DHWProfileConfig,
+    HouseConfig,
+    HouseDHWBundle,
+    OpenDSSLoadProfile,
+    attach_house_dhw_to_model,
+    build_house_dhw_bundle,
+    capture_opendss_loads,
+    compute_house_uncoordinated_kw,
+    effective_appliance_role,
+    effective_house_id_for_der,
+)
 from gen_topology import derive_ids_from_cert  # noqa: E402
 
 try:
@@ -156,6 +168,9 @@ _DEFAULT_RATED_KW_BY_TYPE: Dict[str, float] = {
     "battery": 5.0,
     "pv": 6.0,
     "appliance": 2.4,
+    "cw": 0.8,
+    "dw": 1.2,
+    "dryer": 4.5,
 }
 
 
@@ -260,6 +275,8 @@ class DERConfig:
     rated_kw: float = 10.0
     rated_kvar: float = 5.0
     der_type: str = ""
+    house_id: str = ""
+    appliance_role: str = ""
     schedule: List[Dict[str, Any]] = field(default_factory=list)
     volt_var_curve: List[Tuple[float, float]] = field(default_factory=list)
     model_params: Dict[str, Any] = field(default_factory=dict)
@@ -269,6 +286,10 @@ class DERConfig:
         """Numeric SFDI string matching Go's fmt.Sprintf('%d', sfdi) route IDs."""
         return str(int(self.sfdi))
 
+    @property
+    def effective_house_id(self) -> str:
+        return effective_house_id_for_der(self.bus, self.house_id)
+
 
 @dataclass
 class TopologyConfig:
@@ -276,6 +297,7 @@ class TopologyConfig:
     default_kv: float
     node_capacities: Dict[str, float]
     ders: Dict[str, DERConfig]
+    houses: Dict[str, HouseConfig] = field(default_factory=dict)
 
     def to_operator_feeder_topology(self) -> Dict[str, Any]:
         """Build JSON payload matching internal/operator.FeederTopology."""
@@ -321,8 +343,13 @@ def _normalize_schedule(raw_sched: Any) -> List[Dict[str, Any]]:
     return out
 
 
-def load_topology(topology_path: str) -> TopologyConfig:
-    """Load feeder-agnostic DER topology JSON (see config/der_topology.example.json)."""
+def _is_missing_or_placeholder_id(val: str) -> bool:
+    s = (val or "").strip()
+    return not s or s.startswith("<")
+
+
+def load_topology(topology_path: str, require_certs: bool = True) -> TopologyConfig:
+    """Load feeder-agnostic DER & house topology JSON (see config/der_topology.example.json)."""
     abs_path = os.path.abspath(topology_path)
     topo_dir = os.path.dirname(abs_path)
     with open(abs_path, "r", encoding="utf-8") as f:
@@ -335,26 +362,43 @@ def load_topology(topology_path: str) -> TopologyConfig:
     }
 
     raw_ders = raw.get("ders", {})
-    if not isinstance(raw_ders, dict) or not raw_ders:
+    if not isinstance(raw_ders, dict) or (not raw_ders and require_certs):
         raise ValueError(f"Topology file {topology_path} contains no 'ders' entries")
 
     ders: Dict[str, DERConfig] = {}
-    for der_id, cfg in raw_ders.items():
+    for idx, (der_id, cfg) in enumerate(raw_ders.items(), start=1):
         if "bus" not in cfg or not str(cfg["bus"]).strip():
             raise ValueError(f"DER {der_id} in {topology_path} is missing required 'bus'")
-        cert_path = _resolve_path(str(cfg["cert"]), topo_dir)
-        key_path = _resolve_path(str(cfg["key"]), topo_dir)
+        cert_raw = str(cfg.get("cert", f"ssl/client-{idx:04d}.crt"))
+        key_raw = str(cfg.get("key", f"ssl/client-{idx:04d}.key"))
+        cert_path = _resolve_path(cert_raw, topo_dir)
+        key_path = _resolve_path(key_raw, topo_dir)
         lfdi = str(cfg.get("lfdi", "")).strip().upper()
         sfdi = str(cfg.get("sfdi", "")).strip()
-        if not lfdi or not sfdi:
-            derived_lfdi, derived_sfdi = derive_ids_from_cert(cert_path)
-            lfdi = lfdi or derived_lfdi
-            sfdi = sfdi or derived_sfdi
+        if _is_missing_or_placeholder_id(lfdi) or _is_missing_or_placeholder_id(sfdi):
+            if os.path.exists(cert_path) or require_certs:
+                derived_lfdi, derived_sfdi = derive_ids_from_cert(cert_path)
+                if _is_missing_or_placeholder_id(lfdi):
+                    lfdi = derived_lfdi
+                if _is_missing_or_placeholder_id(sfdi):
+                    sfdi = derived_sfdi
+            else:
+                lfdi = f"{idx:040X}"
+                sfdi = f"{idx:012d}"
 
         # Respect default_kv (0.24 kV secondary) unless explicitly overridden per DER.
         kv = float(cfg.get("kv", default_kv))
+        house_id = str(cfg.get("house_id", "")).strip()
+        appliance_role = str(cfg.get("appliance_role", "")).strip().lower()
         der_type = str(cfg.get("der_type", "")).strip().lower()
-        default_rated = _DEFAULT_RATED_KW_BY_TYPE.get(der_type, 10.0)
+        if not der_type and appliance_role:
+            der_type = "appliance" if appliance_role in ("cw", "dw", "dryer") else appliance_role
+        eff_role = effective_appliance_role(der_type, appliance_role)
+
+        default_rated = _DEFAULT_RATED_KW_BY_TYPE.get(
+            eff_role,
+            _DEFAULT_RATED_KW_BY_TYPE.get(der_type, 10.0),
+        )
         rated_kw = float(cfg.get("rated_kw", default_rated))
         rated_kvar = float(cfg.get("rated_kvar", round(0.5 * rated_kw, 3) if der_type else 5.0))
 
@@ -365,6 +409,8 @@ def load_topology(topology_path: str) -> TopologyConfig:
         for p_key in _PHYSICS_PARAM_KEYS:
             if p_key in cfg and cfg[p_key] is not None:
                 model_params[p_key] = cfg[p_key]
+        if eff_role:
+            model_params.setdefault("appliance_role", eff_role)
         model_params.setdefault("rated_kw", rated_kw)
         model_params.setdefault("rated_kvar", rated_kvar)
 
@@ -380,17 +426,62 @@ def load_topology(topology_path: str) -> TopologyConfig:
             rated_kw=rated_kw,
             rated_kvar=rated_kvar,
             der_type=der_type,
+            house_id=house_id,
+            appliance_role=appliance_role,
             schedule=_normalize_schedule(cfg.get("schedule")),
             volt_var_curve=normalize_volt_var_curve(cfg.get("volt_var_curve")),
             model_params=model_params,
         )
+
+    houses: Dict[str, HouseConfig] = {}
+    raw_houses = raw.get("houses")
+    if isinstance(raw_houses, dict):
+        for h_id, h_raw in raw_houses.items():
+            if not isinstance(h_raw, dict):
+                continue
+            hid = str(h_id).strip()
+            if not hid:
+                continue
+            bus = str(h_raw.get("bus", "")).strip()
+            if not bus:
+                for d in ders.values():
+                    if d.effective_house_id == hid:
+                        bus = d.bus
+                        break
+            if not bus:
+                bus = hid
+            load_name = str(h_raw.get("load_name", "")).strip() or bus
+            dhw_raw = h_raw.get("dhw_profile")
+            dhw_cfg = DHWProfileConfig.from_dict(
+                dhw_raw if isinstance(dhw_raw, dict) else None,
+                enabled_default=isinstance(dhw_raw, dict),
+            )
+            houses[hid] = HouseConfig(
+                house_id=hid,
+                bus=bus,
+                load_name=load_name,
+                dhw_profile=dhw_cfg,
+            )
+
+    # Ensure implicit bus-grouped houses exist (disabled by default unless declared in "houses").
+    for d in ders.values():
+        hid = d.effective_house_id
+        if hid and hid not in houses:
+            houses[hid] = HouseConfig(
+                house_id=hid,
+                bus=d.bus,
+                load_name=d.bus,
+                dhw_profile=DHWProfileConfig(enabled=False),
+            )
 
     return TopologyConfig(
         feeder=feeder,
         default_kv=default_kv,
         node_capacities=node_capacities,
         ders=ders,
+        houses=houses,
     )
+
 
 
 # ---------------------------------------------------------------------------
@@ -581,6 +672,8 @@ class MTLSSession:
         if _HAS_REQUESTS:
             self._backend = "requests"
             sess = requests.Session()
+            # Ignore REQUESTS_CA_BUNDLE / HTTPS_PROXY env vars so explicit --ca private PKI is always honored.
+            sess.trust_env = False
             sess.cert = (cert_path, key_path)
             sess.verify = ca_path
             adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4)
@@ -624,6 +717,7 @@ class MTLSSession:
                         data=payload,
                         headers=req_headers,
                         timeout=self.timeout,
+                        verify=self.ca_path,
                     )
                     res = HTTPResult(
                         status_code=resp.status_code,
@@ -1116,6 +1210,27 @@ class CircuitBackend:
     def set_der_power(self, der_id: str, kw: float, kvar: float) -> None:
         raise NotImplementedError
 
+    def has_load(self, load_name: str) -> bool:
+        del load_name
+        return False
+
+    def prepare_disaggregated_load(self, load_name: str) -> bool:
+        del load_name
+        return False
+
+    def get_original_load_kw(
+        self,
+        load_name: str,
+        step_idx: int,
+        step_seconds: int,
+        start_day: int = 1,
+    ) -> float:
+        del load_name, step_idx, step_seconds, start_day
+        return 0.0
+
+    def set_load_kw(self, load_name: str, kw: float) -> None:
+        del load_name, kw
+
     def solve(self, step_idx: int) -> SolveSnapshot:
         raise NotImplementedError
 
@@ -1185,7 +1300,16 @@ class OpenDSSBackend(CircuitBackend):
         compile_dss_file(dss, abs_dss)
 
         self._bus_names = [b.lower() for b in dss.Circuit.AllBusNames()]
-        logger.info("Loaded OpenDSS circuit with %d buses.", len(self._bus_names))
+        # Capture all existing circuit Loads & LoadShapes in memory before solving
+        # (never mutates any source .csv or .dss files on disk).
+        self._load_profiles: Dict[str, OpenDSSLoadProfile] = capture_opendss_loads(
+            dss, default_step_s=step_seconds
+        )
+        logger.info(
+            "Loaded OpenDSS circuit with %d buses and %d loads.",
+            len(self._bus_names),
+            len(self._load_profiles),
+        )
 
         for der in topology.ders.values():
             # Respect topology kv (default 0.24 kV secondary); never silently override to 2.4 kV.
@@ -1198,6 +1322,49 @@ class OpenDSSBackend(CircuitBackend):
 
         dss.Text.Command(f"Set mode=daily stepsize={int(step_seconds)}s number=1")
         dss.Solution.Solve()
+
+    def has_load(self, load_name: str) -> bool:
+        return (load_name or "").strip().lower() in self._load_profiles
+
+    def prepare_disaggregated_load(self, load_name: str) -> bool:
+        key = (load_name or "").strip().lower()
+        prof = self._load_profiles.get(key)
+        if prof is None:
+            return False
+        # Detach Daily/Yearly LoadShape pointers in memory on this specific Load so
+        # explicit per-step Load.<name>.kW = max(0, P_orig(t) - P_der_uncoord(t))
+        # is not multiplied by PMult a second time during mode=daily solves.
+        self._dss.Loads.Name(prof.dss_name)
+        self._dss.Loads.Daily("")
+        self._dss.Loads.Yearly("")
+        return True
+
+    def get_original_load_kw(
+        self,
+        load_name: str,
+        step_idx: int,
+        step_seconds: int,
+        start_day: int = 1,
+    ) -> float:
+        prof = self._load_profiles.get((load_name or "").strip().lower())
+        if prof is None:
+            return 0.0
+        return prof.kw_at(step_idx, step_seconds, start_day=start_day)
+
+    def set_load_kw(self, load_name: str, kw: float) -> None:
+        prof = self._load_profiles.get((load_name or "").strip().lower())
+        if prof is None:
+            return
+        clamped_kw = max(0.0, float(kw))
+        self._dss.Loads.Name(prof.dss_name)
+        self._dss.Loads.kW(clamped_kw)
+
+    def get_active_load_kw(self, load_name: str) -> Optional[float]:
+        prof = self._load_profiles.get((load_name or "").strip().lower())
+        if prof is None:
+            return None
+        self._dss.Loads.Name(prof.dss_name)
+        return float(self._dss.Loads.kW())
 
     def get_bus_voltages_pu(self) -> Dict[str, float]:
         dss = self._dss
@@ -1239,16 +1406,35 @@ class MockOpenDSSBackend(CircuitBackend):
     feeder conditions for apples-to-apples comparisons.
     """
 
-    def __init__(self, topology: TopologyConfig, scenario: str) -> None:
+    def __init__(
+        self,
+        topology: TopologyConfig,
+        scenario: str,
+        mock_loads: Optional[Dict[str, List[float]]] = None,
+    ) -> None:
         self._topology = topology
         self._scenario = scenario
-        all_buses = set(topology.node_capacities.keys()) | {
-            der.bus for der in topology.ders.values()
-        }
+        all_buses = (
+            set(topology.node_capacities.keys())
+            | {der.bus for der in topology.ders.values()}
+            | {h.bus for h in topology.houses.values() if h.bus}
+        )
         self._buses = sorted({b.lower() for b in all_buses if b})
         self._der_power: Dict[str, Tuple[float, float]] = {
             der_id: (0.0, 0.0) for der_id in topology.ders
         }
+        self._mock_load_series: Dict[str, List[float]] = {
+            k.strip().lower(): [max(0.0, float(v)) for v in vals]
+            for k, vals in (mock_loads or {}).items()
+            if vals
+        }
+        self._load_bus: Dict[str, str] = {
+            h.load_name.strip().lower(): h.bus.strip().lower()
+            for h in topology.houses.values()
+            if h.load_name and h.bus
+        }
+        self._active_load_kw: Dict[str, float] = {}
+        self._last_orig_load_kw: Dict[str, float] = {}
         self._bus_pu: Dict[str, float] = {}
         self._init_base_voltages(step_idx=0)
 
@@ -1262,6 +1448,36 @@ class MockOpenDSSBackend(CircuitBackend):
         base_v = self._base_v_for_step(step_idx)
         for bus in self._buses:
             self._bus_pu[bus] = base_v
+
+    def has_load(self, load_name: str) -> bool:
+        return (load_name or "").strip().lower() in self._mock_load_series
+
+    def prepare_disaggregated_load(self, load_name: str) -> bool:
+        return self.has_load(load_name)
+
+    def get_original_load_kw(
+        self,
+        load_name: str,
+        step_idx: int,
+        step_seconds: int,
+        start_day: int = 1,
+    ) -> float:
+        del step_seconds, start_day
+        key = (load_name or "").strip().lower()
+        series = self._mock_load_series.get(key)
+        if not series:
+            return 0.0
+        val = float(series[int(step_idx) % len(series)])
+        self._last_orig_load_kw[key] = val
+        return val
+
+    def set_load_kw(self, load_name: str, kw: float) -> None:
+        key = (load_name or "").strip().lower()
+        if key in self._mock_load_series:
+            self._active_load_kw[key] = max(0.0, float(kw))
+
+    def get_active_load_kw(self, load_name: str) -> Optional[float]:
+        return self._active_load_kw.get((load_name or "").strip().lower())
 
     def get_bus_voltages_pu(self) -> Dict[str, float]:
         return dict(self._bus_pu)
@@ -1279,6 +1495,15 @@ class MockOpenDSSBackend(CircuitBackend):
             b = der.bus.lower()
             bus_p[b] = bus_p.get(b, 0.0) + p_kw
             bus_q[b] = bus_q.get(b, 0.0) + q_kvar
+
+        # Incorporate Option B base-load reduction (+kW relief relative to original house load)
+        for lkey, active_kw in self._active_load_kw.items():
+            orig_kw = self._last_orig_load_kw.get(
+                lkey, self.get_original_load_kw(lkey, step_idx, 300)
+            )
+            b = self._load_bus.get(lkey, lkey)
+            if b in bus_p:
+                bus_p[b] += orig_kw - active_kw
 
         solved_pu: Dict[str, float] = {}
         net_sq_sum = 0.0
@@ -1388,7 +1613,9 @@ class LiveCoSimulator:
                 if der_cfg.volt_var_curve
                 else list(DEFAULT_VOLT_VAR_POINTS)
             )
-            phys_model = create_der_model(der_cfg.der_type, der_cfg.model_params)
+            m_params = dict(der_cfg.model_params)
+            m_params.setdefault("step_seconds", self.step_seconds)
+            phys_model = create_der_model(der_cfg.der_type, m_params)
             self.states[der_id] = DERRuntimeState(
                 config=der_cfg,
                 session=sess,
@@ -1398,6 +1625,86 @@ class LiveCoSimulator:
                 has_custom_vv_curve=bool(der_cfg.volt_var_curve),
                 model=phys_model,
             )
+
+        # Couple house-level dhw-event-gen schedules & precompute Option B uncoordinated P_der_uncoord(t).
+        self.house_bundles: Dict[str, HouseDHWBundle] = {}
+        self.house_uncoord_kw: Dict[str, List[float]] = {}
+        self.house_device_uncoord_kw: Dict[str, Dict[str, List[float]]] = {}
+        self.disaggregated_houses: List[HouseConfig] = []
+        self.missing_house_loads: List[Dict[str, str]] = []
+
+        for house_id, house_cfg in sorted(self.topology.houses.items()):
+            if not house_cfg.dhw_profile.enabled:
+                continue
+            member_states = [
+                st
+                for _, st in sorted(self.states.items())
+                if st.config.effective_house_id == house_id
+            ]
+            if not member_states:
+                continue
+            bundle = build_house_dhw_bundle(
+                house_id=house_id,
+                dhw_cfg=house_cfg.dhw_profile,
+                step_seconds=self.step_seconds,
+                steps=self.steps,
+            )
+            self.house_bundles[house_id] = bundle
+
+            member_specs: List[Tuple[str, str, Dict[str, Any]]] = []
+            for st in member_states:
+                attach_house_dhw_to_model(
+                    model=st.model,
+                    der_type=st.config.der_type,
+                    appliance_role=st.config.appliance_role,
+                    model_params=st.config.model_params,
+                    bundle=bundle,
+                    step_seconds=self.step_seconds,
+                    disaggregated=True,
+                )
+                member_specs.append(
+                    (
+                        st.config.der_type,
+                        st.config.appliance_role,
+                        st.config.model_params,
+                    )
+                )
+
+            uncoord_kw, dev_kw, _ = compute_house_uncoordinated_kw(
+                der_specs=member_specs,
+                bundle=bundle,
+                step_seconds=self.step_seconds,
+                steps=self.steps,
+                start_epoch=self.start_epoch,
+            )
+            self.house_uncoord_kw[house_id] = uncoord_kw
+            self.house_device_uncoord_kw[house_id] = dev_kw
+
+            if self.circuit.has_load(house_cfg.load_name):
+                self.circuit.prepare_disaggregated_load(house_cfg.load_name)
+                self.disaggregated_houses.append(house_cfg)
+                logger.info(
+                    "Option B disaggregation active for house '%s' -> Load.%s (bus=%s, seed=%d)",
+                    house_id,
+                    house_cfg.load_name,
+                    house_cfg.bus,
+                    house_cfg.dhw_profile.seed,
+                )
+            else:
+                logger.info(
+                    "Option B fallback: House '%s' mapped to Load.%s (not found in feeder '%s'); "
+                    "applying DER actual_kw directly without base-load subtraction.",
+                    house_id,
+                    house_cfg.load_name,
+                    self.topology.feeder,
+                )
+                self.missing_house_loads.append(
+                    {
+                        "house_id": house_id,
+                        "load_name": house_cfg.load_name,
+                        "bus": house_cfg.bus,
+                    }
+                )
 
         # Coordinator uses its own persistent mTLS session (using first DER's client cert)
         # for /operator/* endpoints.
@@ -1608,6 +1915,7 @@ class LiveCoSimulator:
         step_records: List[Dict[str, Any]] = []
         step_bus_voltages: List[Dict[str, float]] = []
         final_bus_voltages: Dict[str, float] = {}
+        clamp_warnings: List[Dict[str, Any]] = []
         der_state_trace: Dict[str, List[Dict[str, Any]]] = {
             d: [] for d in sorted(self.states.keys())
         }
@@ -1881,6 +2189,38 @@ class LiveCoSimulator:
                 self.circuit.set_der_power(der_id, kw=actual_kw, kvar=q_kvar)
                 der_dispatch[der_id] = (sched_kw, actual_kw, q_kvar)
 
+            # Option B Disaggregated Base Load update:
+            # Load.<load_name>.kW = max(0.0, P_orig(t) - P_der_uncoord(t))
+            for house_cfg in self.disaggregated_houses:
+                p_orig = self.circuit.get_original_load_kw(
+                    house_cfg.load_name,
+                    step_idx,
+                    self.step_seconds,
+                    start_day=house_cfg.dhw_profile.start_day,
+                )
+                p_uncoord = self.house_uncoord_kw[house_cfg.house_id][step_idx]
+                if p_uncoord > p_orig + 1e-6:
+                    clamp_warnings.append(
+                        {
+                            "step": step_idx,
+                            "house_id": house_cfg.house_id,
+                            "load_name": house_cfg.load_name,
+                            "orig_kw": round(p_orig, 4),
+                            "der_uncoord_kw": round(p_uncoord, 4),
+                            "clamped_kw": 0.0,
+                        }
+                    )
+                    logger.warning(
+                        "Option B clamp on step %d for house '%s' (Load.%s): P_der_uncoord=%.3f kW > P_orig=%.3f kW; clamped to 0.0 kW",
+                        step_idx,
+                        house_cfg.house_id,
+                        house_cfg.load_name,
+                        p_uncoord,
+                        p_orig,
+                    )
+                p_disagg = max(0.0, p_orig - p_uncoord)
+                self.circuit.set_load_kw(house_cfg.load_name, p_disagg)
+
             snap = self.circuit.solve(step_idx)
             rounded_bus_pu = {b: round(float(v), 5) for b, v in sorted(snap.bus_pu.items())}
             final_bus_voltages = rounded_bus_pu
@@ -2057,7 +2397,11 @@ class LiveCoSimulator:
                     "lfdi": st.config.lfdi,
                     "sfdi": st.config.sfdi,
                     "bus": st.config.bus,
+                    "house_id": st.config.effective_house_id,
                     "der_type": st.config.der_type or "generic",
+                    "appliance_role": effective_appliance_role(
+                        st.config.der_type, st.config.appliance_role
+                    ),
                     "kv": st.config.kv,
                     "rated_kw": st.config.rated_kw,
                     "rated_kvar": st.config.rated_kvar,
@@ -2106,6 +2450,16 @@ class LiveCoSimulator:
             "step_bus_voltages_pu": step_bus_voltages,
             "der_records": der_records,
             "der_state_trace": der_state_trace,
+            "disaggregation": {
+                "enabled_houses": sorted(self.house_bundles.keys()),
+                "disaggregated_loads": [
+                    {"house_id": h.house_id, "load_name": h.load_name, "bus": h.bus}
+                    for h in self.disaggregated_houses
+                ],
+                "missing_loads": self.missing_house_loads,
+                "clamp_warning_count": len(clamp_warnings),
+                "clamp_warnings": clamp_warnings,
+            },
             "step_records": step_records,
         }
         with open(json_path, "w", encoding="utf-8") as f:
