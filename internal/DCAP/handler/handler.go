@@ -1,74 +1,14 @@
 package handler
 
 import (
-	"crypto/sha256"
-	"fmt"
 	"net/http"
-	"time"
 
-	"github.com/Tylores/egot/internal/store"
-	"github.com/Tylores/egot/internal/registry"
-	"github.com/Tylores/egot/internal/cache"
 	"github.com/Tylores/egot/sep"
 )
 
-type Handler struct {
-	repo  *store.Store
-	reg   *registry.Registry
-	cache *cache.Cache
-}
+type Handler struct{ data []byte }
 
-func NewHandler(repo *store.Store, reg *registry.Registry) *Handler {
-	return &Handler{repo, reg, cache.New(5 * time.Minute)}
-}
-
-// getLFDI extracts and validates LFDI from certificate against the registry
-func (h *Handler) getLFDI(req *http.Request) (string, error) {
-	if req.TLS == nil || len(req.TLS.PeerCertificates) == 0 {
-		return "", fmt.Errorf("mTLS certificate required")
-	}
-	cert := req.TLS.PeerCertificates[0]
-	lfdi := fmt.Sprintf("%X", sha256.Sum256(cert.Raw))[0:40]
-	
-	if !h.reg.IsAuthorized(lfdi) {
-		return "", fmt.Errorf("device %s not authorized", lfdi)
-	}
-	
-	return lfdi, nil
-}
-
-// getSFDI extracts SFDI from LFDI
-func (h *Handler) getSFDI(lfdi string) (sep.SFDIType, error) {
-	return sep.ToSFDI(lfdi)
-}
-
-// buildStoreKey builds a store key from SFDI and optional MRID
-func (h *Handler) buildStoreKey(sfdi sep.SFDIType, mrid ...string) string {
-	key := fmt.Sprintf("%d", sfdi)
-	if len(mrid) > 0 && mrid[0] != "" {
-		key = fmt.Sprintf("%d:%s", sfdi, mrid[0])
-	}
-	return key
-}
-
-// DeviceCapability resource handlers
-
-func (h *Handler) GETDeviceCapability(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-
-	cacheKey := "dcap:" + lfdi
-	if val, ok := h.cache.Get(cacheKey); ok {
-		w.Header().Set("Content-Type", sep.ContentType)
-		w.Header().Set("X-Cache", "HIT")
-		w.WriteHeader(http.StatusOK)
-		w.Write(val.([]byte))
-		return
-	}
-
+func NewHandler() (*Handler, error) {
 	dcap := &sep.DeviceCapability{
 		PollRateAttr: sep.PollRate,
 		FunctionSetAssignmentsBase: &sep.FunctionSetAssignmentsBase{
@@ -102,58 +42,16 @@ func (h *Handler) GETDeviceCapability(w http.ResponseWriter, req *http.Request) 
 			ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/mup"}},
 		},
 	}
-	data, _ := sep.MarshalXML(dcap)
-	h.cache.Set(cacheKey, data, 5*time.Minute)
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("X-Cache", "MISS")
-	w.WriteHeader(http.StatusOK)
-	w.Write(data)
+	data, err := sep.MarshalXML(dcap)
+	if err != nil {
+		return nil, err
+	}
+	return &Handler{data: data}, nil
 }
 
-func (h *Handler) HEADDeviceCapability(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
-
+func (h *Handler) GETDeviceCapability(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDeviceCapability(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
+	if req.Method != http.MethodHead {
+		_, _ = w.Write(h.data)
 	}
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTDeviceCapability(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEDeviceCapability(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
 }

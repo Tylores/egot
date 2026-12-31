@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Tylores/egot/internal/registry"
+	"github.com/Tylores/egot/internal/egotserver/identity"
 	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
 )
@@ -22,31 +22,10 @@ func init() {
 
 type Handler struct {
 	repo *store.Store
-	reg  *registry.Registry
 }
 
-func NewHandler(repo *store.Store, reg *registry.Registry) *Handler {
-	return &Handler{repo, reg}
-}
-
-// getLFDI extracts and validates LFDI from certificate against the registry.
-func (h *Handler) getLFDI(req *http.Request) (string, error) {
-	if req.TLS == nil || len(req.TLS.PeerCertificates) == 0 {
-		return "", fmt.Errorf("mTLS certificate required")
-	}
-	cert := req.TLS.PeerCertificates[0]
-	lfdi := sep.ComputeLFDI(cert.Raw)
-
-	if !h.reg.IsAuthorized(lfdi) {
-		return "", fmt.Errorf("device %s not authorized", lfdi)
-	}
-
-	return lfdi, nil
-}
-
-// getSFDI extracts SFDI from LFDI.
-func (h *Handler) getSFDI(lfdi string) (sep.SFDIType, error) {
-	return sep.ToSFDI(lfdi)
+func NewHandler(repo *store.Store) *Handler {
+	return &Handler{repo: repo}
 }
 
 // buildStoreKey builds a namespaced store key for MUP records.
@@ -82,16 +61,7 @@ func attachReadings(header *sep.MirrorUsagePoint, rows []store.MUPReadingRow) *s
 // MirrorUsagePointList resource handlers
 
 func (h *Handler) GETMirrorUsagePointList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 
 	owner := h.ownerID(sfdi)
 	entries, err := h.repo.GetByOwnerAndPrefixWithError(owner, "mup:")
@@ -131,43 +101,18 @@ func (h *Handler) GETMirrorUsagePointList(w http.ResponseWriter, req *http.Reque
 }
 
 func (h *Handler) HEADMirrorUsagePointList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
-
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
 }
 
 func (h *Handler) PUTMirrorUsagePointList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTMirrorUsagePointList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	device := identity.From(req)
+	lfdi, sfdi := device.LFDI, device.SFDI
 
 	var mup sep.MirrorUsagePoint
 	body, err := io.ReadAll(req.Body)
@@ -197,9 +142,11 @@ func (h *Handler) POSTMirrorUsagePointList(w http.ResponseWriter, req *http.Requ
 		id = strconv.Itoa(len(existing) + 1)
 	}
 
-	if mup.DeviceLFDI == "" {
-		mup.DeviceLFDI = lfdi
+	if mup.DeviceLFDI != "" && !strings.EqualFold(mup.DeviceLFDI, lfdi) {
+		w.WriteHeader(http.StatusForbidden)
+		return
 	}
+	mup.DeviceLFDI = lfdi
 	if mup.UsagePointBase == nil {
 		mup.UsagePointBase = &sep.UsagePointBase{}
 	}
@@ -241,11 +188,6 @@ func (h *Handler) POSTMirrorUsagePointList(w http.ResponseWriter, req *http.Requ
 }
 
 func (h *Handler) DELETEMirrorUsagePointList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
@@ -253,16 +195,7 @@ func (h *Handler) DELETEMirrorUsagePointList(w http.ResponseWriter, req *http.Re
 // MirrorUsagePoint resource handlers
 
 func (h *Handler) GETMirrorUsagePoint(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 	id := req.PathValue("id1")
 	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -292,16 +225,7 @@ func (h *Handler) GETMirrorUsagePoint(w http.ResponseWriter, req *http.Request) 
 }
 
 func (h *Handler) HEADMirrorUsagePoint(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 	id := req.PathValue("id1")
 	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -317,16 +241,8 @@ func (h *Handler) HEADMirrorUsagePoint(w http.ResponseWriter, req *http.Request)
 }
 
 func (h *Handler) PUTMirrorUsagePoint(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	device := identity.From(req)
+	lfdi, sfdi := device.LFDI, device.SFDI
 	id := req.PathValue("id1")
 	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -338,9 +254,11 @@ func (h *Handler) PUTMirrorUsagePoint(w http.ResponseWriter, req *http.Request) 
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if mup.DeviceLFDI == "" {
-		mup.DeviceLFDI = lfdi
+	if mup.DeviceLFDI != "" && !strings.EqualFold(mup.DeviceLFDI, lfdi) {
+		w.WriteHeader(http.StatusForbidden)
+		return
 	}
+	mup.DeviceLFDI = lfdi
 	if mup.UsagePointBase == nil {
 		mup.UsagePointBase = &sep.UsagePointBase{}
 	}
@@ -385,16 +303,7 @@ func (h *Handler) POSTMirrorUsagePoint(w http.ResponseWriter, req *http.Request)
 
 // GETMirrorMeterReadingList returns the reconstructed MirrorMeterReadingList for /mup/{id1}/mr.
 func (h *Handler) GETMirrorMeterReadingList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 	id := req.PathValue("id1")
 	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -442,16 +351,8 @@ func (h *Handler) POSTMirrorMeterReadingList(w http.ResponseWriter, req *http.Re
 }
 
 func (h *Handler) appendMeterReadings(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	device := identity.From(req)
+	lfdi, sfdi := device.LFDI, device.SFDI
 	id := req.PathValue("id1")
 	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -503,6 +404,10 @@ func (h *Handler) appendMeterReadings(w http.ResponseWriter, req *http.Request) 
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		if mupPayload.DeviceLFDI != "" && !strings.EqualFold(mupPayload.DeviceLFDI, lfdi) {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
 		incoming = append(incoming, mupPayload.MirrorMeterReading...)
 		postRate = mupPayload.PostRate
 	default:
@@ -546,16 +451,7 @@ func (h *Handler) appendMeterReadings(w http.ResponseWriter, req *http.Request) 
 }
 
 func (h *Handler) DELETEMirrorUsagePoint(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 	id := req.PathValue("id1")
 	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)

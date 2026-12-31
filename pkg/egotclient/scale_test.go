@@ -120,7 +120,10 @@ func TestScaleMTLSFleet(t *testing.T) {
 		t.Fatalf("reg.Load after bulk insert: %v", err)
 	}
 
-	mux, opSvc := egotserver.NewMux(repo, reg)
+	mux, opSvc, err := egotserver.NewMux(repo, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := opSvc.SeedDefaultTariff(); err != nil {
 		t.Fatalf("SeedDefaultTariff: %v", err)
 	}

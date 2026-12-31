@@ -43,6 +43,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import ipaddress
 import json
 import logging
 import math
@@ -54,6 +55,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 # Allow sibling import of gen_topology helpers regardless of CWD.
@@ -683,8 +685,8 @@ class HTTPResult:
         return json.loads(self.text)
 
 
-class MTLSSession:
-    """Persistent per-DER mTLS HTTP client.
+class _HTTPSession:
+    """Shared HTTP transport for DER and loopback operator sessions.
 
     Uses ``requests.Session()`` with ``session.cert = (cert, key)`` and
     ``session.verify = ca`` when ``requests`` is installed; falls back cleanly
@@ -695,9 +697,9 @@ class MTLSSession:
     def __init__(
         self,
         base_url: str,
-        cert_path: str,
-        key_path: str,
-        ca_path: str,
+        cert_path: Optional[str],
+        key_path: Optional[str],
+        ca_path: Optional[str],
         timeout: float = 10.0,
         retries: int = 2,
         tracker: Optional[LatencyTracker] = None,
@@ -715,8 +717,9 @@ class MTLSSession:
             sess = requests.Session()
             # Ignore REQUESTS_CA_BUNDLE / HTTPS_PROXY env vars so explicit --ca private PKI is always honored.
             sess.trust_env = False
-            sess.cert = (cert_path, key_path)
-            sess.verify = ca_path
+            if cert_path:
+                sess.cert = (cert_path, key_path)
+                sess.verify = ca_path
             adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4)
             sess.mount("https://", adapter)
             self._session = sess
@@ -759,6 +762,7 @@ class MTLSSession:
                         headers=req_headers,
                         timeout=self.timeout,
                         verify=self.ca_path,
+                        allow_redirects=False,
                     )
                     res = HTTPResult(
                         status_code=resp.status_code,
@@ -773,6 +777,7 @@ class MTLSSession:
                         headers=req_headers,
                         timeout=Urllib3Timeout(connect=self.timeout, read=self.timeout),
                         retries=False,
+                        redirect=False,
                     )
                     res = HTTPResult(
                         status_code=int(resp.status),
@@ -837,6 +842,43 @@ class MTLSSession:
             self._session.close()
         if self._pool is not None:
             self._pool.clear()
+
+
+class MTLSSession(_HTTPSession):
+    """Persistent per-DER session using a client certificate."""
+
+    def __init__(
+        self,
+        base_url: str,
+        cert_path: str,
+        key_path: str,
+        ca_path: str,
+        timeout: float = 10.0,
+        retries: int = 2,
+        tracker: Optional[LatencyTracker] = None,
+    ) -> None:
+        super().__init__(base_url, cert_path, key_path, ca_path, timeout, retries, tracker)
+
+
+DEFAULT_OPERATOR_URL = "http://127.0.0.1:8080"
+
+
+class OperatorSession(_HTTPSession):
+    """Loopback-only operator transport, independent of the fleet's certificates."""
+
+    def __init__(
+        self,
+        base_url: str,
+        timeout: float = 10.0,
+        retries: int = 2,
+        tracker: Optional[LatencyTracker] = None,
+    ) -> None:
+        url = urlsplit(base_url)
+        if url.scheme != "http" or not url.hostname or (
+            url.hostname != "localhost" and not ipaddress.ip_address(url.hostname).is_loopback
+        ):
+            raise ValueError("--operator-url must be an HTTP loopback URL")
+        super().__init__(base_url, None, None, None, timeout, retries, tracker)
 
 
 # ---------------------------------------------------------------------------
@@ -1859,6 +1901,7 @@ class LiveCoSimulator:
         mup_post_rate: int = 3600,
         client_backend: Optional[str] = None,
         egot_client_bin: Optional[str] = None,
+        operator_url: str = DEFAULT_OPERATOR_URL,
     ) -> None:
         self.topology = topology
         self.circuit = circuit
@@ -2029,17 +2072,8 @@ class LiveCoSimulator:
                     }
                 )
 
-        # Coordinator uses its own persistent mTLS session (using first DER's client cert)
-        # for /operator/* endpoints.
-        first_der = next(iter(topology.ders.values()))
-        self.coord_session = MTLSSession(
-            base_url=self.server_url,
-            cert_path=first_der.cert,
-            key_path=first_der.key,
-            ca_path=self.ca_path,
-            timeout=timeout,
-            retries=retries,
-            tracker=self.tracker,
+        self.coord_session = OperatorSession(
+            operator_url, timeout=timeout, retries=retries, tracker=self.tracker,
         )
 
     def close(self) -> None:
@@ -3256,6 +3290,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Base HTTPS URL of egot-server in live mode (default: https://localhost:8443).",
     )
     parser.add_argument(
+        "--operator-url",
+        default=DEFAULT_OPERATOR_URL,
+        help="Local HTTP operator API on -ui-addr or, when UI is disabled, -operator-addr.",
+    )
+    parser.add_argument(
         "--ca",
         default=os.path.join(base_dir, "ssl/ca.crt"),
         help="Path to CA certificate for server verification in live mode (default: ssl/ca.crt).",
@@ -3358,6 +3397,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         topology=topology,
         circuit=circuit,
         server_url=args.server,
+        operator_url=args.operator_url,
         ca_path=args.ca,
         scenario=args.scenario,
         step_seconds=args.step_seconds,

@@ -2,6 +2,7 @@ package egotserver_test
 
 import (
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -27,6 +28,7 @@ import (
 	"github.com/Tylores/egot/internal/operator"
 	"github.com/Tylores/egot/internal/registry"
 	"github.com/Tylores/egot/internal/store"
+	"github.com/Tylores/egot/internal/webui"
 	"github.com/Tylores/egot/sep"
 )
 
@@ -169,12 +171,15 @@ func TestExcludedRoutesAndNoHeaderCertSpoofing(t *testing.T) {
 		t.Fatalf("PopulateFromCertDir: %v", err)
 	}
 
-	mux, _ := egotserver.NewMux(repo, reg)
+	mux, _, err := egotserver.NewMux(repo, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Excluded services (File, BRS, SDevice) must NOT be registered on egot-server.
 	for _, excluded := range []string{"/file", "/brs", "/sdev"} {
 		req := httptest.NewRequest(http.MethodGet, excluded, nil)
-		req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{pki.clientX509}}
+		req.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{pki.clientX509}}}
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, req)
 		if w.Code != http.StatusNotFound {
@@ -197,7 +202,7 @@ func TestEndToEndMTLSClosedLoopSmoke(t *testing.T) {
 	pki := generateTestPKI(t)
 	dbPath := filepath.Join(t.TempDir(), "egot.db")
 
-	startServer := func() (baseURL string, shutdown func()) {
+	startServer := func() (baseURL, adminURL string, shutdown func()) {
 		repo := store.New(dbPath)
 		if err := repo.Load(); err != nil {
 			t.Fatalf("repo.Load: %v", err)
@@ -210,7 +215,10 @@ func TestEndToEndMTLSClosedLoopSmoke(t *testing.T) {
 			t.Fatalf("PopulateFromCertDir: %v", err)
 		}
 
-		mux, opSvc := egotserver.NewMux(repo, reg)
+		mux, opSvc, err := egotserver.NewMux(repo, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if err := opSvc.SeedDefaultTariff(); err != nil {
 			t.Fatalf("SeedDefaultTariff: %v", err)
 		}
@@ -221,22 +229,31 @@ func TestEndToEndMTLSClosedLoopSmoke(t *testing.T) {
 		}
 		httpSrv.TLSConfig.Certificates = []tls.Certificate{pki.serverCert}
 
-		ln, err := tls.Listen("tcp", "127.0.0.1:0", httpSrv.TLSConfig)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
-			t.Fatalf("tls.Listen: %v", err)
+			t.Fatalf("net.Listen: %v", err)
 		}
 		go func() {
-			_ = httpSrv.Serve(ln)
+			if err := httpSrv.ServeTLS(ln, "", ""); err != http.ErrServerClosed {
+				t.Errorf("ServeTLS: %v", err)
+			}
 		}()
 
-		return "https://" + ln.Addr().String(), func() {
+		admin := httptest.NewServer(egotserver.NewAdminHandler(opSvc, nil, nil))
+		return "https://" + ln.Addr().String(), admin.URL, func() {
+			admin.Close()
 			_ = httpSrv.Close()
 			_ = repo.Close()
 		}
 	}
 
-	baseURL, stop1 := startServer()
+	baseURL, adminURL, stop1 := startServer()
 
+	noCert := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pki.caPool}}, Timeout: 5 * time.Second}
+	if resp, err := noCert.Get(baseURL + "/operator/clock"); err == nil {
+		resp.Body.Close()
+		t.Fatal("mTLS listener accepted a connection without a client certificate")
+	}
 	// Standard TLS 1.2+ mTLS HTTP client (no CCM-8 requirement).
 	client := &http.Client{
 		Transport: &http.Transport{
@@ -328,7 +345,7 @@ func TestEndToEndMTLSClosedLoopSmoke(t *testing.T) {
 		IdentifiedObject: &sep.IdentifiedObject{
 			MRID: &sep.MRIDType{HexBinary128: &frqMRID},
 		},
-		DurationRequested: 3600, // 1-hour Day-Ahead / Energy Scheduling reservation
+		DurationRequested: 3600,                           // 1-hour Day-Ahead / Energy Scheduling reservation
 		PowerRequested:    &sep.ActivePower{Value: 10000}, // 10 kW injection
 		IntervalRequested: &sep.DateTimeInterval{
 			Start:    &startUnix,
@@ -351,7 +368,7 @@ func TestEndToEndMTLSClosedLoopSmoke(t *testing.T) {
 		Duration:  time.Hour,
 		PowerKW:   10.0,
 	})
-	resp, err = client.Post(baseURL+"/operator/schedule", "application/json", bytes.NewReader(schedReqBytes))
+	resp, err = http.Post(adminURL+"/operator/schedule", "application/json", bytes.NewReader(schedReqBytes))
 	if err != nil {
 		t.Fatalf("POST /operator/schedule: %v", err)
 	}
@@ -454,7 +471,7 @@ func TestEndToEndMTLSClosedLoopSmoke(t *testing.T) {
 	}
 
 	// ── Phase 5: Settlement (POST /operator/settlement -> GET /tp, /bill, /ppy) ──
-	resp, err = client.Post(baseURL+"/operator/settlement", "application/json", bytes.NewReader([]byte(`{}`)))
+	resp, err = http.Post(adminURL+"/operator/settlement", "application/json", bytes.NewReader([]byte(`{}`)))
 	if err != nil {
 		t.Fatalf("POST /operator/settlement: %v", err)
 	}
@@ -479,7 +496,7 @@ func TestEndToEndMTLSClosedLoopSmoke(t *testing.T) {
 
 	// Shut down server & close DB, then restart against the same SQLite DB to verify persistence!
 	stop1()
-	baseURL2, stop2 := startServer()
+	baseURL2, _, stop2 := startServer()
 	defer stop2()
 
 	// Verify TariffProfile over HTTPS mTLS
@@ -583,19 +600,27 @@ func TestSimClockAndOperatorDREndpoints(t *testing.T) {
 		t.Fatalf("PopulateFromCertDir: %v", err)
 	}
 
-	mux, opSvc := egotserver.NewMux(repo, reg)
+	mux, opSvc, err := egotserver.NewMux(repo, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := opSvc.SeedDefaultTariff(); err != nil {
 		t.Fatalf("SeedDefaultTariff: %v", err)
 	}
 
-	tlsState := &tls.ConnectionState{PeerCertificates: []*x509.Certificate{pki.clientX509}}
+	tlsState := &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{pki.clientX509}}}
 	lfdi := sep.ComputeLFDI(pki.clientX509.Raw)
 	sfdiVal, _ := sep.ToSFDI(lfdi)
 	sfdiID := fmt.Sprintf("%d", sfdiVal)
 
+	admin := egotserver.NewAdminHandler(opSvc, nil, nil)
+	serveAdmin := func(w http.ResponseWriter, req *http.Request) {
+		req.RemoteAddr = "127.0.0.1:12345"
+		admin.ServeHTTP(w, req)
+	}
 	// 1. Default /operator/clock is wall-clock (simulated=false).
 	w := httptest.NewRecorder()
-	mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/operator/clock", nil))
+	serveAdmin(w, httptest.NewRequest(http.MethodGet, "/operator/clock", nil))
 	if w.Code != http.StatusOK {
 		t.Fatalf("GET /operator/clock status = %d", w.Code)
 	}
@@ -609,7 +634,7 @@ func TestSimClockAndOperatorDREndpoints(t *testing.T) {
 
 	// 2. Pin simulated clock to 1700000000 and advance by 300s, verify /tm reflects 1700000300.
 	w = httptest.NewRecorder()
-	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/operator/clock", strings.NewReader(`{"epoch_seconds":1700000000,"advance_seconds":300}`)))
+	serveAdmin(w, httptest.NewRequest(http.MethodPost, "/operator/clock", strings.NewReader(`{"epoch_seconds":1700000000,"advance_seconds":300}`)))
 	if w.Code != http.StatusOK {
 		t.Fatalf("POST /operator/clock status = %d", w.Code)
 	}
@@ -631,7 +656,7 @@ func TestSimClockAndOperatorDREndpoints(t *testing.T) {
 
 	// 3. Reset clock back to wall clock.
 	w = httptest.NewRecorder()
-	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/operator/clock", strings.NewReader(`{"reset":true}`)))
+	serveAdmin(w, httptest.NewRequest(http.MethodPost, "/operator/clock", strings.NewReader(`{"reset":true}`)))
 	if w.Code != http.StatusOK {
 		t.Fatalf("POST /operator/clock reset status = %d", w.Code)
 	}
@@ -663,7 +688,7 @@ func TestSimClockAndOperatorDREndpoints(t *testing.T) {
 		},
 	})
 	w = httptest.NewRecorder()
-	mux.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/operator/dr", bytes.NewReader(drReqBytes)))
+	serveAdmin(w, httptest.NewRequest(http.MethodPost, "/operator/dr", bytes.NewReader(drReqBytes)))
 	if w.Code != http.StatusOK {
 		t.Fatalf("POST /operator/dr status = %d body=%s", w.Code, w.Body.String())
 	}
@@ -715,3 +740,132 @@ func TestSimClockAndOperatorDREndpoints(t *testing.T) {
 	}
 }
 
+func TestSEPAccessBoundaries(t *testing.T) {
+	repo := store.New(":memory:")
+	if err := repo.Load(); err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	reg := registry.NewWithDB(repo.DB(), repo.ReadDB())
+	if err := reg.Load(); err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	register := func(name string) (*tls.ConnectionState, string, string) {
+		cert := &x509.Certificate{Raw: []byte(name)}
+		lfdi := sep.ComputeLFDI(cert.Raw)
+		sfdi, err := sep.ToSFDI(lfdi)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := fmt.Sprint(sfdi)
+		if err := reg.RegisterLFDI(lfdi, id, name); err != nil {
+			t.Fatal(err)
+		}
+		return &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}}, lfdi, id
+	}
+	alice, _, own := register("alice")
+	bob, lfdi, other := register("bob")
+	mux, op, err := egotserver.NewMux(repo, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	admin := egotserver.NewAdminHandler(op, nil, nil)
+	const local = "127.0.0.1:5000"
+	check := func(h http.Handler, state *tls.ConnectionState, peer, method, path, body string, want int) {
+		t.Helper()
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.TLS = state
+		r.RemoteAddr = peer
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Errorf("%s %s from %s: got %d, want %d", method, path, peer, w.Code, want)
+		}
+	}
+	check(mux, &tls.ConnectionState{PeerCertificates: alice.VerifiedChains[0]}, local, "GET", "/dcap", "", 401)
+	check(mux, &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{{Raw: []byte("unregistered")}}}}, local, "GET", "/dcap", "", 403)
+	for _, path := range []string{"/operator/clock", "/operator/dr", "/operator/schedule", "/operator/settlement"} {
+		check(mux, nil, local, "POST", path, "{}", 401)
+		check(mux, alice, local, "POST", path, "{}", 404)
+		check(admin, nil, "192.0.2.10:1234", "POST", path, "{}", 403)
+	}
+	check(admin, nil, local, "GET", "/operator/clock", "", 200)
+	check(admin, nil, local, "GET", "/dcap", "", 404)
+	crossSite := httptest.NewRequest("POST", "/operator/clock", strings.NewReader("{}"))
+	crossSite.RemoteAddr = local
+	crossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+	blocked := httptest.NewRecorder()
+	admin.ServeHTTP(blocked, crossSite)
+	if blocked.Code != http.StatusForbidden {
+		t.Errorf("cross-site operator request status = %d", blocked.Code)
+	}
+	check(mux, bob, local, "POST", "/edev", "", 201)
+	check(mux, bob, local, "GET", "/edev/"+other, "", 200)
+	for _, path := range []string{"/edev/" + other, "/edev/" + other + "/rg", "/edev/" + other + "/der", "/edev/" + other + "/frq", "/edev/" + other + "/frp", "/bill/" + other, "/bill/" + other + "/ca/1/ver", "/ppy/" + other, "/ppy/" + other + "/ab", "/edev/0" + own} {
+		for _, method := range []string{"GET", "PUT", "HEAD", "POST", "DELETE"} {
+			check(mux, alice, local, method, path, "", 403)
+		}
+	}
+	check(mux, alice, local, "PUT", "/ppy/"+own+"/ab", "", 403)
+	check(mux, alice, local, "POST", "/tp", "", 403)
+	check(mux, alice, local, "POST", "/tp/1/rc/1/tti/1/cti", "", 403)
+	spoof := "<MirrorUsagePoint><deviceLFDI>" + lfdi + "</deviceLFDI></MirrorUsagePoint>"
+	check(mux, alice, local, "POST", "/mup", spoof, 403)
+	check(mux, alice, local, "PUT", "/mup/1", spoof, 403)
+	check(mux, alice, local, "POST", "/mup/1/mr", spoof, 403)
+	check(mux, alice, local, "GET", "/mup/1", "", 404)
+	check(mux, alice, local, "POST", "/rsps/1/rsp", "<Response><endDeviceLFDI>"+lfdi+"</endDeviceLFDI></Response>", 403)
+	oversized := strings.Repeat(" ", (4<<20)+1)
+	check(mux, alice, local, "POST", "/edev", oversized, 413)
+	check(admin, nil, local, "POST", "/operator/settlement", oversized, 413)
+	r := httptest.NewRequest("POST", "/operator/clock", strings.NewReader("{}"+oversized))
+	r.RemoteAddr = local
+	r.ContentLength = -1
+	w := httptest.NewRecorder()
+	admin.ServeHTTP(w, r)
+	if w.Code != 413 {
+		t.Errorf("chunked request status = %d, want 413", w.Code)
+	}
+}
+
+func TestShutdownWithOpenSSE(t *testing.T) {
+	wb, err := webui.New(webui.Options{RepoRoot: t.TempDir(), UIAddr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := wb.NewHTTPServer()
+	ln, err := net.Listen("tcp", srv.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ln) }()
+	client := &http.Client{Timeout: 5 * time.Second}
+	var streams []io.ReadCloser
+	for _, path := range []string{"/ui/api/runs/stream", "/ui/api/traffic/stream"} {
+		resp, err := client.Get("http://" + ln.Addr().String() + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 || resp.Header.Get("Content-Type") != "text/event-stream" {
+			t.Fatalf("opening %s: %s", path, resp.Status)
+		}
+		streams = append(streams, resp.Body)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != http.ErrServerClosed {
+		t.Fatal(err)
+	}
+	for _, stream := range streams {
+		if _, err := io.Copy(io.Discard, stream); err != nil {
+			t.Errorf("SSE stream failed to close cleanly: %v", err)
+		}
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/Tylores/egot/internal/egotserver/identity"
 	"github.com/Tylores/egot/internal/registry"
 	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
@@ -21,20 +22,26 @@ func TestGETRegistrationCSIP(t *testing.T) {
 	defer repo.Close()
 	reg := registry.New(":memory:")
 	reg.Load()
+	defer reg.Close()
 
-	h := NewHandler(repo, reg)
+	h := NewHandler(repo)
 
 	// Mock TLS and LFDI
 	cert := &x509.Certificate{Raw: []byte("test-cert")}
 	lfdi := fmt.Sprintf("%X", sha256.Sum256(cert.Raw))[0:40]
-	reg.RegisterLFDI(lfdi, "123", "Test Device")
+	sfdi, err := sep.ToSFDI(lfdi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := fmt.Sprint(sfdi)
+	reg.RegisterLFDI(lfdi, id, "Test Device")
 
-	req := httptest.NewRequest("GET", "/edev/123/rg", nil)
-	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}
-	req.SetPathValue("id1", "123")
+	req := httptest.NewRequest("GET", "/edev/"+id+"/rg", nil)
+	req.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}}
+	req.SetPathValue("id1", id)
 
 	w := httptest.NewRecorder()
-	h.GETRegistration(w, req)
+	identity.Authenticate(reg, http.HandlerFunc(h.GETRegistration)).ServeHTTP(w, req)
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("Expected status 200, got %d", w.Code)

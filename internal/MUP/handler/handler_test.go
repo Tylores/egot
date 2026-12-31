@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Tylores/egot/internal/egotserver/identity"
 	"github.com/Tylores/egot/internal/registry"
 	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
@@ -21,7 +22,7 @@ func TestMUPPersistenceAcrossRestart(t *testing.T) {
 	cert := &x509.Certificate{Raw: []byte("mup-persistence-test-cert")}
 	lfdi := sep.ComputeLFDI(cert.Raw)
 	sfdi := sep.SFDIFromCert(cert.Raw)
-	tlsState := &tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}
+	tlsState := &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}}
 
 	// Phase 1: open unified SQLite DB, register MUP, post meter reading to /mup/{id}/mr, then close DB.
 	repo1 := store.New(dbPath)
@@ -36,7 +37,7 @@ func TestMUPPersistenceAcrossRestart(t *testing.T) {
 		t.Fatalf("RegisterLFDI: %v", err)
 	}
 
-	h1 := NewHandler(repo1, reg1)
+	h1 := NewHandler(repo1)
 
 	mrid := "mup-meter-1"
 	mupPayload := &sep.MirrorUsagePoint{
@@ -51,7 +52,7 @@ func TestMUPPersistenceAcrossRestart(t *testing.T) {
 	reqCreate := httptest.NewRequest(http.MethodPost, "/mup", bytes.NewReader(body))
 	reqCreate.TLS = tlsState
 	wCreate := httptest.NewRecorder()
-	h1.POSTMirrorUsagePointList(wCreate, reqCreate)
+	identity.Authenticate(reg1, http.HandlerFunc(h1.POSTMirrorUsagePointList)).ServeHTTP(wCreate, reqCreate)
 	if wCreate.Code != http.StatusCreated {
 		t.Fatalf("POST /mup status = %d, want 201", wCreate.Code)
 	}
@@ -77,7 +78,7 @@ func TestMUPPersistenceAcrossRestart(t *testing.T) {
 	reqMR.TLS = tlsState
 	reqMR.SetPathValue("id1", "mup-meter-1")
 	wMR := httptest.NewRecorder()
-	h1.POSTMirrorMeterReadingList(wMR, reqMR)
+	identity.Authenticate(reg1, http.HandlerFunc(h1.POSTMirrorMeterReadingList)).ServeHTTP(wMR, reqMR)
 	if wMR.Code != http.StatusCreated {
 		t.Fatalf("POST /mup/mup-meter-1/mr status = %d, want 201", wMR.Code)
 	}
@@ -97,13 +98,13 @@ func TestMUPPersistenceAcrossRestart(t *testing.T) {
 		t.Fatalf("reg2.Load: %v", err)
 	}
 
-	h2 := NewHandler(repo2, reg2)
+	h2 := NewHandler(repo2)
 
 	reqGet := httptest.NewRequest(http.MethodGet, "/mup/mup-meter-1", nil)
 	reqGet.TLS = tlsState
 	reqGet.SetPathValue("id1", "mup-meter-1")
 	wGet := httptest.NewRecorder()
-	h2.GETMirrorUsagePoint(wGet, reqGet)
+	identity.Authenticate(reg2, http.HandlerFunc(h2.GETMirrorUsagePoint)).ServeHTTP(wGet, reqGet)
 	if wGet.Code != http.StatusOK {
 		t.Fatalf("GET /mup/mup-meter-1 after restart status = %d, want 200", wGet.Code)
 	}
@@ -124,7 +125,7 @@ func TestMUPPersistenceAcrossRestart(t *testing.T) {
 	reqGetMR.TLS = tlsState
 	reqGetMR.SetPathValue("id1", "mup-meter-1")
 	wGetMR := httptest.NewRecorder()
-	h2.GETMirrorMeterReadingList(wGetMR, reqGetMR)
+	identity.Authenticate(reg2, http.HandlerFunc(h2.GETMirrorMeterReadingList)).ServeHTTP(wGetMR, reqGetMR)
 	if wGetMR.Code != http.StatusOK {
 		t.Fatalf("GET /mup/mup-meter-1/mr status = %d, want 200", wGetMR.Code)
 	}

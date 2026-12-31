@@ -11,19 +11,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Tylores/egot/internal/egotserver/identity"
 	"github.com/Tylores/egot/internal/registry"
-	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
 )
 
 func TestGETTimeCSIP(t *testing.T) {
-	repo := store.New(":memory:")
-	repo.Load()
-	defer repo.Close()
 	reg := registry.New(":memory:")
 	reg.Load()
+	defer reg.Close()
 
-	h := NewHandler(repo, reg)
+	h := NewHandler()
 
 	// Mock TLS and LFDI
 	cert := &x509.Certificate{Raw: []byte("test-cert")}
@@ -31,10 +29,10 @@ func TestGETTimeCSIP(t *testing.T) {
 	reg.RegisterLFDI(lfdi, "123", "Test Device")
 
 	req := httptest.NewRequest("GET", "/tm", nil)
-	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}
+	req.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}}
 
 	w := httptest.NewRecorder()
-	h.GETTime(w, req)
+	identity.Authenticate(reg, http.HandlerFunc(h.GETTime)).ServeHTTP(w, req)
 
 	if w.Code != http.StatusOK {
 		t.Fatalf("Expected status 200, got %d", w.Code)

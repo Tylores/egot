@@ -153,13 +153,6 @@ var activePaths = map[string]struct{}{
 	"/ppy/{id1}/si":       {},
 	"/ppy/{id1}/si/{id2}": {},
 
-	// Operator orchestration
-	"/operator":            {},
-	"/operator/clock":      {},
-	"/operator/schedule":   {},
-	"/operator/dr":         {},
-	"/operator/settlement": {},
-
 	// Nested per-EndDevice aliases
 	"/edev/{id1}/der": {},
 	"/edev/{id1}/frq": {},

@@ -1,13 +1,12 @@
 package handler
 
 import (
-	"crypto/sha256"
 	"encoding/gob"
 	"fmt"
 	"net/http"
 	"strconv"
 
-	"github.com/Tylores/egot/internal/registry"
+	"github.com/Tylores/egot/internal/egotserver/identity"
 	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
 )
@@ -21,55 +20,16 @@ func init() {
 
 type Handler struct {
 	repo *store.Store
-	reg  *registry.Registry
 }
 
-func NewHandler(repo *store.Store, reg *registry.Registry) *Handler {
-	return &Handler{repo, reg}
-}
-
-// getLFDI extracts and validates LFDI from certificate against the registry
-func (h *Handler) getLFDI(req *http.Request) (string, error) {
-	if req.TLS == nil || len(req.TLS.PeerCertificates) == 0 {
-		return "", fmt.Errorf("mTLS certificate required")
-	}
-	cert := req.TLS.PeerCertificates[0]
-	lfdi := fmt.Sprintf("%X", sha256.Sum256(cert.Raw))[0:40]
-
-	if !h.reg.IsAuthorized(lfdi) {
-		return "", fmt.Errorf("device %s not authorized", lfdi)
-	}
-
-	return lfdi, nil
-}
-
-// getSFDI extracts SFDI from LFDI
-func (h *Handler) getSFDI(lfdi string) (sep.SFDIType, error) {
-	return sep.ToSFDI(lfdi)
-}
-
-// buildStoreKey builds a store key from SFDI and optional MRID
-func (h *Handler) buildStoreKey(sfdi sep.SFDIType, mrid ...string) string {
-	key := fmt.Sprintf("%d", sfdi)
-	if len(mrid) > 0 && mrid[0] != "" {
-		key = fmt.Sprintf("%d:%s", sfdi, mrid[0])
-	}
-	return key
+func NewHandler(repo *store.Store) *Handler {
+	return &Handler{repo: repo}
 }
 
 // CustomerAccountList resource handlers
 
 func (h *Handler) GETCustomerAccountList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 
 	entries := h.repo.GetByOwnerAndPrefix(fmt.Sprintf("%d", sfdi), "bill:")
 	var accounts []*sep.CustomerAccount
@@ -97,44 +57,17 @@ func (h *Handler) GETCustomerAccountList(w http.ResponseWriter, req *http.Reques
 }
 
 func (h *Handler) HEADCustomerAccountList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
-
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
 }
 
 func (h *Handler) PUTCustomerAccountList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTCustomerAccountList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
+	sfdi := identity.From(req).SFDI
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.Header().Set("Location", "/bill/"+fmt.Sprintf("%d", sfdi))
@@ -142,11 +75,6 @@ func (h *Handler) POSTCustomerAccountList(w http.ResponseWriter, req *http.Reque
 }
 
 func (h *Handler) DELETECustomerAccountList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
@@ -154,16 +82,6 @@ func (h *Handler) DELETECustomerAccountList(w http.ResponseWriter, req *http.Req
 // CustomerAccount resource handlers
 
 func (h *Handler) GETCustomerAccount(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
 	id := req.PathValue("id1")
 	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -174,11 +92,7 @@ func (h *Handler) GETCustomerAccount(w http.ResponseWriter, req *http.Request) {
 	if val, ok := h.repo.Get(fmt.Sprintf("bill:%s:acct", id)); ok {
 		acct, _ = val.(*sep.CustomerAccount)
 	}
-	if acct == nil {
-		if val, ok := h.repo.Get(fmt.Sprintf("bill:%d:acct", sfdi)); ok {
-			acct, _ = val.(*sep.CustomerAccount)
-		}
-	}
+
 	if acct == nil {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -190,17 +104,6 @@ func (h *Handler) GETCustomerAccount(w http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) HEADCustomerAccount(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -211,37 +114,16 @@ func (h *Handler) HEADCustomerAccount(w http.ResponseWriter, req *http.Request) 
 }
 
 func (h *Handler) PUTCustomerAccount(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTCustomerAccount(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) DELETECustomerAccount(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -255,16 +137,7 @@ func (h *Handler) DELETECustomerAccount(w http.ResponseWriter, req *http.Request
 // CustomerAgreementList resource handlers
 
 func (h *Handler) GETCustomerAgreementList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 	id := req.PathValue("id1")
 	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -296,17 +169,6 @@ func (h *Handler) GETCustomerAgreementList(w http.ResponseWriter, req *http.Requ
 }
 
 func (h *Handler) HEADCustomerAgreementList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -317,27 +179,12 @@ func (h *Handler) HEADCustomerAgreementList(w http.ResponseWriter, req *http.Req
 }
 
 func (h *Handler) PUTCustomerAgreementList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTCustomerAgreementList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
+	sfdi := identity.From(req).SFDI
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -349,11 +196,6 @@ func (h *Handler) POSTCustomerAgreementList(w http.ResponseWriter, req *http.Req
 }
 
 func (h *Handler) DELETECustomerAgreementList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
@@ -361,16 +203,7 @@ func (h *Handler) DELETECustomerAgreementList(w http.ResponseWriter, req *http.R
 // CustomerAgreement resource handlers
 
 func (h *Handler) GETCustomerAgreement(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 	id1, id2 := req.PathValue("id1"), req.PathValue("id2")
 	if id1 == "" || id2 == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -394,17 +227,6 @@ func (h *Handler) GETCustomerAgreement(w http.ResponseWriter, req *http.Request)
 }
 
 func (h *Handler) HEADCustomerAgreement(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -419,37 +241,16 @@ func (h *Handler) HEADCustomerAgreement(w http.ResponseWriter, req *http.Request
 }
 
 func (h *Handler) PUTCustomerAgreement(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTCustomerAgreement(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) DELETECustomerAgreement(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -478,16 +279,7 @@ func (h *Handler) listBillingPeriods(sfdi sep.SFDIType, caID string) []*sep.Bill
 }
 
 func (h *Handler) GETActiveBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 	id1, id2 := req.PathValue("id1"), req.PathValue("id2")
 	if id1 == "" || id2 == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -512,17 +304,6 @@ func (h *Handler) GETActiveBillingPeriodList(w http.ResponseWriter, req *http.Re
 }
 
 func (h *Handler) HEADActiveBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -537,31 +318,16 @@ func (h *Handler) HEADActiveBillingPeriodList(w http.ResponseWriter, req *http.R
 }
 
 func (h *Handler) PUTActiveBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTActiveBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) DELETEActiveBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
@@ -569,16 +335,7 @@ func (h *Handler) DELETEActiveBillingPeriodList(w http.ResponseWriter, req *http
 // BillingPeriodList resource handlers
 
 func (h *Handler) GETBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 	id1, id2 := req.PathValue("id1"), req.PathValue("id2")
 	if id1 == "" || id2 == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -603,17 +360,6 @@ func (h *Handler) GETBillingPeriodList(w http.ResponseWriter, req *http.Request)
 }
 
 func (h *Handler) HEADBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -628,27 +374,12 @@ func (h *Handler) HEADBillingPeriodList(w http.ResponseWriter, req *http.Request
 }
 
 func (h *Handler) PUTBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
+	sfdi := identity.From(req).SFDI
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -664,11 +395,6 @@ func (h *Handler) POSTBillingPeriodList(w http.ResponseWriter, req *http.Request
 }
 
 func (h *Handler) DELETEBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
@@ -676,16 +402,7 @@ func (h *Handler) DELETEBillingPeriodList(w http.ResponseWriter, req *http.Reque
 // BillingPeriod resource handlers
 
 func (h *Handler) GETBillingPeriod(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 	id1, id2, id3 := req.PathValue("id1"), req.PathValue("id2"), req.PathValue("id3")
 	if id1 == "" || id2 == "" || id3 == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -709,17 +426,6 @@ func (h *Handler) GETBillingPeriod(w http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) HEADBillingPeriod(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -738,17 +444,6 @@ func (h *Handler) HEADBillingPeriod(w http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) PUTBillingPeriod(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -767,27 +462,11 @@ func (h *Handler) PUTBillingPeriod(w http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) POSTBillingPeriod(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) DELETEBillingPeriod(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -809,17 +488,6 @@ func (h *Handler) DELETEBillingPeriod(w http.ResponseWriter, req *http.Request) 
 // ProjectionReadingList resource handlers
 
 func (h *Handler) GETProjectionReadingList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -835,17 +503,6 @@ func (h *Handler) GETProjectionReadingList(w http.ResponseWriter, req *http.Requ
 }
 
 func (h *Handler) HEADProjectionReadingList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -860,27 +517,12 @@ func (h *Handler) HEADProjectionReadingList(w http.ResponseWriter, req *http.Req
 }
 
 func (h *Handler) PUTProjectionReadingList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTProjectionReadingList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
+	sfdi := identity.From(req).SFDI
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -896,11 +538,6 @@ func (h *Handler) POSTProjectionReadingList(w http.ResponseWriter, req *http.Req
 }
 
 func (h *Handler) DELETEProjectionReadingList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
@@ -908,17 +545,6 @@ func (h *Handler) DELETEProjectionReadingList(w http.ResponseWriter, req *http.R
 // ProjectionReading resource handlers
 
 func (h *Handler) GETProjectionReading(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -938,17 +564,6 @@ func (h *Handler) GETProjectionReading(w http.ResponseWriter, req *http.Request)
 }
 
 func (h *Handler) HEADProjectionReading(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -967,17 +582,6 @@ func (h *Handler) HEADProjectionReading(w http.ResponseWriter, req *http.Request
 }
 
 func (h *Handler) PUTProjectionReading(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -996,27 +600,11 @@ func (h *Handler) PUTProjectionReading(w http.ResponseWriter, req *http.Request)
 }
 
 func (h *Handler) POSTProjectionReading(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) DELETEProjectionReading(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -1038,17 +626,6 @@ func (h *Handler) DELETEProjectionReading(w http.ResponseWriter, req *http.Reque
 // TargetReadingList resource handlers
 
 func (h *Handler) GETTargetReadingList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -1064,17 +641,6 @@ func (h *Handler) GETTargetReadingList(w http.ResponseWriter, req *http.Request)
 }
 
 func (h *Handler) HEADTargetReadingList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -1089,27 +655,12 @@ func (h *Handler) HEADTargetReadingList(w http.ResponseWriter, req *http.Request
 }
 
 func (h *Handler) PUTTargetReadingList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTTargetReadingList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
+	sfdi := identity.From(req).SFDI
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -1125,11 +676,6 @@ func (h *Handler) POSTTargetReadingList(w http.ResponseWriter, req *http.Request
 }
 
 func (h *Handler) DELETETargetReadingList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
@@ -1137,17 +683,6 @@ func (h *Handler) DELETETargetReadingList(w http.ResponseWriter, req *http.Reque
 // TargetReading resource handlers
 
 func (h *Handler) GETTargetReading(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -1167,17 +702,6 @@ func (h *Handler) GETTargetReading(w http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) HEADTargetReading(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -1196,37 +720,16 @@ func (h *Handler) HEADTargetReading(w http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) PUTTargetReading(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTTargetReading(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) DELETETargetReading(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -1248,16 +751,7 @@ func (h *Handler) DELETETargetReading(w http.ResponseWriter, req *http.Request) 
 // HistoricalReadingList resource handlers
 
 func (h *Handler) GETHistoricalReadingList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 	id1, id2 := req.PathValue("id1"), req.PathValue("id2")
 	if id1 == "" || id2 == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -1287,17 +781,6 @@ func (h *Handler) GETHistoricalReadingList(w http.ResponseWriter, req *http.Requ
 }
 
 func (h *Handler) HEADHistoricalReadingList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -1312,27 +795,12 @@ func (h *Handler) HEADHistoricalReadingList(w http.ResponseWriter, req *http.Req
 }
 
 func (h *Handler) PUTHistoricalReadingList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTHistoricalReadingList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
+	sfdi := identity.From(req).SFDI
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -1348,11 +816,6 @@ func (h *Handler) POSTHistoricalReadingList(w http.ResponseWriter, req *http.Req
 }
 
 func (h *Handler) DELETEHistoricalReadingList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
@@ -1360,16 +823,7 @@ func (h *Handler) DELETEHistoricalReadingList(w http.ResponseWriter, req *http.R
 // HistoricalReading resource handlers
 
 func (h *Handler) GETHistoricalReading(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 	id1, id2, id3 := req.PathValue("id1"), req.PathValue("id2"), req.PathValue("id3")
 	if id1 == "" || id2 == "" || id3 == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -1393,17 +847,6 @@ func (h *Handler) GETHistoricalReading(w http.ResponseWriter, req *http.Request)
 }
 
 func (h *Handler) HEADHistoricalReading(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -1422,37 +865,16 @@ func (h *Handler) HEADHistoricalReading(w http.ResponseWriter, req *http.Request
 }
 
 func (h *Handler) PUTHistoricalReading(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTHistoricalReading(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) DELETEHistoricalReading(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -1474,17 +896,6 @@ func (h *Handler) DELETEHistoricalReading(w http.ResponseWriter, req *http.Reque
 // ServiceSupplier resource handlers
 
 func (h *Handler) GETServiceSupplier(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -1496,17 +907,6 @@ func (h *Handler) GETServiceSupplier(w http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) HEADServiceSupplier(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -1517,37 +917,16 @@ func (h *Handler) HEADServiceSupplier(w http.ResponseWriter, req *http.Request) 
 }
 
 func (h *Handler) PUTServiceSupplier(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTServiceSupplier(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) DELETEServiceSupplier(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return

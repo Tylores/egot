@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/Tylores/egot/internal/egotserver/identity"
 	"github.com/Tylores/egot/internal/registry"
 	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
@@ -29,7 +30,7 @@ func TestDERCurveStorage(t *testing.T) {
 		t.Fatalf("reg.Load: %v", err)
 	}
 
-	h := NewHandler(repo, reg)
+	h := NewHandler(repo)
 	// Mock TLS and LFDI
 	cert := &x509.Certificate{Raw: []byte("test-cert")}
 	lfdi := fmt.Sprintf("%X", sha256.Sum256(cert.Raw))[0:40]
@@ -50,11 +51,11 @@ func TestDERCurveStorage(t *testing.T) {
 
 	body, _ := xml.Marshal(curve)
 	req := httptest.NewRequest("POST", "/derp/1/dc", bytes.NewBuffer(body))
-	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}
+	req.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}}
 	req.SetPathValue("id1", "1")
 
 	w := httptest.NewRecorder()
-	h.POSTDERCurveList(w, req)
+	identity.Authenticate(reg, http.HandlerFunc(h.POSTDERCurveList)).ServeHTTP(w, req)
 
 	if w.Code != http.StatusCreated {
 		t.Fatalf("Expected status 201, got %d", w.Code)
@@ -62,12 +63,12 @@ func TestDERCurveStorage(t *testing.T) {
 
 	// Verify retrieval
 	reqGet := httptest.NewRequest("GET", "/derp/1/dc/test-curve", nil)
-	reqGet.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}
+	reqGet.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}}
 	reqGet.SetPathValue("id1", "1")
 	reqGet.SetPathValue("id2", "test-curve")
 
 	wGet := httptest.NewRecorder()
-	h.GETDERCurve(wGet, reqGet)
+	identity.Authenticate(reg, http.HandlerFunc(h.GETDERCurve)).ServeHTTP(wGet, reqGet)
 
 	if wGet.Code != http.StatusOK {
 		t.Fatalf("Expected status 200, got %d", wGet.Code)

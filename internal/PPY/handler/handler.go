@@ -1,14 +1,12 @@
 package handler
 
 import (
-	"crypto/sha256"
 	"encoding/gob"
-	"encoding/xml"
 	"fmt"
 	"net/http"
 	"strconv"
 
-	"github.com/Tylores/egot/internal/registry"
+	"github.com/Tylores/egot/internal/egotserver/identity"
 	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
 )
@@ -21,55 +19,16 @@ func init() {
 
 type Handler struct {
 	repo *store.Store
-	reg  *registry.Registry
 }
 
-func NewHandler(repo *store.Store, reg *registry.Registry) *Handler {
-	return &Handler{repo, reg}
-}
-
-// getLFDI extracts and validates LFDI from certificate against the registry
-func (h *Handler) getLFDI(req *http.Request) (string, error) {
-	if req.TLS == nil || len(req.TLS.PeerCertificates) == 0 {
-		return "", fmt.Errorf("mTLS certificate required")
-	}
-	cert := req.TLS.PeerCertificates[0]
-	lfdi := fmt.Sprintf("%X", sha256.Sum256(cert.Raw))[0:40]
-
-	if !h.reg.IsAuthorized(lfdi) {
-		return "", fmt.Errorf("device %s not authorized", lfdi)
-	}
-
-	return lfdi, nil
-}
-
-// getSFDI extracts SFDI from LFDI
-func (h *Handler) getSFDI(lfdi string) (sep.SFDIType, error) {
-	return sep.ToSFDI(lfdi)
-}
-
-// buildStoreKey builds a store key from SFDI and optional MRID
-func (h *Handler) buildStoreKey(sfdi sep.SFDIType, mrid ...string) string {
-	key := fmt.Sprintf("%d", sfdi)
-	if len(mrid) > 0 && mrid[0] != "" {
-		key = fmt.Sprintf("%d:%s", sfdi, mrid[0])
-	}
-	return key
+func NewHandler(repo *store.Store) *Handler {
+	return &Handler{repo: repo}
 }
 
 // PrepaymentList resource handlers
 
 func (h *Handler) GETPrepaymentList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 
 	entries := h.repo.GetByOwnerAndPrefix(fmt.Sprintf("%d", sfdi), "ppy:")
 	var items []*sep.Prepayment
@@ -97,44 +56,17 @@ func (h *Handler) GETPrepaymentList(w http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) HEADPrepaymentList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
-
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
 }
 
 func (h *Handler) PUTPrepaymentList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTPrepaymentList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
+	sfdi := identity.From(req).SFDI
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.Header().Set("Location", "/ppy/"+fmt.Sprintf("%d", sfdi))
@@ -142,11 +74,6 @@ func (h *Handler) POSTPrepaymentList(w http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) DELETEPrepaymentList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
@@ -154,16 +81,6 @@ func (h *Handler) DELETEPrepaymentList(w http.ResponseWriter, req *http.Request)
 // Prepayment resource handlers
 
 func (h *Handler) GETPrepayment(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
 	id := req.PathValue("id1")
 	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -174,11 +91,7 @@ func (h *Handler) GETPrepayment(w http.ResponseWriter, req *http.Request) {
 	if val, ok := h.repo.Get(fmt.Sprintf("ppy:%s:acct", id)); ok {
 		p, _ = val.(*sep.Prepayment)
 	}
-	if p == nil {
-		if val, ok := h.repo.Get(fmt.Sprintf("ppy:%d:acct", sfdi)); ok {
-			p, _ = val.(*sep.Prepayment)
-		}
-	}
+
 	if p == nil {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -190,17 +103,6 @@ func (h *Handler) GETPrepayment(w http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) HEADPrepayment(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -211,37 +113,16 @@ func (h *Handler) HEADPrepayment(w http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) PUTPrepayment(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTPrepayment(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) DELETEPrepayment(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -255,16 +136,6 @@ func (h *Handler) DELETEPrepayment(w http.ResponseWriter, req *http.Request) {
 // AccountBalance resource handlers
 
 func (h *Handler) GETAccountBalance(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
 	id := req.PathValue("id1")
 	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -275,11 +146,7 @@ func (h *Handler) GETAccountBalance(w http.ResponseWriter, req *http.Request) {
 	if val, ok := h.repo.Get(fmt.Sprintf("ppy:%s:ab", id)); ok {
 		ab, _ = val.(*sep.AccountBalance)
 	}
-	if ab == nil {
-		if val, ok := h.repo.Get(fmt.Sprintf("ppy:%d:ab", sfdi)); ok {
-			ab, _ = val.(*sep.AccountBalance)
-		}
-	}
+
 	if ab == nil {
 		w.WriteHeader(http.StatusNotFound)
 		return
@@ -291,17 +158,6 @@ func (h *Handler) GETAccountBalance(w http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) HEADAccountBalance(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -312,52 +168,15 @@ func (h *Handler) HEADAccountBalance(w http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) PUTAccountBalance(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	id := req.PathValue("id1")
-	if id == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	var ab sep.AccountBalance
-	if err := xml.NewDecoder(req.Body).Decode(&ab); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if err := h.repo.SetWithOwner(fmt.Sprintf("ppy:%s:ab", id), &ab, fmt.Sprintf("%d", sfdi)); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(http.StatusForbidden)
 }
 
 func (h *Handler) POSTAccountBalance(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) DELETEAccountBalance(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
@@ -365,17 +184,6 @@ func (h *Handler) DELETEAccountBalance(w http.ResponseWriter, req *http.Request)
 // PrepayOperationStatus resource handlers
 
 func (h *Handler) GETPrepayOperationStatus(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -387,17 +195,6 @@ func (h *Handler) GETPrepayOperationStatus(w http.ResponseWriter, req *http.Requ
 }
 
 func (h *Handler) HEADPrepayOperationStatus(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -408,17 +205,6 @@ func (h *Handler) HEADPrepayOperationStatus(w http.ResponseWriter, req *http.Req
 }
 
 func (h *Handler) PUTPrepayOperationStatus(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -429,21 +215,11 @@ func (h *Handler) PUTPrepayOperationStatus(w http.ResponseWriter, req *http.Requ
 }
 
 func (h *Handler) POSTPrepayOperationStatus(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) DELETEPrepayOperationStatus(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
@@ -451,17 +227,6 @@ func (h *Handler) DELETEPrepayOperationStatus(w http.ResponseWriter, req *http.R
 // ActiveSupplyInterruptionOverrideList resource handlers
 
 func (h *Handler) GETActiveSupplyInterruptionOverrideList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -473,17 +238,6 @@ func (h *Handler) GETActiveSupplyInterruptionOverrideList(w http.ResponseWriter,
 }
 
 func (h *Handler) HEADActiveSupplyInterruptionOverrideList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -494,31 +248,16 @@ func (h *Handler) HEADActiveSupplyInterruptionOverrideList(w http.ResponseWriter
 }
 
 func (h *Handler) PUTActiveSupplyInterruptionOverrideList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTActiveSupplyInterruptionOverrideList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) DELETEActiveSupplyInterruptionOverrideList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
@@ -526,17 +265,6 @@ func (h *Handler) DELETEActiveSupplyInterruptionOverrideList(w http.ResponseWrit
 // SupplyInterruptionOverrideList resource handlers
 
 func (h *Handler) GETSupplyInterruptionOverrideList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -548,17 +276,6 @@ func (h *Handler) GETSupplyInterruptionOverrideList(w http.ResponseWriter, req *
 }
 
 func (h *Handler) HEADSupplyInterruptionOverrideList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -569,27 +286,12 @@ func (h *Handler) HEADSupplyInterruptionOverrideList(w http.ResponseWriter, req 
 }
 
 func (h *Handler) PUTSupplyInterruptionOverrideList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTSupplyInterruptionOverrideList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
+	sfdi := identity.From(req).SFDI
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -601,11 +303,6 @@ func (h *Handler) POSTSupplyInterruptionOverrideList(w http.ResponseWriter, req 
 }
 
 func (h *Handler) DELETESupplyInterruptionOverrideList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
@@ -613,17 +310,6 @@ func (h *Handler) DELETESupplyInterruptionOverrideList(w http.ResponseWriter, re
 // SupplyInterruptionOverride resource handlers
 
 func (h *Handler) GETSupplyInterruptionOverride(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -639,17 +325,6 @@ func (h *Handler) GETSupplyInterruptionOverride(w http.ResponseWriter, req *http
 }
 
 func (h *Handler) HEADSupplyInterruptionOverride(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -664,17 +339,6 @@ func (h *Handler) HEADSupplyInterruptionOverride(w http.ResponseWriter, req *htt
 }
 
 func (h *Handler) PUTSupplyInterruptionOverride(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -689,27 +353,11 @@ func (h *Handler) PUTSupplyInterruptionOverride(w http.ResponseWriter, req *http
 }
 
 func (h *Handler) POSTSupplyInterruptionOverride(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) DELETESupplyInterruptionOverride(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -727,16 +375,7 @@ func (h *Handler) DELETESupplyInterruptionOverride(w http.ResponseWriter, req *h
 // CreditRegisterList resource handlers
 
 func (h *Handler) GETCreditRegisterList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 	id := req.PathValue("id1")
 	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -766,17 +405,6 @@ func (h *Handler) GETCreditRegisterList(w http.ResponseWriter, req *http.Request
 }
 
 func (h *Handler) HEADCreditRegisterList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -787,27 +415,12 @@ func (h *Handler) HEADCreditRegisterList(w http.ResponseWriter, req *http.Reques
 }
 
 func (h *Handler) PUTCreditRegisterList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTCreditRegisterList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
+	sfdi := identity.From(req).SFDI
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -819,11 +432,6 @@ func (h *Handler) POSTCreditRegisterList(w http.ResponseWriter, req *http.Reques
 }
 
 func (h *Handler) DELETECreditRegisterList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
@@ -831,17 +439,6 @@ func (h *Handler) DELETECreditRegisterList(w http.ResponseWriter, req *http.Requ
 // CreditRegister resource handlers
 
 func (h *Handler) GETCreditRegister(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -857,17 +454,6 @@ func (h *Handler) GETCreditRegister(w http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) HEADCreditRegister(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -882,37 +468,16 @@ func (h *Handler) HEADCreditRegister(w http.ResponseWriter, req *http.Request) {
 }
 
 func (h *Handler) PUTCreditRegister(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTCreditRegister(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) DELETECreditRegister(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
 	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return

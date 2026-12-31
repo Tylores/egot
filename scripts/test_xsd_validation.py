@@ -186,6 +186,7 @@ def test_egot_server_live_xml_validation_and_2023_schema_audit() -> None:
         sfdi_num = str(int(sfdi))
 
         port = _free_tcp_port()
+        operator_port = _free_tcp_port()
         proc = subprocess.Popen(
             [
                 binary,
@@ -193,6 +194,8 @@ def test_egot_server_live_xml_validation_and_2023_schema_audit() -> None:
                 f"127.0.0.1:{port}",
                 "-ui-addr",
                 "",
+                "-operator-addr",
+                f"127.0.0.1:{operator_port}",
                 "-db",
                 os.path.join(tmp, "egot.db"),
                 "-ssl",
@@ -209,6 +212,8 @@ def test_egot_server_live_xml_validation_and_2023_schema_audit() -> None:
         )
         try:
             wait_for_port("127.0.0.1", port, timeout=10.0)
+            wait_for_port("127.0.0.1", operator_port, timeout=10.0)
+            admin = egot_sim.OperatorSession(f"http://127.0.0.1:{operator_port}")
             sess = egot_sim.MTLSSession(
                 base_url=f"https://127.0.0.1:{port}",
                 cert_path=cert_path,
@@ -226,7 +231,7 @@ def test_egot_server_live_xml_validation_and_2023_schema_audit() -> None:
                     lfdi=lfdi,
                     sfdi=sfdi,
                 )
-                assert sess.post_json("/operator/clock", {"epoch_seconds": 1735128000}).status_code == 200
+                assert admin.post_json("/operator/clock", {"epoch_seconds": 1735128000}).status_code == 200
                 assert sess.post_xml("/edev", egot_sim.build_end_device_xml(der)).status_code in (200, 201)
                 assert sess.post_xml(f"/edev/{sfdi_num}/rg", egot_sim.build_registration_xml()).status_code in (200, 201)
                 assert sess.post_xml(
@@ -238,11 +243,11 @@ def test_egot_server_live_xml_validation_and_2023_schema_audit() -> None:
                     f"/edev/{sfdi_num}/frq",
                     egot_sim.build_frq_xml("0123456789ABCDEF0123456789ABCDEF", 1735128000, 300, 5.0),
                 ).status_code in (200, 201)
-                assert sess.post_json(
+                assert admin.post_json(
                     "/operator/schedule",
                     {"start_time": "2024-12-25T12:00:00Z", "duration_seconds": 300, "power_kw": 5.0},
                 ).status_code == 200
-                assert sess.post_json(
+                assert admin.post_json(
                     "/operator/dr",
                     {"start_time": "2024-12-25T12:00:00Z", "duration_seconds": 300, "power_kw": 5.0},
                 ).status_code == 200
@@ -272,7 +277,7 @@ def test_egot_server_live_xml_validation_and_2023_schema_audit() -> None:
                 ).status_code in (200, 201)
                 assert sess.post_xml("/mup/mup-batch-0001/mr", batch_xml).status_code in (200, 201)
 
-                assert sess.post_json("/operator/settlement", {}).status_code == 200
+                assert admin.post_json("/operator/settlement", {}).status_code == 200
 
                 # Strictly validate all live egot-server endpoints (including batched
                 # MirrorReadingSet reconstruction on /mup, /mup/{id}, and /mup/{id}/mr)
@@ -313,6 +318,7 @@ def test_egot_server_live_xml_validation_and_2023_schema_audit() -> None:
                         assert len(rsets) >= 3, f"expected >=3 MirrorReadingSets, got {len(rsets)}"
                         assert len(readings) == 36, f"expected 36 readings (3 channels x 12), got {len(readings)}"
             finally:
+                admin.close()
                 sess.close()
         finally:
             proc.terminate()

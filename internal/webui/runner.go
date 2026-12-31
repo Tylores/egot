@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -209,17 +210,17 @@ type PrivacyTotals struct {
 
 // PrivacyReport mirrors data/runs/<runID>/privacy_report.json produced by scripts/analyze_privacy.py.
 type PrivacyReport struct {
-	RunID                        string                  `json:"run_id"`
-	Scenario                     string                  `json:"scenario"`
-	Feeder                       string                  `json:"feeder"`
-	DERCount                     int                     `json:"der_count"`
-	Steps                        int                     `json:"steps"`
-	StepSeconds                  int                     `json:"step_seconds"`
-	Totals                       PrivacyTotals           `json:"totals"`
-	PhaseExposure                []PrivacyPhaseRow       `json:"phase_exposure"`
-	ESICrowdBlending             PrivacyEquivalenceStats `json:"esi_crowd_blending"`
+	RunID                         string                  `json:"run_id"`
+	Scenario                      string                  `json:"scenario"`
+	Feeder                        string                  `json:"feeder"`
+	DERCount                      int                     `json:"der_count"`
+	Steps                         int                     `json:"steps"`
+	StepSeconds                   int                     `json:"step_seconds"`
+	Totals                        PrivacyTotals           `json:"totals"`
+	PhaseExposure                 []PrivacyPhaseRow       `json:"phase_exposure"`
+	ESICrowdBlending              PrivacyEquivalenceStats `json:"esi_crowd_blending"`
 	RawPhysicalDistinguishability PrivacyEquivalenceStats `json:"raw_physical_distinguishability"`
-	RawVsESIComparison           PrivacyRawVsESI         `json:"raw_vs_esi_comparison"`
+	RawVsESIComparison            PrivacyRawVsESI         `json:"raw_vs_esi_comparison"`
 }
 
 // RunDetail aggregates RunMeta, optional completed RunSummary, PrivacyReport, and recent log lines.
@@ -248,17 +249,19 @@ type RunEvent struct {
 // RunManager coordinates single-active-run execution of scripts/egot_sim.py and
 // readback of saved runs under data/runs/<runID>/.
 type RunManager struct {
-	mu        sync.RWMutex
-	repoRoot  string
-	runsDir   string
-	serverURL string
-	caPath    string
-	configs   *ConfigStore
-	traffic   *TrafficBuffer
-	resetFn   func() error
+	mu          sync.RWMutex
+	repoRoot    string
+	runsDir     string
+	serverURL   string
+	operatorURL string
+	caPath      string
+	configs     *ConfigStore
+	traffic     *TrafficBuffer
+	resetFn     func() error
 
 	activeMeta   *RunMeta
 	activeCancel context.CancelFunc
+	activeDone   chan struct{}
 	activeLogs   []string
 
 	subMu sync.Mutex
@@ -275,13 +278,14 @@ func NewRunManager(
 	resetFn func() error,
 ) *RunManager {
 	return &RunManager{
-		repoRoot:  repoRoot,
-		runsDir:   filepath.Join(repoRoot, "data", "runs"),
-		serverURL: strings.TrimRight(serverURL, "/"),
-		caPath:    caPath,
-		configs:   configs,
-		resetFn:   resetFn,
-		subs:      make(map[uint64]chan RunEvent),
+		repoRoot:    repoRoot,
+		runsDir:     filepath.Join(repoRoot, "data", "runs"),
+		serverURL:   strings.TrimRight(serverURL, "/"),
+		operatorURL: "http://127.0.0.1:8080",
+		caPath:      caPath,
+		configs:     configs,
+		resetFn:     resetFn,
+		subs:        make(map[uint64]chan RunEvent),
 	}
 }
 
@@ -454,22 +458,32 @@ func (rm *RunManager) StartRun(req RunRequest) (*RunMeta, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	rm.activeMeta = meta
 	rm.activeCancel = cancel
+	done := make(chan struct{})
+	rm.activeDone = done
 	rm.activeLogs = nil
 	metaCopy := *meta
 	rm.mu.Unlock()
 
-	go rm.executeProcess(ctx, runDir, absDSS, snapPath, req.PowerKW, meta)
+	go func() {
+		defer close(done)
+		defer cancel()
+		rm.executeProcess(ctx, runDir, absDSS, snapPath, req.PowerKW, meta)
+	}()
 	return &metaCopy, nil
 }
 
 // StopRun cancels the active simulation run if one is running.
 func (rm *RunManager) StopRun() bool {
 	rm.mu.Lock()
-	cancel := rm.activeCancel
+	cancel, done := rm.activeCancel, rm.activeDone
 	running := rm.activeMeta != nil && rm.activeMeta.Status == "running"
 	rm.mu.Unlock()
 	if running && cancel != nil {
 		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
 		return true
 	}
 	return false
@@ -499,6 +513,7 @@ func (rm *RunManager) executeProcess(
 		"--mode", "live",
 		"--dss", absDSS,
 		"--server", rm.serverURL,
+		"--operator-url", rm.operatorURL,
 		"--ca", caAbs,
 		"--topology", snapPath,
 		"--scenario", meta.Scenario,
@@ -523,6 +538,11 @@ func (rm *RunManager) executeProcess(
 	}()
 
 	cmd := uvPythonCommand(ctx, rm.repoRoot, args...)
+	// Signal uv, Python and its fleet worker together. Bound Wait even if a
+	// descendant keeps the output pipes open after cancellation.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+	cmd.WaitDelay = 3 * time.Second
 	pr, pw := io.Pipe()
 	cmd.Stdout = pw
 	cmd.Stderr = pw
@@ -586,11 +606,11 @@ func (rm *RunManager) executeProcess(
 		rm.finishRun(runDir, meta, "failed", waitErr.Error())
 		return
 	}
-	rm.postProcessCompletedRun(runDir, meta)
+	rm.postProcessCompletedRun(ctx, runDir, meta)
 	rm.finishRun(runDir, meta, "completed", "")
 }
 
-func (rm *RunManager) postProcessCompletedRun(runDir string, meta *RunMeta) {
+func (rm *RunManager) postProcessCompletedRun(ctx context.Context, runDir string, meta *RunMeta) {
 	rm.mu.RLock()
 	tb := rm.traffic
 	rm.mu.RUnlock()
@@ -606,7 +626,7 @@ func (rm *RunManager) postProcessCompletedRun(runDir string, meta *RunMeta) {
 
 	analyzer := filepath.Join(rm.repoRoot, "scripts", "analyze_privacy.py")
 	if _, err := os.Stat(analyzer); err == nil {
-		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
 		cmd := uvPythonCommand(cctx, rm.repoRoot, analyzer, "--run-dir", runDir)
 		_ = cmd.Run()

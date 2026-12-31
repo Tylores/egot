@@ -3,11 +3,13 @@ package webui
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"embed"
 	"encoding/json"
 	"fmt"
 	"html/template"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -82,6 +84,9 @@ func New(opts Options) (*Workbench, error) {
 	}
 	caPath := filepath.Join(opts.SSLDir, "ca.crt")
 	runs := NewRunManager(opts.RepoRoot, serverURL, caPath, configs, resetFn)
+	if opts.UIAddr != "" {
+		runs.operatorURL = "http://" + opts.UIAddr
+	}
 	runs.SetTrafficBuffer(traffic)
 	explorer := NewExplorerManager(opts.RepoRoot, configs)
 
@@ -110,12 +115,17 @@ func (wb *Workbench) Handler() http.Handler {
 // NewHTTPServer builds a localhost HTTP server for the Workbench UI (with WriteTimeout=0
 // so Server-Sent Events streams stay open cleanly).
 func (wb *Workbench) NewHTTPServer() *http.Server {
-	return &http.Server{
+	ctx, cancel := context.WithCancel(context.Background())
+	srv := &http.Server{
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ReadTimeout:       30 * time.Second,
 		Addr:              wb.opts.UIAddr,
 		Handler:           wb.mux,
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+	srv.RegisterOnShutdown(cancel)
+	return srv
 }
 
 func (wb *Workbench) parseTemplates() error {
@@ -1318,6 +1328,7 @@ func (wb *Workbench) handleRunStreamSSE(w http.ResponseWriter, r *http.Request) 
 
 	ch, cancel := wb.Runs.Subscribe()
 	defer cancel()
+	flusher.Flush()
 
 	// Send initial active state snapshot immediately if running.
 	if active, _ := wb.Runs.ActiveRun(); active != nil {
@@ -1430,6 +1441,7 @@ func (wb *Workbench) handleTrafficStreamSSE(w http.ResponseWriter, r *http.Reque
 
 	ch, cancel := wb.Traffic.Subscribe()
 	defer cancel()
+	flusher.Flush()
 
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()

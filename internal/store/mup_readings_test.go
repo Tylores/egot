@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Tylores/egot/internal/MUP/handler"
+	"github.com/Tylores/egot/internal/egotserver/identity"
 	"github.com/Tylores/egot/internal/registry"
 	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
@@ -176,7 +177,7 @@ func TestMUPRepeatedPOSTAndPUT(t *testing.T) {
 	if err := r.RegisterLFDI(sep.ComputeLFDI(cert.Raw), sep.SFDIFromCert(cert.Raw), "test"); err != nil {
 		t.Fatal(err)
 	}
-	h := handler.NewHandler(s, r)
+	h := handler.NewHandler(s)
 	send := func(method string, value int, want int) {
 		t.Helper()
 		body := fmt.Sprintf(`<MirrorMeterReading><Reading><timePeriod><duration>300</duration><start>42</start></timePeriod><value>%d</value></Reading></MirrorMeterReading>`, value)
@@ -187,12 +188,12 @@ func TestMUPRepeatedPOSTAndPUT(t *testing.T) {
 		}
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
 		req.SetPathValue("id1", "test")
-		req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}
+		req.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}}
 		w := httptest.NewRecorder()
 		if method == http.MethodPut {
-			h.PUTMirrorUsagePoint(w, req)
+			identity.Authenticate(r, http.HandlerFunc(h.PUTMirrorUsagePoint)).ServeHTTP(w, req)
 		} else {
-			h.POSTMirrorMeterReadingList(w, req)
+			identity.Authenticate(r, http.HandlerFunc(h.POSTMirrorMeterReadingList)).ServeHTTP(w, req)
 		}
 		if w.Code != want {
 			t.Fatalf("%s returned %d, want %d", method, w.Code, want)

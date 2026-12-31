@@ -387,6 +387,7 @@ class TestHeterogeneousPhysicsFleetLiveMTLS(unittest.TestCase):
                 json.dump(topo, f, indent=2)
 
             port = _free_tcp_port()
+            operator_port = _free_tcp_port()
             proc = subprocess.Popen(
                 [
                     binary,
@@ -394,6 +395,8 @@ class TestHeterogeneousPhysicsFleetLiveMTLS(unittest.TestCase):
                     f"127.0.0.1:{port}",
                     "-ui-addr",
                     "",
+                    "-operator-addr",
+                    f"127.0.0.1:{operator_port}",
                     "-db",
                     os.path.join(tmp, "egot.db"),
                     "-ssl",
@@ -410,6 +413,7 @@ class TestHeterogeneousPhysicsFleetLiveMTLS(unittest.TestCase):
             )
             try:
                 wait_for_port("127.0.0.1", port, timeout=10.0)
+                wait_for_port("127.0.0.1", operator_port, timeout=10.0)
                 rc = egot_sim.main(
                     [
                         "--mode",
@@ -417,6 +421,8 @@ class TestHeterogeneousPhysicsFleetLiveMTLS(unittest.TestCase):
                         "--mock-dss",
                         "--server",
                         f"https://127.0.0.1:{port}",
+                        "--operator-url",
+                        f"http://127.0.0.1:{operator_port}",
                         "--ca",
                         os.path.join(ssl_dir, "ca.crt"),
                         "--topology",

@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"crypto/sha256"
 	"encoding/gob"
 	"encoding/xml"
 	"fmt"
@@ -9,7 +8,7 @@ import (
 	"net/http"
 	"strconv"
 
-	"github.com/Tylores/egot/internal/registry"
+	"github.com/Tylores/egot/internal/egotserver/identity"
 	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
 )
@@ -21,31 +20,10 @@ func init() {
 
 type Handler struct {
 	repo *store.Store
-	reg  *registry.Registry
 }
 
-func NewHandler(repo *store.Store, reg *registry.Registry) *Handler {
-	return &Handler{repo, reg}
-}
-
-// getLFDI extracts and validates LFDI from certificate against the registry
-func (h *Handler) getLFDI(req *http.Request) (string, error) {
-	if req.TLS == nil || len(req.TLS.PeerCertificates) == 0 {
-		return "", fmt.Errorf("mTLS certificate required")
-	}
-	cert := req.TLS.PeerCertificates[0]
-	lfdi := fmt.Sprintf("%X", sha256.Sum256(cert.Raw))[0:40]
-
-	if !h.reg.IsAuthorized(lfdi) {
-		return "", fmt.Errorf("device %s not authorized", lfdi)
-	}
-
-	return lfdi, nil
-}
-
-// getSFDI extracts SFDI from LFDI
-func (h *Handler) getSFDI(lfdi string) (sep.SFDIType, error) {
-	return sep.ToSFDI(lfdi)
+func NewHandler(repo *store.Store) *Handler {
+	return &Handler{repo: repo}
 }
 
 // buildStoreKey builds a store key from SFDI and optional MRID
@@ -64,16 +42,7 @@ func (h *Handler) buildResponseKey(sfdi sep.SFDIType, id string) string {
 // FlowReservationRequestList resource handlers
 
 func (h *Handler) GETFlowReservationRequestList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 
 	results := h.repo.GetByOwner(fmt.Sprintf("%d", sfdi))
 	var frqs []*sep.FlowReservationRequest
@@ -98,28 +67,11 @@ func (h *Handler) GETFlowReservationRequestList(w http.ResponseWriter, req *http
 }
 
 func (h *Handler) HEADFlowReservationRequestList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
-
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
 }
 
 func (h *Handler) PUTFlowReservationRequestList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
@@ -132,16 +84,7 @@ func isValidDuration(d uint16) bool {
 }
 
 func (h *Handler) POSTFlowReservationRequestList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 
 	var frq sep.FlowReservationRequest
 	if err := xml.NewDecoder(req.Body).Decode(&frq); err != nil {
@@ -248,11 +191,6 @@ func (h *Handler) POSTFlowReservationRequestList(w http.ResponseWriter, req *htt
 }
 
 func (h *Handler) DELETEFlowReservationRequestList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
@@ -260,16 +198,7 @@ func (h *Handler) DELETEFlowReservationRequestList(w http.ResponseWriter, req *h
 // FlowReservationRequest resource handlers
 
 func (h *Handler) GETFlowReservationRequest(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 
 	mrid := req.PathValue("id1")
 	key := h.buildStoreKey(sfdi, mrid)
@@ -292,16 +221,7 @@ func (h *Handler) GETFlowReservationRequest(w http.ResponseWriter, req *http.Req
 }
 
 func (h *Handler) HEADFlowReservationRequest(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 
 	mrid := req.PathValue("id1")
 	key := h.buildStoreKey(sfdi, mrid)
@@ -317,16 +237,7 @@ func (h *Handler) HEADFlowReservationRequest(w http.ResponseWriter, req *http.Re
 }
 
 func (h *Handler) PUTFlowReservationRequest(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 	mrid := req.PathValue("id1")
 	var frq sep.FlowReservationRequest
 	if err := xml.NewDecoder(req.Body).Decode(&frq); err != nil {
@@ -344,26 +255,12 @@ func (h *Handler) PUTFlowReservationRequest(w http.ResponseWriter, req *http.Req
 }
 
 func (h *Handler) POSTFlowReservationRequest(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) DELETEFlowReservationRequest(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 
 	mrid := req.PathValue("id1")
 	key := h.buildStoreKey(sfdi, mrid)
@@ -375,16 +272,7 @@ func (h *Handler) DELETEFlowReservationRequest(w http.ResponseWriter, req *http.
 // FlowReservationResponseList resource handlers
 
 func (h *Handler) GETFlowReservationResponseList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 
 	entries := h.repo.GetByOwnerAndPrefix(fmt.Sprintf("%d", sfdi), "frp:")
 	responses := make([]*sep.FlowReservationResponse, 0, len(entries))
@@ -412,43 +300,17 @@ func (h *Handler) GETFlowReservationResponseList(w http.ResponseWriter, req *htt
 }
 
 func (h *Handler) HEADFlowReservationResponseList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	_ = h.buildStoreKey(sfdi)
-
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)
 }
 
 func (h *Handler) PUTFlowReservationResponseList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTFlowReservationResponseList(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 
 	var frp sep.FlowReservationResponse
 	if err := xml.NewDecoder(req.Body).Decode(&frp); err != nil {
@@ -476,11 +338,6 @@ func (h *Handler) POSTFlowReservationResponseList(w http.ResponseWriter, req *ht
 }
 
 func (h *Handler) DELETEFlowReservationResponseList(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
@@ -488,16 +345,7 @@ func (h *Handler) DELETEFlowReservationResponseList(w http.ResponseWriter, req *
 // FlowReservationResponse resource handlers
 
 func (h *Handler) GETFlowReservationResponse(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 	id := req.PathValue("id1")
 	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -521,16 +369,7 @@ func (h *Handler) GETFlowReservationResponse(w http.ResponseWriter, req *http.Re
 }
 
 func (h *Handler) HEADFlowReservationResponse(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 	id := req.PathValue("id1")
 	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -546,36 +385,17 @@ func (h *Handler) HEADFlowReservationResponse(w http.ResponseWriter, req *http.R
 }
 
 func (h *Handler) PUTFlowReservationResponse(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTFlowReservationResponse(w http.ResponseWriter, req *http.Request) {
-	_, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) DELETEFlowReservationResponse(w http.ResponseWriter, req *http.Request) {
-	lfdi, err := h.getLFDI(req)
-	if err != nil {
-		w.WriteHeader(http.StatusUnauthorized)
-		return
-	}
-	sfdi, err := h.getSFDI(lfdi)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
+	sfdi := identity.From(req).SFDI
 	id := req.PathValue("id1")
 	if id == "" {
 		w.WriteHeader(http.StatusBadRequest)
@@ -595,5 +415,3 @@ func (h *Handler) DELETEFlowReservationResponse(w http.ResponseWriter, req *http
 		_ = sep.WriteXML(w, frp)
 	}
 }
-
-

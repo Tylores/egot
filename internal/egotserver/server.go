@@ -1,11 +1,15 @@
-// Package egotserver wires all active IEEE 2030.5 function set handlers and
-// operator orchestration endpoints into a single mTLS HTTP server backed by
-// one SQLite database.
+// Package egotserver wires the SEP mTLS and loopback operator listeners
+// to a shared store and simulated clock.
 package egotserver
 
 import (
+	"bytes"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	billHandler "github.com/Tylores/egot/internal/Bill/handler"
@@ -19,6 +23,7 @@ import (
 	ppyHandler "github.com/Tylores/egot/internal/PPY/handler"
 	tpHandler "github.com/Tylores/egot/internal/TariffProfile/handler"
 	tmHandler "github.com/Tylores/egot/internal/TimeOfUse/handler"
+	"github.com/Tylores/egot/internal/egotserver/identity"
 	"github.com/Tylores/egot/internal/operator"
 	"github.com/Tylores/egot/internal/registry"
 	"github.com/Tylores/egot/internal/routes"
@@ -54,36 +59,33 @@ func DefaultConfig() Config {
 	}
 }
 
-// NewMux registers all active IEEE 2030.5 routes (DCAP, TimeOfUse, EDevice,
-// DER/DERP, DR, FlowReservation, MUP, Notify, rsps, TariffProfile, Bill, PPY)
-// and operator orchestration endpoints (/operator/clock, /operator/schedule,
-// /operator/dr, /operator/settlement) onto a single http.ServeMux backed by
-// the shared repo, registry, and simulated clock.
-//
-// File, BRS, SDevice, and legacy separate DERP services are intentionally excluded.
-// No Nginx X-SSL-Client-Cert middleware is installed; handlers read peer
-// certificates directly from r.TLS.PeerCertificates.
-func NewMux(repo *store.Store, reg *registry.Registry) (*http.ServeMux, *operator.Service) {
+// NewMux builds the authenticated SEP handler. The operator service shares its
+// clock but is mounted separately, only by NewAdminHandler.
+func NewMux(repo *store.Store, reg *registry.Registry) (http.Handler, *operator.Service, error) {
+	dcap, err := dcapHandler.NewHandler()
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal device capability: %w", err)
+	}
 	mux := http.NewServeMux()
 	clock := simclock.New()
 
-	tmH := tmHandler.NewHandler(repo, reg)
+	tmH := tmHandler.NewHandler()
 	tmH.SetClock(clock)
-	derH := derHandler.NewHandler(repo, reg)
-	frH := frHandler.NewHandler(repo, reg)
+	derH := derHandler.NewHandler(repo)
+	frH := frHandler.NewHandler(repo)
 
-	registerDCAP(mux, dcapHandler.NewHandler(repo, reg))
+	mux.HandleFunc("GET /dcap", dcap.GETDeviceCapability)
 	registerTimeOfUse(mux, tmH)
-	registerEDevice(mux, edevHandler.NewHandler(repo, reg))
+	registerEDevice(mux, edevHandler.NewHandler(repo))
 	registerDER(mux, derH)
-	registerDR(mux, drHandler.NewHandler(repo, reg))
+	registerDR(mux, drHandler.NewHandler(repo))
 	registerFlowReservation(mux, frH)
-	registerMUP(mux, mupHandler.NewHandler(repo, reg))
-	registerNotify(mux, ntfyHandler.NewHandler(repo, reg))
-	registerRsps(mux, rspsHandler.NewHandler(repo, reg))
-	registerTariffProfile(mux, tpHandler.NewHandler(repo, reg))
-	registerBill(mux, billHandler.NewHandler(repo, reg))
-	registerPPY(mux, ppyHandler.NewHandler(repo, reg))
+	registerMUP(mux, mupHandler.NewHandler(repo))
+	registerNotify(mux, ntfyHandler.NewHandler(repo))
+	registerRsps(mux, rspsHandler.NewHandler(repo))
+	registerTariffProfile(mux, tpHandler.NewHandler(repo))
+	registerBill(mux, billHandler.NewHandler(repo))
+	registerPPY(mux, ppyHandler.NewHandler(repo))
 
 	// Nested IEEE 2030.5 per-EndDevice aliases (/edev/{id1}/der, /frq, /frp)
 	// delegating directly to the unified DER and FlowReservation handlers.
@@ -93,9 +95,7 @@ func NewMux(repo *store.Store, reg *registry.Registry) (*http.ServeMux, *operato
 
 	opSvc := operator.NewService(repo, reg)
 	opSvc.SetClock(clock)
-	opSvc.RegisterRoutes(mux)
-
-	return mux, opSvc
+	return identity.Authenticate(reg, limitBody(mux)), opSvc, nil
 }
 
 // NewHTTPServer creates an mTLS-configured *http.Server serving mux using
@@ -116,26 +116,79 @@ func NewHTTPServer(addr, sslDir string, handler http.Handler) (*http.Server, err
 	}, nil
 }
 
-func registerMethods(mux *http.ServeMux, path string, get, head, put, post, del http.HandlerFunc) {
-	if get != nil {
-		mux.Handle("GET "+path, get)
+// NewAdminHandler serves the operator API and optionally the Workbench UI.
+// Check the socket peer even when the listener is bound to a loopback address.
+func NewAdminHandler(op *operator.Service, ui http.Handler, observe func(http.Handler) http.Handler) http.Handler {
+	ops := http.NewServeMux()
+	op.RegisterRoutes(ops)
+	mux := http.NewServeMux()
+	// Record operator traffic separately so the UI event streams retain
+	// their native http.Flusher and do not record themselves.
+	api := limitBody(ops)
+	if observe != nil {
+		api = observe(api)
 	}
-	if head != nil {
-		mux.Handle("HEAD "+path, head)
+	mux.Handle("/operator/", api)
+	if ui != nil {
+		mux.Handle("/", ui)
 	}
-	if put != nil {
-		mux.Handle("PUT "+path, put)
-	}
-	if post != nil {
-		mux.Handle("POST "+path, post)
-	}
-	if del != nil {
-		mux.Handle("DELETE "+path, del)
-	}
+	protected := http.NewCrossOriginProtection().Handler(mux)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil || !net.ParseIP(host).IsLoopback() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		protected.ServeHTTP(w, r)
+	})
 }
 
-func registerDCAP(mux *http.ServeMux, h *dcapHandler.Handler) {
-	registerMethods(mux, "/dcap", h.GETDeviceCapability, h.HEADDeviceCapability, h.PUTDeviceCapability, h.POSTDeviceCapability, h.DELETEDeviceCapability)
+func limitBody(next http.Handler) http.Handler {
+	const maxBytes = 4 << 20
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > maxBytes {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+		// A streaming decoder may accept the first object before reaching the
+		// limit. Check unknown-length bodies before dispatching a mutation.
+		if r.ContentLength < 0 {
+			body, err := io.ReadAll(r.Body)
+			if _, ok := err.(*http.MaxBytesError); ok {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				return
+			}
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func registerMethods(mux *http.ServeMux, path string, get, head, put, post, del http.HandlerFunc) {
+	// Check the decoded wildcard after ServeMux has selected the route. This
+	// includes per-device aliases delegated to DER and FlowReservation.
+	owned := strings.HasPrefix(path, "/edev/{id1}") || strings.HasPrefix(path, "/bill/{id1}") || strings.HasPrefix(path, "/ppy/{id1}")
+	for method, handler := range map[string]http.HandlerFunc{"GET": get, "HEAD": head, "PUT": put, "POST": post, "DELETE": del} {
+		if handler == nil {
+			continue
+		}
+		if !owned {
+			mux.HandleFunc(method+" "+path, handler)
+			continue
+		}
+		mux.HandleFunc(method+" "+path, func(w http.ResponseWriter, r *http.Request) {
+			if r.PathValue("id1") != strconv.FormatUint(uint64(identity.From(r).SFDI), 10) {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			handler(w, r)
+		})
+	}
 }
 
 func registerTimeOfUse(mux *http.ServeMux, h *tmHandler.Handler) {

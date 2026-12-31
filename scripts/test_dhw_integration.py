@@ -313,6 +313,7 @@ class TestDHWPhysicsAndDisaggregation(unittest.TestCase):
 
             # 4. Run full live mTLS co-simulation with real OpenDSSBackend (--scenario baseline)
             port = _free_tcp_port()
+            operator_port = _free_tcp_port()
             out_dir = os.path.join(tmp, "run_optb_baseline")
             proc = subprocess.Popen(
                 [
@@ -321,6 +322,8 @@ class TestDHWPhysicsAndDisaggregation(unittest.TestCase):
                     f"127.0.0.1:{port}",
                     "-ui-addr",
                     "",
+                    "-operator-addr",
+                    f"127.0.0.1:{operator_port}",
                     "-db",
                     os.path.join(tmp, "egot.db"),
                     "-ssl",
@@ -337,12 +340,14 @@ class TestDHWPhysicsAndDisaggregation(unittest.TestCase):
             )
             try:
                 wait_for_port("127.0.0.1", port, timeout=10.0)
+                wait_for_port("127.0.0.1", operator_port, timeout=10.0)
                 parsed_topo = egot_sim.load_topology(topo_path)
                 backend = egot_sim.OpenDSSBackend(dss_path, parsed_topo, step_seconds=300)
                 sim = egot_sim.LiveCoSimulator(
                     topology=parsed_topo,
                     circuit=backend,
                     server_url=f"https://127.0.0.1:{port}",
+                    operator_url=f"http://127.0.0.1:{operator_port}",
                     ca_path=os.path.join(ssl_dir, "ca.crt"),
                     scenario="baseline",
                     step_seconds=300,

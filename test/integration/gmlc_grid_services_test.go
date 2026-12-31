@@ -13,10 +13,7 @@ import (
 	"testing"
 	"time"
 
-	derHandler "github.com/Tylores/egot/internal/DER/handler"
-	drHandler "github.com/Tylores/egot/internal/DR/handler"
-	edevHandler "github.com/Tylores/egot/internal/EDevice/handler"
-	frHandler "github.com/Tylores/egot/internal/FlowReservation/handler"
+	"github.com/Tylores/egot/internal/egotserver"
 	"github.com/Tylores/egot/internal/operator"
 	"github.com/Tylores/egot/internal/registry"
 	"github.com/Tylores/egot/internal/store"
@@ -37,11 +34,10 @@ func TestGMLCGridServices_FullFlow(t *testing.T) {
 	}
 
 	// 2. Initialize Handlers
-	hEDev := edevHandler.NewHandler(repo, reg)
-	_ = hEDev
-	hDER := derHandler.NewHandler(repo, reg)
-	hDR := drHandler.NewHandler(repo, reg)
-	hFR := frHandler.NewHandler(repo, reg)
+	mux, _, err := egotserver.NewMux(repo, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// 3. Mock Device Onboarding
 	cert := &x509.Certificate{Raw: []byte("test-integration-cert")}
@@ -49,7 +45,7 @@ func TestGMLCGridServices_FullFlow(t *testing.T) {
 	sfdi, _ := sep.ToSFDI(lfdi)
 	reg.RegisterLFDI(lfdi, fmt.Sprintf("%d", sfdi), "Integration Test Device")
 
-	tlsState := &tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}
+	tlsState := &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}}
 
 	// 4. Grid Service Emulation: Load Shed Availability
 	lsa := &sep.LoadShedAvailability{
@@ -57,27 +53,25 @@ func TestGMLCGridServices_FullFlow(t *testing.T) {
 		AvailabilityDuration: 3600,
 	}
 	bodyLSA, _ := xml.Marshal(lsa)
-	reqLSA := httptest.NewRequest("POST", "/edev/1/lsl", bytes.NewBuffer(bodyLSA))
+	reqLSA := httptest.NewRequest("POST", fmt.Sprintf("/edev/%d/lsl", sfdi), bytes.NewBuffer(bodyLSA))
 	reqLSA.TLS = tlsState
-	reqLSA.SetPathValue("id1", "1")
 	wLSA := httptest.NewRecorder()
-	hEDev.POSTLoadShedAvailabilityList(wLSA, reqLSA)
+	mux.ServeHTTP(wLSA, reqLSA)
 	if wLSA.Code != http.StatusCreated {
 		t.Fatalf("Failed to post LoadShedAvailability: %d", wLSA.Code)
 	}
 
 	// Verify LSA retrieval
-	reqGSAL := httptest.NewRequest("GET", "/edev/1/lsl", nil)
+	reqGSAL := httptest.NewRequest("GET", fmt.Sprintf("/edev/%d/lsl", sfdi), nil)
 	reqGSAL.TLS = tlsState
-	reqGSAL.SetPathValue("id1", "1")
 	wGSAL := httptest.NewRecorder()
-	hEDev.GETLoadShedAvailabilityList(wGSAL, reqGSAL)
+	mux.ServeHTTP(wGSAL, reqGSAL)
 	var lsaList sep.LoadShedAvailabilityList
 	xml.NewDecoder(wGSAL.Body).Decode(&lsaList)
 	if len(lsaList.LoadShedAvailability) == 0 || lsaList.LoadShedAvailability[0].SheddablePower.Value != 15000 {
 		t.Fatalf("LoadShedAvailability not retrieved correctly: %+v", lsaList)
 	}
-	
+
 	// 5. Grid Service Emulation: DER Curves (Volt-Var)
 	// ... (rest of the code remains similar)
 	curveMRID := "volt-var-curve-1"
@@ -94,9 +88,8 @@ func TestGMLCGridServices_FullFlow(t *testing.T) {
 	bodyCurve, _ := xml.Marshal(vvCurve)
 	reqCurve := httptest.NewRequest("POST", "/derp/1/dc", bytes.NewBuffer(bodyCurve))
 	reqCurve.TLS = tlsState
-	reqCurve.SetPathValue("id1", "1")
 	wCurve := httptest.NewRecorder()
-	hDER.POSTDERCurveList(wCurve, reqCurve)
+	mux.ServeHTTP(wCurve, reqCurve)
 	if wCurve.Code != http.StatusCreated {
 		t.Fatalf("Failed to post DER curve: %d", wCurve.Code)
 	}
@@ -122,9 +115,8 @@ func TestGMLCGridServices_FullFlow(t *testing.T) {
 	bodyEDC, _ := xml.Marshal(edc)
 	reqEDC := httptest.NewRequest("POST", "/dr/1/edc", bytes.NewBuffer(bodyEDC))
 	reqEDC.TLS = tlsState
-	reqEDC.SetPathValue("id1", "1")
 	wEDC := httptest.NewRecorder()
-	hDR.POSTEndDeviceControlList(wEDC, reqEDC)
+	mux.ServeHTTP(wEDC, reqEDC)
 	if wEDC.Code != http.StatusCreated {
 		t.Fatalf("Failed to post DR signal: %d", wEDC.Code)
 	}
@@ -148,7 +140,7 @@ func TestGMLCGridServices_FullFlow(t *testing.T) {
 	reqFRQ1 := httptest.NewRequest("POST", "/frq", bytes.NewBuffer(bodyFRQ1))
 	reqFRQ1.TLS = tlsState
 	wFRQ1 := httptest.NewRecorder()
-	hFR.POSTFlowReservationRequestList(wFRQ1, reqFRQ1)
+	mux.ServeHTTP(wFRQ1, reqFRQ1)
 	if wFRQ1.Code != http.StatusCreated {
 		t.Fatalf("Failed to post FRQ1: %d", wFRQ1.Code)
 	}
@@ -161,7 +153,7 @@ func TestGMLCGridServices_FullFlow(t *testing.T) {
 	reqInvalid := httptest.NewRequest("POST", "/frq", bytes.NewBuffer(bodyInvalid))
 	reqInvalid.TLS = tlsState
 	wInvalid := httptest.NewRecorder()
-	hFR.POSTFlowReservationRequestList(wInvalid, reqInvalid)
+	mux.ServeHTTP(wInvalid, reqInvalid)
 	if wInvalid.Code != http.StatusBadRequest {
 		t.Fatalf("Expected BadRequest for invalid duration, got %d", wInvalid.Code)
 	}
@@ -183,7 +175,7 @@ func TestGMLCGridServices_FullFlow(t *testing.T) {
 	reqFRQ2 := httptest.NewRequest("POST", "/frq", bytes.NewBuffer(bodyFRQ2))
 	reqFRQ2.TLS = tlsState
 	wFRQ2 := httptest.NewRecorder()
-	hFR.POSTFlowReservationRequestList(wFRQ2, reqFRQ2)
+	mux.ServeHTTP(wFRQ2, reqFRQ2)
 	if wFRQ2.Code != http.StatusCreated {
 		t.Fatalf("Failed to post FRQ2: %d", wFRQ2.Code)
 	}
