@@ -250,10 +250,33 @@ def test_egot_server_live_xml_validation_and_2023_schema_audit() -> None:
                     "/mup/mup-der_0001/mr",
                     egot_sim.build_mup_readings_xml(1735128000, 300, 5.0, 1.0, 1.0, 0.24),
                 ).status_code in (200, 201)
+
+                # Also POST an hourly batched 12-reading <MirrorReadingSet> payload and
+                # strictly validate both the client-side payload and reconstructed server XML.
+                hourly_samples = [
+                    {
+                        "timestamp": 1735128300 + i * 300,
+                        "duration_sec": 300,
+                        "actual_kw": 4.2,
+                        "actual_kvar": -0.5,
+                        "bus_v_pu": 1.01,
+                        "base_kv": 0.24,
+                    }
+                    for i in range(12)
+                ]
+                batch_xml = egot_sim.build_mup_reading_set_xml(
+                    "mup-batch-0001", hourly_samples, batch_seq=1
+                )
+                assert sess.post_xml(
+                    "/mup", egot_sim.build_mup_xml("mup-batch-0001", der, post_rate=3600)
+                ).status_code in (200, 201)
+                assert sess.post_xml("/mup/mup-batch-0001/mr", batch_xml).status_code in (200, 201)
+
                 assert sess.post_json("/operator/settlement", {}).status_code == 200
 
-                # Strictly validate all 15 live egot-server endpoints directly against
-                # IEEE 2030.5-2023 sep.xsd without any namespace-injection workaround.
+                # Strictly validate all live egot-server endpoints (including batched
+                # MirrorReadingSet reconstruction on /mup, /mup/{id}, and /mup/{id}/mr)
+                # directly against IEEE 2030.5-2023 sep.xsd with zero warnings.
                 strict_paths = [
                     "/dcap",
                     "/tm",
@@ -266,6 +289,8 @@ def test_egot_server_live_xml_validation_and_2023_schema_audit() -> None:
                     f"/edev/{sfdi_num}/frq",
                     f"/edev/{sfdi_num}/frp",
                     "/mup",
+                    "/mup/mup-batch-0001",
+                    "/mup/mup-batch-0001/mr",
                     "/tp",
                     f"/bill/{sfdi_num}/ca/1/actbp",
                     f"/bill/{sfdi_num}/ca/1/ver",
@@ -282,6 +307,11 @@ def test_egot_server_live_xml_validation_and_2023_schema_audit() -> None:
                         f"GET {path} failed IEEE 2030.5-2023 XSD validation: {schema.error_log}\n"
                         f"Payload:\n{resp.content.decode('utf-8', errors='replace')}"
                     )
+                    if path == "/mup/mup-batch-0001/mr":
+                        rsets = doc.findall(f".//{{{SEP_NS}}}MirrorReadingSet")
+                        readings = doc.findall(f".//{{{SEP_NS}}}MirrorReadingSet/{{{SEP_NS}}}Reading")
+                        assert len(rsets) >= 3, f"expected >=3 MirrorReadingSets, got {len(rsets)}"
+                        assert len(readings) == 36, f"expected 36 readings (3 channels x 12), got {len(readings)}"
             finally:
                 sess.close()
         finally:

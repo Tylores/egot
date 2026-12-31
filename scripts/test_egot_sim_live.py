@@ -190,8 +190,14 @@ class TestLiveMTLSClosedLoop(unittest.TestCase):
         cls._tmpdir = tempfile.TemporaryDirectory(prefix="egot_live_test_")
         cls.tmpdir = cls._tmpdir.name
         cls.binary = os.path.join(cls.tmpdir, "egot-server")
+        cls.client_binary = os.path.join(cls.tmpdir, "egot-client")
         subprocess.run(
             ["go", "build", "-o", cls.binary, "./cmd/egot-server"],
+            cwd=REPO_ROOT,
+            check=True,
+        )
+        subprocess.run(
+            ["go", "build", "-o", cls.client_binary, "./cmd/egot-client"],
             cwd=REPO_ROOT,
             check=True,
         )
@@ -200,7 +206,14 @@ class TestLiveMTLSClosedLoop(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._tmpdir.cleanup()
 
-    def _run_scenario(self, scenario: str, steps: int = 2, step_seconds: int = 300) -> dict:
+    def _run_scenario(
+        self,
+        scenario: str,
+        steps: int = 2,
+        step_seconds: int = 300,
+        mup_post_rate: int = 300,
+        client_backend: str = "python",
+    ) -> dict:
         run_dir = tempfile.mkdtemp(prefix=f"run_{scenario}_", dir=self.tmpdir)
         ssl_dir = os.path.join(run_dir, "ssl")
         out_dir = os.path.join(run_dir, "out")
@@ -246,6 +259,8 @@ class TestLiveMTLSClosedLoop(unittest.TestCase):
             stderr=subprocess.PIPE,
             text=True,
         )
+        prev_client_bin = os.environ.get("EGOT_CLIENT_BIN")
+        os.environ["EGOT_CLIENT_BIN"] = self.client_binary
         try:
             wait_for_port("127.0.0.1", port, timeout=10.0)
             rc = egot_sim.main(
@@ -263,6 +278,10 @@ class TestLiveMTLSClosedLoop(unittest.TestCase):
                     scenario,
                     "--step-seconds",
                     str(step_seconds),
+                    "--mup-post-rate",
+                    str(mup_post_rate),
+                    "--client-backend",
+                    client_backend,
                     "--steps",
                     str(steps),
                     "--workers",
@@ -275,6 +294,10 @@ class TestLiveMTLSClosedLoop(unittest.TestCase):
             )
             self.assertEqual(rc, 0)
         finally:
+            if prev_client_bin is None:
+                os.environ.pop("EGOT_CLIENT_BIN", None)
+            else:
+                os.environ["EGOT_CLIENT_BIN"] = prev_client_bin
             proc.terminate()
             try:
                 proc.wait(timeout=5)
@@ -299,7 +322,9 @@ class TestLiveMTLSClosedLoop(unittest.TestCase):
             return json.load(f)
 
     def test_eim_bidirectional_concurrent_mtls(self) -> None:
-        summary = self._run_scenario("eim", steps=2, step_seconds=300)
+        summary = self._run_scenario(
+            "eim", steps=2, step_seconds=300, mup_post_rate=300, client_backend="python"
+        )
         self.assertEqual(summary["feeder"], "SMART-DS-Secondary-Test")
         self.assertAlmostEqual(summary["default_kv"], 0.24)
         self.assertEqual(summary["boot_latency"]["errors"], 0)
@@ -314,6 +339,25 @@ class TestLiveMTLSClosedLoop(unittest.TestCase):
         self.assertAlmostEqual(s0["verified_kwh"], 2.0, places=4)
         self.assertAlmostEqual(s1["verified_kwh"], -1.5, places=4)
         self.assertAlmostEqual(s0["cumulative_bill_credit_usd"], 0.300, places=3)
+        self.assertAlmostEqual(s1["cumulative_bill_credit_usd"], 0.075, places=3)
+        self.assertEqual(s1["cumulative_bill_credit_usd"], s1["cumulative_ppy_credit_usd"])
+
+    def test_go_fleet_worker_hourly_mup_batching(self) -> None:
+        summary = self._run_scenario(
+            "eim", steps=2, step_seconds=300, mup_post_rate=3600, client_backend="go"
+        )
+        self.assertEqual(summary["client_backend"], "go")
+        self.assertEqual(summary["mup_post_rate"], 3600)
+        self.assertEqual(summary["boot_latency"]["errors"], 0)
+
+        s0, s1 = summary["step_records"]
+        self.assertEqual(s0["http_errors"], 0)
+        self.assertEqual(s1["http_errors"], 0)
+        self.assertEqual(s0["scheduled_events"], 3)
+        self.assertEqual(s1["scheduled_events"], 3)
+        self.assertAlmostEqual(s0["verified_kwh"], 2.0, places=4)
+        self.assertAlmostEqual(s1["verified_kwh"], -1.5, places=4)
+        # Final pre-settlement flush transmits the hourly <MirrorReadingSet>, settling net +0.5 kWh ($0.075).
         self.assertAlmostEqual(s1["cumulative_bill_credit_usd"], 0.075, places=3)
         self.assertEqual(s1["cumulative_bill_credit_usd"], s1["cumulative_ppy_credit_usd"])
 
