@@ -1330,4 +1330,216 @@ func TestFleetDistributorPerformance_2000Homes(t *testing.T) {
 		summary.DistributedDERs, summary.FeederHomes, summary.MTLSClients, summary.TotalRatedKW, elapsed)
 }
 
+func TestExplorerPageAndConfigAPIs(t *testing.T) {
+	ws := t.TempDir()
+	sslDir := filepath.Join(ws, "ssl")
+	if err := os.MkdirAll(sslDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(ws, "model"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "model", "IEEE13Nodeckt.dss"), []byte("Clear\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
+	repo := store.New(filepath.Join(ws, "egot.db"))
+	if err := repo.Load(); err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	reg := registry.NewWithDB(repo.DB())
+	_ = reg.Load()
+	opSvc := operator.NewService(repo, reg)
+
+	wb, err := webui.New(webui.Options{
+		RepoRoot: ws,
+		SSLDir:   sslDir,
+		MTLSAddr: "localhost:8443",
+		UIAddr:   "127.0.0.1:8080",
+		Operator: opSvc,
+		Registry: reg,
+	})
+	if err != nil {
+		t.Fatalf("webui.New: %v", err)
+	}
+
+	schemaCalls := 0
+	var lastRunArgs []string
+	wb.Explorer.SetRunner(func(_ context.Context, args []string) ([]byte, error) {
+		if len(args) > 0 && args[0] == "--list-schema" {
+			schemaCalls++
+			return []byte(`{
+				"algorithms": [
+					{
+						"id": "volt_var",
+						"name": "Volt-Var",
+						"subtitle": "IEEE 1547 CurveType=11 reactive power control",
+						"objective_label": "Keep feeder voltages within ANSI 0.95-1.05 pu",
+						"params": [
+							{"key": "q_max_pu", "label": "Max Reactive", "group": "Inverter", "type": "float", "min": 0.1, "max": 0.6, "step": 0.05, "default": 0.44, "unit": "pu"}
+						]
+					},
+					{
+						"id": "deconfliction",
+						"name": "Deconfliction",
+						"subtitle": "Socially concave game multi-service solver",
+						"objective_label": "Balance Volt-Var, EIM, Reserve, and Thermal Comfort",
+						"params": [
+							{"key": "w_volt_var", "label": "Volt-Var Weight", "group": "Service Weights", "type": "float", "min": 0.0, "max": 5.0, "step": 0.1, "default": 1.0, "unit": ""}
+						]
+					}
+				]
+			}`), nil
+		}
+		lastRunArgs = append([]string(nil), args...)
+		return []byte(`{
+			"meta": {"algorithm": "deconfliction", "feeder": "IEEE13Nodeckt", "homes": 6, "ders": 12, "steps": 24, "solve_sec": 0.12},
+			"series": {"timestamps": ["00:00"], "base_kw": [100.0], "algo_kw": [95.0], "target_kw": [94.0], "v_min_pu": [0.98], "v_med_pu": [1.00], "v_max_pu": [1.02], "obj_pct": [92.5]},
+			"violations": {"voltage": [0], "thermal": [0], "clamp": [0]},
+			"der_snapshots": [[]],
+			"deconfliction_breakdown": {"services": [{"id": "volt_var", "name": "Volt-Var", "achieved_pct": 94.0, "loss_pct": 6.0}], "mean_retention_pct": 94.0, "services_above_85": 1, "max_single_service_loss_pct": 6.0, "nash_residual": 0.012}
+		}`), nil
+	})
+
+	handler := wb.Handler()
+
+	// 1. GET /ui/explorer renders HTML cleanly with expected workbench hooks.
+	pageRec := httptest.NewRecorder()
+	handler.ServeHTTP(pageRec, httptest.NewRequest(http.MethodGet, "/ui/explorer", nil))
+	if pageRec.Code != http.StatusOK {
+		t.Fatalf("GET /ui/explorer status = %d, want 200; body=%s", pageRec.Code, pageRec.Body.String())
+	}
+	pageHTML := pageRec.Body.String()
+	for _, want := range []string{
+		"Grid Service Algorithm Explorer",
+		"Algorithm Sandbox",
+		"exp-algo-tabs",
+		"/ui/static/explorer.js",
+		"Constraint Violation Strip",
+		"View Python <code>PARAM_SCHEMA</code> JSON",
+		"Run OpenDSS",
+	} {
+		if !strings.Contains(pageHTML, want) {
+			t.Errorf("GET /ui/explorer missing %q", want)
+		}
+	}
+
+	// 2. Embedded /ui/static/explorer.js serves HTTP 200.
+	jsRec := httptest.NewRecorder()
+	handler.ServeHTTP(jsRec, httptest.NewRequest(http.MethodGet, "/ui/static/explorer.js", nil))
+	if jsRec.Code != http.StatusOK || !strings.Contains(jsRec.Body.String(), "/ui/api/explorer/schema") {
+		t.Fatalf("GET /ui/static/explorer.js status=%d len=%d", jsRec.Code, jsRec.Body.Len())
+	}
+
+	// 3. GET /ui/api/explorer/schema caches result and honors ?refresh=1.
+	for i := 0; i < 2; i++ {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ui/api/explorer/schema", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /ui/api/explorer/schema status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var payload webui.ExplorerSchemaPayload
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode schema payload: %v", err)
+		}
+		if len(payload.Algorithms) != 2 {
+			t.Fatalf("expected 2 algorithms, got %d", len(payload.Algorithms))
+		}
+	}
+	if schemaCalls != 1 {
+		t.Errorf("expected cached schema call count = 1, got %d", schemaCalls)
+	}
+	refreshRec := httptest.NewRecorder()
+	handler.ServeHTTP(refreshRec, httptest.NewRequest(http.MethodGet, "/ui/api/explorer/schema?refresh=1", nil))
+	if refreshRec.Code != http.StatusOK || schemaCalls != 2 {
+		t.Errorf("expected ?refresh=1 to re-invoke runner (status=%d, calls=%d)", refreshRec.Code, schemaCalls)
+	}
+
+	// 4. POST /ui/api/explorer/configs/save validates and persists configurations.
+	badRec := httptest.NewRecorder()
+	handler.ServeHTTP(badRec, httptest.NewRequest(http.MethodPost, "/ui/api/explorer/configs/save", strings.NewReader(`{"algorithm_id":"deconfliction","name":""}`)))
+	if badRec.Code != http.StatusBadRequest {
+		t.Errorf("empty name save status = %d, want 400", badRec.Code)
+	}
+
+	saveCfg := func(body string) webui.ExplorerSavedConfig {
+		req := httptest.NewRequest(http.MethodPost, "/ui/api/explorer/configs/save", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("POST /ui/api/explorer/configs/save status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var saved webui.ExplorerSavedConfig
+		if err := json.Unmarshal(rec.Body.Bytes(), &saved); err != nil {
+			t.Fatalf("decode saved config: %v", err)
+		}
+		return saved
+	}
+
+	saved1 := saveCfg(`{"algorithm_id":"deconfliction","name":"Voltage First","params":{"w_volt_var":2.5,"w_eim":0.5}}`)
+	saved2 := saveCfg(`{"algorithm_id":"volt_var","name":"Aggressive VV","params":{"q_max_pu":0.55}}`)
+	// Updating same (algorithm_id, name) keeps ID and updates params in place.
+	saved1Updated := saveCfg(`{"algorithm_id":"deconfliction","name":"Voltage First","params":{"w_volt_var":3.0,"w_eim":0.4}}`)
+	if saved1Updated.ID != saved1.ID {
+		t.Errorf("expected in-place update to preserve ID %q, got %q", saved1.ID, saved1Updated.ID)
+	}
+	if saved1Updated.Params["w_volt_var"] != 3.0 {
+		t.Errorf("expected updated w_volt_var=3.0, got %v", saved1Updated.Params["w_volt_var"])
+	}
+
+	// 5. GET /ui/api/explorer/configs lists all and filters by algorithm_id.
+	listAllRec := httptest.NewRecorder()
+	handler.ServeHTTP(listAllRec, httptest.NewRequest(http.MethodGet, "/ui/api/explorer/configs", nil))
+	if listAllRec.Code != http.StatusOK {
+		t.Fatalf("GET /ui/api/explorer/configs status=%d", listAllRec.Code)
+	}
+	var listAll struct {
+		Configs []webui.ExplorerSavedConfig `json:"configs"`
+	}
+	if err := json.Unmarshal(listAllRec.Body.Bytes(), &listAll); err != nil {
+		t.Fatalf("decode listAll: %v", err)
+	}
+	if len(listAll.Configs) != 2 {
+		t.Fatalf("expected 2 saved configs total (after in-place update), got %d", len(listAll.Configs))
+	}
+
+	listFilteredRec := httptest.NewRecorder()
+	handler.ServeHTTP(listFilteredRec, httptest.NewRequest(http.MethodGet, "/ui/api/explorer/configs?algorithm_id=volt_var", nil))
+	var listFiltered struct {
+		Configs []webui.ExplorerSavedConfig `json:"configs"`
+	}
+	if err := json.Unmarshal(listFilteredRec.Body.Bytes(), &listFiltered); err != nil {
+		t.Fatalf("decode listFiltered: %v", err)
+	}
+	if len(listFiltered.Configs) != 1 || listFiltered.Configs[0].ID != saved2.ID {
+		t.Fatalf("expected 1 filtered volt_var config (%q), got %+v", saved2.ID, listFiltered.Configs)
+	}
+
+	// 6. POST /ui/api/explorer/run invokes runner with expected flags and returns trace JSON.
+	runReq := httptest.NewRequest(
+		http.MethodPost,
+		"/ui/api/explorer/run",
+		strings.NewReader(`{"algorithm":"deconfliction","params":{"w_volt_var":2.2},"feeder_dss":"model/IEEE13Nodeckt.dss","steps":24}`),
+	)
+	runReq.Header.Set("Content-Type", "application/json")
+	runRec := httptest.NewRecorder()
+	handler.ServeHTTP(runRec, runReq)
+	if runRec.Code != http.StatusOK {
+		t.Fatalf("POST /ui/api/explorer/run status=%d body=%s", runRec.Code, runRec.Body.String())
+	}
+	var runResp map[string]any
+	if err := json.Unmarshal(runRec.Body.Bytes(), &runResp); err != nil {
+		t.Fatalf("decode run response: %v", err)
+	}
+	if _, ok := runResp["deconfliction_breakdown"]; !ok {
+		t.Errorf("expected deconfliction_breakdown in run response")
+	}
+	joinedArgs := strings.Join(lastRunArgs, " ")
+	for _, wantArg := range []string{"--run", "--algorithm deconfliction", "--steps 24", "--feeder"} {
+		if !strings.Contains(joinedArgs, wantArg) {
+			t.Errorf("expected runner args %q to contain %q", joinedArgs, wantArg)
+		}
+	}
+}
