@@ -94,8 +94,16 @@ func (h *Handler) GETMirrorUsagePointList(w http.ResponseWriter, req *http.Reque
 	}
 
 	owner := h.ownerID(sfdi)
-	entries := h.repo.GetByOwnerAndPrefix(owner, "mup:")
-	rowsByMUP, _ := h.repo.GetMUPReadingsByOwner(owner)
+	entries, err := h.repo.GetByOwnerAndPrefixWithError(owner, "mup:")
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	rowsByMUP, err := h.repo.GetMUPReadingsByOwner(owner)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
 
 	mups := make([]*sep.MirrorUsagePoint, 0, len(entries))
 	for _, entry := range entries {
@@ -181,7 +189,11 @@ func (h *Handler) POSTMirrorUsagePointList(w http.ResponseWriter, req *http.Requ
 		*mup.UsagePointBase.IdentifiedObject.MRID.HexBinary128 != "" {
 		id = *mup.UsagePointBase.IdentifiedObject.MRID.HexBinary128
 	} else {
-		existing := h.repo.GetByOwnerAndPrefix(owner, "mup:")
+		existing, err := h.repo.GetByOwnerAndPrefixWithError(owner, "mup:")
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		id = strconv.Itoa(len(existing) + 1)
 	}
 

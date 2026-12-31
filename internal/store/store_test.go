@@ -251,6 +251,51 @@ func TestGetByPrefixAndAllEntries(t *testing.T) {
 	}
 }
 
+func TestLiteralPrefixes(t *testing.T) {
+	s := store.New(":memory:")
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for key, owner := range map[string]string{"x%_a": "1", "x%_b": "2", "x%za": "1", "X%_a": "1", "xaza": "1", "\xffa": "1"} {
+		if err := s.SetWithOwner(key, key, owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := s.GetByPrefix("x%_"); len(got) != 2 || got[0].Key != "x%_a" || got[1].Key != "x%_b" {
+		t.Fatalf("prefix: %+v", got)
+	}
+	if got := s.GetByOwnerAndPrefix("1", "x%_"); len(got) != 1 || got[0].Key != "x%_a" {
+		t.Fatalf("owner prefix: %+v", got)
+	}
+	if len(s.GetByPrefix("")) != 6 || len(s.GetByPrefix("\xff")) != 1 {
+		t.Fatal("unbounded prefix mismatch")
+	}
+}
+
+func TestStoreReadErrors(t *testing.T) {
+	s := store.New(":memory:")
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, err := s.DB().Exec("INSERT INTO kv VALUES ('bad',x'00','owner')"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetAllEntriesWithError(); err == nil {
+		t.Fatal("expected corrupt gob error")
+	}
+	if _, err := s.GetByOwnerAndPrefixWithError("owner", "ba"); err == nil {
+		t.Fatal("expected corrupt gob error")
+	}
+	if _, err := s.DB().Exec("DROP TABLE kv"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GetAllEntriesWithError(); err == nil {
+		t.Fatal("expected query error")
+	}
+}
+
 func TestStoreDSNs(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "a?#% b.db")
 	uri := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=foreign_keys(ON)&_pragma=journal_mode(WAL)&mode=rwc"}

@@ -12,6 +12,7 @@ import (
 	"encoding/gob"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -270,6 +271,9 @@ func (s *Store) HasKey(key string) bool {
 	}
 	var exists int
 	err := s.readDB.QueryRow("SELECT 1 FROM kv WHERE key = ? LIMIT 1", key).Scan(&exists)
+	if err != nil && err != sql.ErrNoRows {
+		log.Printf("store: check %q: %v", key, err)
+	}
 	return err == nil
 }
 
@@ -285,11 +289,13 @@ func (s *Store) Get(key string) (any, bool) {
 		return nil, false
 	}
 	if err != nil {
+		log.Printf("store: read %q: %v", key, err)
 		return nil, false
 	}
 
 	var val any
 	if err := gob.NewDecoder(bytes.NewReader(buf)).Decode(&val); err != nil {
+		log.Printf("store: decode %q: %v", key, err)
 		return nil, false
 	}
 
@@ -319,135 +325,95 @@ func (s *Store) SetWithOwner(key string, val any, ownerID string) error {
 	return nil
 }
 
-// GetByOwner returns all values associated with a specific ownerID.
+func (s *Store) entries(query string, args ...any) ([]Entry, error) {
+	if s.readDB == nil {
+		return nil, fmt.Errorf("store: database not loaded")
+	}
+	rows, err := s.readDB.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var entries []Entry
+	for rows.Next() {
+		var entry Entry
+		var data []byte
+		if err := rows.Scan(&entry.Key, &entry.OwnerID, &data); err != nil {
+			return nil, err
+		}
+		if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&entry.Value); err != nil {
+			return nil, fmt.Errorf("store: decode %q: %w", entry.Key, err)
+		}
+		entries = append(entries, entry)
+	}
+	return entries, rows.Err()
+}
+
+func logRead(entries []Entry, err error) []Entry {
+	if err != nil {
+		log.Printf("store: read entries: %v", err)
+		return nil
+	}
+	return entries
+}
+
+// GetByOwner returns all values associated with ownerID.
 func (s *Store) GetByOwner(ownerID string) []any {
-	if s.readDB == nil {
-		return nil
+	var values []any
+	for _, e := range logRead(s.entries("SELECT key,owner_id,val FROM kv WHERE owner_id = ?", ownerID)) {
+		values = append(values, e.Value)
 	}
-
-	rows, err := s.readDB.Query("SELECT val FROM kv WHERE owner_id = ?", ownerID)
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-
-	var results []any
-	for rows.Next() {
-		var buf []byte
-		if err := rows.Scan(&buf); err != nil {
-			continue
-		}
-		var val any
-		if err := gob.NewDecoder(bytes.NewReader(buf)).Decode(&val); err == nil {
-			results = append(results, val)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil
-	}
-	return results
+	return values
 }
 
-// GetAllEntries returns all decoded entries (key, owner_id, value) currently in the store.
-func (s *Store) GetAllEntries() []Entry {
-	if s.readDB == nil {
-		return nil
-	}
+// GetAllEntries returns all decoded entries, logging read errors.
+func (s *Store) GetAllEntries() []Entry { return logRead(s.GetAllEntriesWithError()) }
 
-	rows, err := s.readDB.Query("SELECT key, owner_id, val FROM kv ORDER BY key")
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-
-	var entries []Entry
-	for rows.Next() {
-		var key, ownerID string
-		var buf []byte
-		if err := rows.Scan(&key, &ownerID, &buf); err != nil {
-			continue
-		}
-		var val any
-		if err := gob.NewDecoder(bytes.NewReader(buf)).Decode(&val); err == nil {
-			entries = append(entries, Entry{
-				Key:     key,
-				OwnerID: ownerID,
-				Value:   val,
-			})
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil
-	}
-	return entries
+// GetAllEntriesWithError fails the entire scan on any SQL or decoding error.
+func (s *Store) GetAllEntriesWithError() ([]Entry, error) {
+	return s.entries("SELECT key,COALESCE(owner_id,''),val FROM kv ORDER BY key")
 }
 
-// GetByPrefix returns all decoded entries whose key starts with prefix.
+// prefixEnd returns the exclusive upper bound under SQLite BINARY collation.
+// Empty and all-0xff prefixes have no finite upper bound.
+func prefixEnd(prefix string) string {
+	for i := len(prefix) - 1; i >= 0; i-- {
+		if prefix[i] != 0xff {
+			return prefix[:i] + string([]byte{prefix[i] + 1})
+		}
+	}
+	return ""
+}
+
+func (s *Store) prefixEntries(prefix string, owner *string) ([]Entry, error) {
+	query := "SELECT key,COALESCE(owner_id,''),val FROM kv WHERE "
+	var args []any
+	if owner != nil {
+		query += "owner_id = ? AND "
+		args = append(args, *owner)
+	}
+	query += "key >= ?"
+	args = append(args, prefix)
+	if end := prefixEnd(prefix); end != "" {
+		query += " AND key < ?"
+		args = append(args, end)
+	}
+	return s.entries(query+" ORDER BY key", args...)
+}
+
+// GetByPrefix returns entries with a literal, case-sensitive key prefix.
 func (s *Store) GetByPrefix(prefix string) []Entry {
-	if s.readDB == nil {
-		return nil
-	}
-
-	rows, err := s.readDB.Query("SELECT key, owner_id, val FROM kv WHERE key LIKE ? ORDER BY key", prefix+"%")
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-
-	var entries []Entry
-	for rows.Next() {
-		var key, ownerID string
-		var buf []byte
-		if err := rows.Scan(&key, &ownerID, &buf); err != nil {
-			continue
-		}
-		var val any
-		if err := gob.NewDecoder(bytes.NewReader(buf)).Decode(&val); err == nil {
-			entries = append(entries, Entry{
-				Key:     key,
-				OwnerID: ownerID,
-				Value:   val,
-			})
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil
-	}
-	return entries
+	return logRead(s.prefixEntries(prefix, nil))
 }
 
-// GetByOwnerAndPrefix returns all decoded entries matching ownerID and key prefix.
+// GetByOwnerAndPrefix returns matching entries for a single owner.
 func (s *Store) GetByOwnerAndPrefix(ownerID, prefix string) []Entry {
-	if s.readDB == nil {
-		return nil
-	}
+	return logRead(s.GetByOwnerAndPrefixWithError(ownerID, prefix))
+}
 
-	rows, err := s.readDB.Query("SELECT key, owner_id, val FROM kv WHERE owner_id = ? AND key LIKE ? ORDER BY key", ownerID, prefix+"%")
-	if err != nil {
-		return nil
-	}
-	defer rows.Close()
-
-	var entries []Entry
-	for rows.Next() {
-		var key, owner string
-		var buf []byte
-		if err := rows.Scan(&key, &owner, &buf); err != nil {
-			continue
-		}
-		var val any
-		if err := gob.NewDecoder(bytes.NewReader(buf)).Decode(&val); err == nil {
-			entries = append(entries, Entry{
-				Key:     key,
-				OwnerID: owner,
-				Value:   val,
-			})
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil
-	}
-	return entries
+// GetByOwnerAndPrefixWithError propagates scan and decoding errors.
+func (s *Store) GetByOwnerAndPrefixWithError(ownerID, prefix string) ([]Entry, error) {
+	return s.prefixEntries(prefix, &ownerID)
 }
 
 // Delete removes key from the store.
@@ -473,6 +439,7 @@ func (s *Store) Keys() []string {
 
 	rows, err := s.readDB.Query("SELECT key FROM kv")
 	if err != nil {
+		log.Printf("store: query keys: %v", err)
 		return nil
 	}
 	defer rows.Close()
@@ -480,11 +447,14 @@ func (s *Store) Keys() []string {
 	var keys []string
 	for rows.Next() {
 		var key string
-		if err := rows.Scan(&key); err == nil {
-			keys = append(keys, key)
+		if err := rows.Scan(&key); err != nil {
+			log.Printf("store: scan key: %v", err)
+			return nil
 		}
+		keys = append(keys, key)
 	}
 	if err := rows.Err(); err != nil {
+		log.Printf("store: iterate keys: %v", err)
 		return nil
 	}
 	return keys

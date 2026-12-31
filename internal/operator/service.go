@@ -372,7 +372,13 @@ func (s *Service) HandleSchedule(w http.ResponseWriter, r *http.Request) {
 	mridToOwner := make(map[string]string)
 	mridToReq := make(map[string]*sep.FlowReservationRequest)
 
-	for _, entry := range s.repo.GetAllEntries() {
+	entries, err := s.repo.GetAllEntriesWithError()
+	if err != nil {
+		log.Printf("operator: read operational data: %v", err)
+		http.Error(w, "failed to load operational data", http.StatusInternalServerError)
+		return
+	}
+	for _, entry := range entries {
 		frq, ok := entry.Value.(*sep.FlowReservationRequest)
 		if !ok || frq == nil {
 			continue
@@ -528,7 +534,13 @@ func (s *Service) HandleDR(w http.ResponseWriter, r *http.Request) {
 	availability := make(map[string]*sep.LoadShedAvailability)
 	lfdiToOwner := make(map[string]string)
 
-	for _, entry := range s.repo.GetAllEntries() {
+	entries, err := s.repo.GetAllEntriesWithError()
+	if err != nil {
+		log.Printf("operator: read operational data: %v", err)
+		http.Error(w, "failed to load operational data", http.StatusInternalServerError)
+		return
+	}
+	for _, entry := range entries {
 		lsa, ok := entry.Value.(*sep.LoadShedAvailability)
 		if !ok || lsa == nil || entry.OwnerID == "" {
 			continue
@@ -655,7 +667,7 @@ func (s *Service) HandleSettlement(w http.ResponseWriter, r *http.Request) {
 		rate = s.ResolveTariffRateUSDPerKWh()
 	}
 
-	// Flush and fetch append-only MUP readings across all owners once for Phase 5 settlement.
+	// Flush and fetch MUP readings across all owners once for Phase 5 settlement.
 	mupRowsByOwner, err := s.repo.GetAllMUPReadingsByOwner()
 	if err != nil {
 		log.Printf("operator: failed to load mup_readings for settlement: %v", err)
@@ -669,7 +681,13 @@ func (s *Service) HandleSettlement(w http.ResponseWriter, r *http.Request) {
 	ownersSet := make(map[string]struct{})
 	attachedMUPs := make(map[string]map[string]bool)
 
-	for _, entry := range s.repo.GetAllEntries() {
+	entries, err := s.repo.GetAllEntriesWithError()
+	if err != nil {
+		log.Printf("operator: read operational data: %v", err)
+		http.Error(w, "failed to load operational data", http.StatusInternalServerError)
+		return
+	}
+	for _, entry := range entries {
 		if entry.OwnerID == "" || entry.OwnerID == "global" {
 			continue
 		}
@@ -855,7 +873,10 @@ func (s *Service) persistSettlement20305(
 	}
 
 	// 4. HistoricalReading (/bill/<sfdi>/ca/1/ver/<idx>)
-	existingVer := s.repo.GetByOwnerAndPrefix(ownerSFDI, fmt.Sprintf("bill:%s:ca:1:ver:", ownerSFDI))
+	existingVer, err := s.repo.GetByOwnerAndPrefixWithError(ownerSFDI, fmt.Sprintf("bill:%s:ca:1:ver:", ownerSFDI))
+	if err != nil {
+		return SettlementRecord{}, err
+	}
 	verID := strconv.Itoa(len(existingVer) + 1)
 	verHref := verListHref + "/" + verID
 	verMRID := sep.NormalizeMRID(fmt.Sprintf("settle-%s-%s", ownerSFDI, verID))
