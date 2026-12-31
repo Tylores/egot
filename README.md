@@ -19,13 +19,14 @@ All active IEEE 2030.5 function sets and the operator scheduler/settlement engin
   - `TariffProfile` (`/tp`, `/tp/{id1}/rc/{id2}/tti/{id3}/cti`)
   - `Bill` (`/bill`, `/bill/{id1}/ca/{id2}/actbp`, `/bill/{id1}/ca/{id2}/bp`, `/bill/{id1}/ca/{id2}/ver`)
   - `PPY` (`/ppy`, `/ppy/{id1}/ab`, `/ppy/{id1}/cr`)
-- **Operator orchestration endpoints (same server, live SQLite store):**
+- **Loopback operator API** (default `http://127.0.0.1:8080`, shared with the Workbench)
   - `GET`/`POST /operator/clock` — reads, pins (`epoch_seconds`), advances (`advance_seconds`), or resets (`reset: true`) the server's simulated clock shared with `/tm` (`TimeOfUse`) and operator timestamps.
   - `POST /operator/schedule` — schedules live `FlowReservationRequest`s (EIM 5-min, Day-Ahead hourly, or feeder-aware with optional `topology`) and persists `FlowReservationResponse` (`/frp`) + `DERControl` (`/derp/1/derc`, `/derp/1/actderc`) records.
   - `POST /operator/dr` — reads live `LoadShedAvailability` (`/edev/{id}/lsl`) records, runs `DRScheduler` / `FeederAwareDispatcher.ScheduleDR` (with optional `topology`), and persists `EndDeviceControl` (`/dr/1/edc`, `/dr/1/actedc`) records for Blackstart cold-load pickup and Reserve dispatch.
   - `POST /operator/settlement` — reconciles verified `MUP` telemetry (interpreting IEEE 2030.5 `ReadingType.FlowDirection` and `Uom`) against scheduled `DERControl` commitments using the active `TariffProfile` rate and writes settled credit records to `Bill` (`/bill/.../actbp`, `/bill/.../ver`) and `PPY` (`/ppy/.../ab`, `/ppy/.../cr`).
 - **Excluded from `egot-server`:** `File`, `BRS`, `SDevice`, and separate `DERP` services.
-- **Transport security:** Standard TLS 1.2+ mTLS directly on `egot-server` (peer certificates read directly from `r.TLS.PeerCertificates`, compatible with standard Go/Python TLS clients).
+- The SEP listener requires a verified, registered client certificate over TLS 1.2 with AEAD or TLS 1.3. Use the certificate’s unpadded decimal SFDI in device, bill and prepayment paths. SEP and operator requests have a 4 MiB body limit.
+- The operator API trusts local processes and requires a loopback address. Keep it private. With `-ui-addr ""`, the API still listens on `-operator-addr` (default `127.0.0.1:8080`). Set both flags to empty strings to disable both services. When changing the local port, pass the matching URL to `scripts/egot_sim.py` with `--operator-url http://127.0.0.1:PORT`.
 
 ### Quick Start
 
