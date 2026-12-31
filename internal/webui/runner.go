@@ -41,6 +41,7 @@ type RunRequest struct {
 	FeederDSS    string   `json:"feeder_dss"`
 	TopologyPath string   `json:"topology_path"`
 	StepSeconds  int      `json:"step_seconds"`
+	MUPPostRate  int      `json:"mup_post_rate,omitempty"`
 	Steps        int      `json:"steps"`
 	Workers      int      `json:"workers"`
 	MockDSS      bool     `json:"mock_dss"`
@@ -58,6 +59,7 @@ type RunMeta struct {
 	TopologyPath     string    `json:"topology_path"`
 	TopologySnapshot string    `json:"topology_snapshot"`
 	StepSeconds      int       `json:"step_seconds"`
+	MUPPostRate      int       `json:"mup_post_rate,omitempty"`
 	Steps            int       `json:"steps"`
 	CurrentStep      int       `json:"current_step"`
 	Workers          int       `json:"workers"`
@@ -368,6 +370,10 @@ func (rm *RunManager) StartRun(req RunRequest) (*RunMeta, error) {
 	if stepSec <= 0 {
 		stepSec = 300
 	}
+	mupPostRate := req.MUPPostRate
+	if mupPostRate <= 0 {
+		mupPostRate = 3600
+	}
 	steps := req.Steps
 	if steps <= 0 {
 		steps = 4
@@ -434,6 +440,7 @@ func (rm *RunManager) StartRun(req RunRequest) (*RunMeta, error) {
 		TopologyPath:     relTopo,
 		TopologySnapshot: "topology_snapshot.json",
 		StepSeconds:      stepSec,
+		MUPPostRate:      mupPostRate,
 		Steps:            steps,
 		CurrentStep:      0,
 		Workers:          workers,
@@ -482,6 +489,11 @@ func (rm *RunManager) executeProcess(
 		caAbs = filepath.Join(rm.repoRoot, filepath.FromSlash(caAbs))
 	}
 
+	postRate := meta.MUPPostRate
+	if postRate <= 0 {
+		postRate = 3600
+	}
+
 	args := []string{
 		scriptPath,
 		"--mode", "live",
@@ -491,6 +503,7 @@ func (rm *RunManager) executeProcess(
 		"--topology", snapPath,
 		"--scenario", meta.Scenario,
 		"--step-seconds", strconv.Itoa(meta.StepSeconds),
+		"--mup-post-rate", strconv.Itoa(postRate),
 		"--steps", strconv.Itoa(meta.Steps),
 		"--workers", strconv.Itoa(meta.Workers),
 		"--out-dir", runDir,

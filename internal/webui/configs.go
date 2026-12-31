@@ -312,6 +312,7 @@ type ScenarioPreset struct {
 	FeederDSS    string   `json:"feeder_dss"`
 	TopologyPath string   `json:"topology_path"`
 	StepSeconds  int      `json:"step_seconds"`
+	MUPPostRate  int      `json:"mup_post_rate,omitempty"`
 	Steps        int      `json:"steps"`
 	Workers      int      `json:"workers"`
 	MockDSS      bool     `json:"mock_dss"`
@@ -1254,6 +1255,9 @@ func (cs *ConfigStore) SaveScenarioPreset(p ScenarioPreset) error {
 	}
 	if p.StepSeconds <= 0 {
 		p.StepSeconds = 300
+	}
+	if p.MUPPostRate <= 0 {
+		p.MUPPostRate = 3600
 	}
 	if p.Steps <= 0 {
 		p.Steps = 12

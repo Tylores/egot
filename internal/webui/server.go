@@ -1213,6 +1213,7 @@ func (wb *Workbench) handleScenarioSave(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	stepSec, _ := strconv.Atoi(r.FormValue("step_seconds"))
+	mupPostRate, _ := strconv.Atoi(r.FormValue("mup_post_rate"))
 	steps, _ := strconv.Atoi(r.FormValue("steps"))
 	workers, _ := strconv.Atoi(r.FormValue("workers"))
 
@@ -1223,6 +1224,7 @@ func (wb *Workbench) handleScenarioSave(w http.ResponseWriter, r *http.Request) 
 		FeederDSS:    r.FormValue("feeder_dss"),
 		TopologyPath: r.FormValue("topology_path"),
 		StepSeconds:  stepSec,
+		MUPPostRate:  mupPostRate,
 		Steps:        steps,
 		Workers:      workers,
 		MockDSS:      r.FormValue("mock_dss") == "true",
@@ -1255,6 +1257,7 @@ func (wb *Workbench) handleRunStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stepSec, _ := strconv.Atoi(r.FormValue("step_seconds"))
+	mupPostRate, _ := strconv.Atoi(r.FormValue("mup_post_rate"))
 	steps, _ := strconv.Atoi(r.FormValue("steps"))
 	workers, _ := strconv.Atoi(r.FormValue("workers"))
 
@@ -1271,6 +1274,7 @@ func (wb *Workbench) handleRunStart(w http.ResponseWriter, r *http.Request) {
 		FeederDSS:    r.FormValue("feeder_dss"),
 		TopologyPath: r.FormValue("topology_path"),
 		StepSeconds:  stepSec,
+		MUPPostRate:  mupPostRate,
 		Steps:        steps,
 		Workers:      workers,
 		MockDSS:      r.FormValue("mock_dss") == "true",

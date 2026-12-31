@@ -73,12 +73,21 @@
               <input type="number" id="run-step-seconds" name="step_seconds" value="300" min="60" step="60" required>
             </div>
             <div class="field">
+              <label for="run-mup-post-rate">MUP Post Rate (Batching)</label>
+              <select id="run-mup-post-rate" name="mup_post_rate">
+                <option value="300">5m (300s — 1 reading/POST)</option>
+                <option value="900">15m (900s — 3 readings/POST)</option>
+                <option value="3600" selected>1h (3600s — 12 readings/POST, Default)</option>
+                <option value="86400">Daily (86400s — 288 readings/POST)</option>
+              </select>
+            </div>
+            <div class="field">
               <label for="run-steps">Step Count</label>
               <input type="number" id="run-steps" name="steps" value="6" min="1" max="2000" required>
             </div>
             <div class="field">
               <label for="run-workers">Concurrent mTLS Workers</label>
-              <input type="number" id="run-workers" name="workers" value="4" min="1" max="64" required>
+              <input type="number" id="run-workers" name="workers" value="4" min="1" max="512" required>
             </div>
             <div class="field">
               <label for="run-power-kw">Target Power Override (kW, optional)</label>
@@ -165,6 +174,7 @@
       }
     }
     document.getElementById("run-step-seconds").value = p.step_seconds || 300;
+    document.getElementById("run-mup-post-rate").value = String(p.mup_post_rate || 3600);
     document.getElementById("run-steps").value = p.steps || 12;
     document.getElementById("run-workers").value = p.workers || 4;
     document.getElementById("run-mock-dss").checked = !!p.mock_dss;
@@ -187,6 +197,7 @@
       feeder_dss: document.getElementById("run-feeder-dss").value,
       topology_path: document.getElementById("run-topology").value,
       step_seconds: document.getElementById("run-step-seconds").value,
+      mup_post_rate: document.getElementById("run-mup-post-rate").value,
       steps: document.getElementById("run-steps").value,
       workers: document.getElementById("run-workers").value,
       mock_dss: document.getElementById("run-mock-dss").checked ? "true" : "",
