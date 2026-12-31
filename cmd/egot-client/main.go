@@ -3,12 +3,13 @@
 //     and a DeviceDriver (mock or future real hardware such as SunSpec/CTA-2045).
 //   - --mode=fleet-worker: loads up to 10,000+ distinct per-DER mTLS certificates
 //     into one Go process with a shared RootCA pool, shared TLS 1.3 session cache,
-//     and bounded HTTP/2 worker pool driven over stdin/stdout JSON-lines by
+//     and bounded HTTP/1.1 worker pool driven over stdin/stdout JSON-lines by
 //     scripts/egot_sim.py.
 package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"flag"
@@ -92,19 +93,19 @@ type httpStatsOut struct {
 }
 
 type workerResponse struct {
-	OK              bool                     `json:"ok"`
-	Cmd             string                   `json:"cmd"`
-	Error           string                   `json:"error,omitempty"`
-	Registered      int                      `json:"registered,omitempty"`
-	FlushedClients  int                      `json:"flushed_clients,omitempty"`
-	FlushedReadings int                      `json:"flushed_readings,omitempty"`
-	Errors          int                      `json:"errors"`
-	FirstError      string                   `json:"first_error,omitempty"`
-	DERMeta         map[string]derMetaOut    `json:"der_meta,omitempty"`
-	Controls        map[string]controlOut    `json:"controls,omitempty"`
-	VoltVarCurves   map[string][][2]float64  `json:"volt_var_curves,omitempty"`
-	Settlement      map[string]settleOut     `json:"settlement,omitempty"`
-	HTTPStats       httpStatsOut             `json:"http_stats"`
+	OK              bool                    `json:"ok"`
+	Cmd             string                  `json:"cmd"`
+	Error           string                  `json:"error,omitempty"`
+	Registered      int                     `json:"registered,omitempty"`
+	FlushedClients  int                     `json:"flushed_clients,omitempty"`
+	FlushedReadings int                     `json:"flushed_readings,omitempty"`
+	Errors          int                     `json:"errors"`
+	FirstError      string                  `json:"first_error,omitempty"`
+	DERMeta         map[string]derMetaOut   `json:"der_meta,omitempty"`
+	Controls        map[string]controlOut   `json:"controls,omitempty"`
+	VoltVarCurves   map[string][][2]float64 `json:"volt_var_curves,omitempty"`
+	Settlement      map[string]settleOut    `json:"settlement,omitempty"`
+	HTTPStats       httpStatsOut            `json:"http_stats"`
 }
 
 type statsCollector struct {
@@ -175,15 +176,16 @@ func main() {
 	derID := flag.String("der-id", "der_0001", "DER identifier (standalone mode)")
 	ratedKW := flag.Float64("rated-kw", 5.0, "Rated kW for standalone MockDriver")
 	manifestPath := flag.String("manifest", "", "Path to DER fleet manifest / topology JSON (fleet-worker mode)")
-	concurrency := flag.Int("concurrency", 256, "Max concurrent in-flight HTTP/2 workers (fleet-worker mode)")
+	concurrency := flag.Int("concurrency", 256, "Max concurrent in-flight HTTP/1.1 workers (fleet-worker mode)")
 	stepSeconds := flag.Uint("step-seconds", uint(egotclient.DefaultStepSeconds), "Telemetry interval in seconds")
 	postRate := flag.Uint("post-rate", uint(egotclient.DefaultPostRateSeconds), "MUP batching postRate in seconds (300, 900, 3600, 86400)")
 	steps := flag.Int("steps", 1, "Number of control steps to run in standalone mode (0 = until signal)")
 	interval := flag.Duration("interval", 0, "Wall-clock sleep between standalone steps")
-	keepAlive := flag.Bool("keep-alive", true, "Keep persistent HTTP/2+TLS 1.3 connections open per DER")
+	keepAlive := flag.Bool("keep-alive", true, "Reuse HTTP/1.1 connections within each DER worker task")
 	flag.Parse()
 
 	log.SetOutput(os.Stderr)
+	signal.Ignore(syscall.SIGPIPE)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -256,6 +258,9 @@ func runStandalone(
 		}
 		forceFinal := steps > 0 && stepIdx == steps-1
 		if err := cli.RunControlStep(ctx, driver, stepIdx, forceFinal); err != nil {
+			if ctx.Err() != nil {
+				break
+			}
 			return fmt.Errorf("step %d: %w", stepIdx, err)
 		}
 		if interval > 0 && (steps == 0 || stepIdx < steps-1) {
@@ -266,31 +271,22 @@ func runStandalone(
 		}
 	}
 
-	if _, err := cli.FlushMUP(ctx); err != nil {
+	flushCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := cli.FlushMUP(flushCtx); err != nil {
 		return fmt.Errorf("final FlushMUP: %w", err)
 	}
 	log.Printf("egot-client standalone: completed cleanly for DER=%s", cli.DERID)
 	return nil
 }
 
-func checkRlimitAdvisory(numClients int, keepAlive bool) bool {
-	if numClients <= 1000 {
-		return keepAlive
-	}
+func checkRlimitAdvisory(numClients, concurrency int) {
+	// Each worker holds at most one socket. Leave room for files and pipes.
+	workers := min(numClients, concurrency)
 	var rl syscall.Rlimit
-	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rl); err == nil {
-		recommended := uint64(numClients*2 + 1024)
-		if rl.Cur < recommended {
-			log.Printf("egot-client: advisory: %d distinct mTLS clients detected with RLIMIT_NOFILE=%d (< %d). "+
-				"For persistent 10k-socket keep-alive runs, set `ulimit -n 65536` and widen `net.ipv4.ip_local_port_range`.",
-				numClients, rl.Cur, recommended)
-			if rl.Cur < uint64(numClients+512) && keepAlive {
-				log.Printf("egot-client: auto-disabling idle keep-alive sockets to stay within RLIMIT_NOFILE=%d (TLS 1.3 session resumption active).", rl.Cur)
-				return false
-			}
-		}
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rl); err == nil && rl.Cur < uint64(workers+64) {
+		log.Printf("egot-client: advisory: RLIMIT_NOFILE=%d may be too low for %d concurrent workers. Reduce --concurrency or raise the open file limit.", rl.Cur, workers)
 	}
-	return keepAlive
 }
 
 func runFleetWorker(
@@ -322,13 +318,8 @@ func runFleetWorker(
 	}
 	sort.Strings(derIDs)
 
-	effectiveKeepAlive := checkRlimitAdvisory(len(derIDs), keepAlive)
-
-	cacheCap := len(derIDs) * 2
-	if cacheCap < 16384 {
-		cacheCap = 16384
-	}
-	sharedTLS, err := egotclient.NewSharedTLSResources(caFile, cacheCap)
+	checkRlimitAdvisory(len(derIDs), concurrency)
+	sharedTLS, err := egotclient.NewSharedTLSResources(caFile, len(derIDs)+1024)
 	if err != nil {
 		return err
 	}
@@ -349,7 +340,7 @@ func runFleetWorker(
 			SharedTLS:         sharedTLS,
 			StepSeconds:       stepSec,
 			PostRateSeconds:   postRate,
-			DisableKeepAlives: !effectiveKeepAlive,
+			DisableKeepAlives: !keepAlive,
 			OnRequest:         stats.record,
 		})
 		if err != nil {
@@ -357,42 +348,56 @@ func runFleetWorker(
 		}
 		clients[id] = cli
 	}
-	defer func() {
-		for _, cli := range clients {
-			cli.CloseIdleConnections()
-		}
-	}()
-
 	log.Printf("egot-client fleet-worker ready: %d distinct mTLS clients, concurrency=%d, postRate=%ds, keepAlive=%v",
-		len(clients), concurrency, postRate, effectiveKeepAlive)
+		len(clients), concurrency, postRate, keepAlive)
 
 	scanner := bufio.NewScanner(os.Stdin)
 	// Allow up to 64 MB per JSON-lines command for 10,000+ DER payloads.
 	scanner.Buffer(make([]byte, 1024*1024), 64*1024*1024)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	lines := make(chan []byte)
+	go func() {
+		defer close(lines)
+		for scanner.Scan() {
+			line := bytes.TrimSpace(scanner.Bytes())
+			if len(line) == 0 {
+				continue
+			}
+			select {
+			case lines <- bytes.Clone(line):
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
 	enc := json.NewEncoder(os.Stdout)
-
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		var cmd workerCommand
-		if err := json.Unmarshal(line, &cmd); err != nil {
-			_ = enc.Encode(workerResponse{OK: false, Error: fmt.Sprintf("invalid command JSON: %v", err)})
-			continue
-		}
-
-		if cmd.Cmd == "shutdown" {
-			_ = enc.Encode(workerResponse{OK: true, Cmd: "shutdown", HTTPStats: stats.drain()})
+	for {
+		select {
+		case <-ctx.Done():
 			return nil
-		}
-
-		resp := handleFleetCommand(ctx, cmd, derIDs, clients, concurrency, postRate, stats)
-		if err := enc.Encode(resp); err != nil {
-			return fmt.Errorf("encode response: %w", err)
+		case line, ok := <-lines:
+			if !ok {
+				return scanner.Err()
+			}
+			var cmd workerCommand
+			var resp workerResponse
+			if err := json.Unmarshal(line, &cmd); err != nil {
+				resp.Error = fmt.Sprintf("invalid command JSON: %v", err)
+			} else if cmd.Cmd == "shutdown" {
+				resp = workerResponse{OK: true, Cmd: "shutdown", HTTPStats: stats.drain()}
+			} else {
+				resp = handleFleetCommand(ctx, cmd, derIDs, clients, concurrency, postRate, stats)
+			}
+			if err := enc.Encode(resp); err != nil {
+				return fmt.Errorf("encode response: %w", err)
+			}
+			if resp.Cmd == "shutdown" {
+				return nil
+			}
 		}
 	}
-	return scanner.Err()
 }
 
 func resolvePath(p, baseDir string) string {
@@ -433,10 +438,11 @@ func runPool(ctx context.Context, ids []string, concurrency int, fn func(id stri
 		go func() {
 			defer wg.Done()
 			for id := range jobs {
-				if ctx.Err() != nil {
-					return
+				err := ctx.Err()
+				if err == nil {
+					err = fn(id)
 				}
-				if err := fn(id); err != nil {
+				if err != nil {
 					errCount.Add(1)
 					firstErrMu.Lock()
 					if firstErr == "" {
@@ -460,7 +466,17 @@ func handleFleetCommand(
 	postRate uint32,
 	stats *statsCollector,
 ) workerResponse {
-	resp := workerResponse{OK: true, Cmd: cmd.Cmd}
+	resp := workerResponse{Cmd: cmd.Cmd}
+	run := func(task func(string, *egotclient.Client) error) {
+		errCnt, firstErr := runPool(ctx, derIDs, concurrency, func(id string) error {
+			cli := clients[id]
+			defer cli.CloseIdleConnections()
+			return task(id, cli)
+		})
+		resp.Errors = errCnt
+		resp.FirstError = firstErr
+		resp.OK = errCnt == 0 && ctx.Err() == nil
+	}
 
 	switch cmd.Cmd {
 	case "register":
@@ -468,8 +484,7 @@ func handleFleetCommand(
 		var metaMu sync.Mutex
 		var regOK atomic.Int64
 
-		errCnt, firstErr := runPool(ctx, derIDs, concurrency, func(id string) error {
-			cli := clients[id]
+		run(func(id string, cli *egotclient.Client) error {
 			if _, err := cli.DiscoverDCAP(ctx); err != nil {
 				return err
 			}
@@ -503,16 +518,12 @@ func handleFleetCommand(
 		})
 		resp.Registered = int(regOK.Load())
 		resp.DERMeta = meta
-		resp.Errors = errCnt
-		resp.FirstError = firstErr
-		resp.OK = errCnt == 0
 
 	case "bid":
 		curvesOut := make(map[string][][2]float64)
 		var curveMu sync.Mutex
 
-		errCnt, firstErr := runPool(ctx, derIDs, concurrency, func(id string) error {
-			cli := clients[id]
+		run(func(id string, cli *egotclient.Client) error {
 			bid, hasBid := cmd.Bids[id]
 			if cmd.Scenario == "baseline" {
 				return nil
@@ -548,16 +559,12 @@ func handleFleetCommand(
 		if len(curvesOut) > 0 {
 			resp.VoltVarCurves = curvesOut
 		}
-		resp.Errors = errCnt
-		resp.FirstError = firstErr
-		resp.OK = errCnt == 0
 
 	case "poll_controls":
 		controls := make(map[string]controlOut, len(derIDs))
 		var ctrlMu sync.Mutex
 
-		errCnt, firstErr := runPool(ctx, derIDs, concurrency, func(id string) error {
-			cli := clients[id]
+		run(func(id string, cli *egotclient.Client) error {
 			if cmd.Scenario == "baseline" {
 				return nil
 			}
@@ -614,9 +621,6 @@ func handleFleetCommand(
 			return nil
 		})
 		resp.Controls = controls
-		resp.Errors = errCnt
-		resp.FirstError = firstErr
-		resp.OK = errCnt == 0
 
 	case "step":
 		var flushedClients atomic.Int64
@@ -627,8 +631,7 @@ func handleFleetCommand(
 			controls = make(map[string]controlOut, len(derIDs))
 		}
 
-		errCnt, firstErr := runPool(ctx, derIDs, concurrency, func(id string) error {
-			cli := clients[id]
+		run(func(id string, cli *egotclient.Client) error {
 			if cmd.PollControls && cmd.Scenario != "baseline" {
 				frps, err := cli.PollFlowReservationResponses(ctx)
 				if err != nil {
@@ -638,7 +641,11 @@ func handleFleetCommand(
 				if err != nil {
 					return err
 				}
-				extracted := egotclient.ExtractControlCommandForEpoch(frps, dercs, nil, curves, cmd.Epoch)
+				edcs, err := cli.PollDR(ctx)
+				if err != nil {
+					return err
+				}
+				extracted := egotclient.ExtractControlCommandForEpoch(frps, dercs, edcs, curves, cmd.Epoch)
 				ctrlMu.Lock()
 				controls[id] = controlOut{
 					PowerKW:      extracted.PowerKW,
@@ -666,16 +673,12 @@ func handleFleetCommand(
 		resp.FlushedClients = int(flushedClients.Load())
 		resp.FlushedReadings = int(flushedReadings.Load())
 		resp.Controls = controls
-		resp.Errors = errCnt
-		resp.FirstError = firstErr
-		resp.OK = errCnt == 0
 
 	case "flush_mup":
 		var flushedClients atomic.Int64
 		var flushedReadings atomic.Int64
 
-		errCnt, firstErr := runPool(ctx, derIDs, concurrency, func(id string) error {
-			cli := clients[id]
+		run(func(id string, cli *egotclient.Client) error {
 			n, err := cli.FlushMUP(ctx)
 			if err != nil {
 				return err
@@ -688,16 +691,12 @@ func handleFleetCommand(
 		})
 		resp.FlushedClients = int(flushedClients.Load())
 		resp.FlushedReadings = int(flushedReadings.Load())
-		resp.Errors = errCnt
-		resp.FirstError = firstErr
-		resp.OK = errCnt == 0
 
 	case "settle":
 		settleMap := make(map[string]settleOut, len(derIDs))
 		var settleMu sync.Mutex
 
-		errCnt, firstErr := runPool(ctx, derIDs, concurrency, func(id string) error {
-			cli := clients[id]
+		run(func(id string, cli *egotclient.Client) error {
 			_, bpList, _, err := cli.GetBilling(ctx)
 			if err != nil {
 				return err
@@ -723,9 +722,6 @@ func handleFleetCommand(
 			return nil
 		})
 		resp.Settlement = settleMap
-		resp.Errors = errCnt
-		resp.FirstError = firstErr
-		resp.OK = errCnt == 0
 
 	default:
 		resp.OK = false
