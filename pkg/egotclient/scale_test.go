@@ -82,7 +82,7 @@ func TestScaleMTLSFleet(t *testing.T) {
 	}
 	defer repo.Close()
 
-	reg := registry.NewWithDB(repo.DB())
+	reg := registry.NewWithDB(repo.DB(), repo.ReadDB())
 	if err := reg.Load(); err != nil {
 		t.Fatalf("reg.Load: %v", err)
 	}

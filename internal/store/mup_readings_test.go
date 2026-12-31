@@ -167,7 +167,7 @@ func TestMUPRepeatedPOSTAndPUT(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	r := registry.NewWithDB(s.DB())
+	r := registry.NewWithDB(s.DB(), s.ReadDB())
 	if err := r.Load(); err != nil {
 		t.Fatal(err)
 	}

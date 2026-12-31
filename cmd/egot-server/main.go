@@ -46,7 +46,7 @@ func main() {
 		}
 	}()
 
-	reg := registry.NewWithDB(repo.DB())
+	reg := registry.NewWithDB(repo.DB(), repo.ReadDB())
 	if err := reg.Load(); err != nil {
 		log.Fatalf("load registry: %v", err)
 	}
