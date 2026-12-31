@@ -90,6 +90,11 @@ func main() {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 
+	var rl syscall.Rlimit
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rl); err == nil && rl.Cur < 65536 {
+		log.Printf("Note: open-file soft limit is %d; when running >1,000 concurrent mTLS DER clients, set `ulimit -n 65536` and widen `net.ipv4.ip_local_port_range`.", rl.Cur)
+	}
+
 	go func() {
 		log.Printf("Starting unified egot-server (mTLS) on https://%s (db=%s)", cfg.Addr, cfg.DBPath)
 		if err := srv.ListenAndServeTLS(cfg.CertFile, cfg.KeyFile); err != nil && err != http.ErrServerClosed {

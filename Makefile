@@ -1,4 +1,4 @@
-.PHONY: build-server run-server test test-unit test-integration \
+.PHONY: build-server build-client run-server test test-unit test-integration \
 	uv-sync test-python lint-python fetch-ieee-schemas validate-xsd \
 	ssl-refresh help
 
@@ -9,14 +9,22 @@ EGOT_UI_ADDR ?= 127.0.0.1:8080
 EGOT_DB      ?= data/egot.db
 EGOT_SSL     ?= ./ssl
 
-# ─── Server Build & Run ───────────────────────────────────────────────────────
+# ─── Server & Client Build / Run ──────────────────────────────────────────────
 
 build-server:
 	@echo "Building egot-server..."
 	@mkdir -p $(BIN_DIR)
 	@go build -o $(BIN_DIR)/egot-server ./cmd/egot-server
 
-run-server: build-server
+build-client:
+	@echo "Building egot-client..."
+	@mkdir -p $(BIN_DIR)
+	@go build -o $(BIN_DIR)/egot-client ./cmd/egot-client
+
+run-server: build-server build-client
+	@if [ "$$(ulimit -n)" -lt 65536 ] 2>/dev/null; then \
+		echo "Note: ulimit -n is $$(ulimit -n). For >1,000 distinct mTLS clients, run 'ulimit -n 65536' and widen net.ipv4.ip_local_port_range."; \
+	fi
 	@$(BIN_DIR)/egot-server -addr $(EGOT_ADDR) -ui-addr "$(EGOT_UI_ADDR)" -db $(EGOT_DB) -ssl $(EGOT_SSL)
 
 # ─── Go Tests ─────────────────────────────────────────────────────────────────
@@ -58,11 +66,16 @@ ssl-refresh:
 # ─── Help ─────────────────────────────────────────────────────────────────────
 
 help:
-	@echo "EGoT Unified Server & Workbench Commands:"
+	@echo "EGoT Unified Server, Go DER Client & Workbench Commands:"
 	@echo ""
 	@echo "  make build-server        - Build unified single-binary mTLS server (./bin/egot-server)"
-	@echo "  make run-server          - Build and run egot-server (EGOT_ADDR, EGOT_UI_ADDR, EGOT_DB, EGOT_SSL)"
+	@echo "  make build-client        - Build reusable Go IEEE 2030.5-2023 mTLS DER client (./bin/egot-client)"
+	@echo "  make run-server          - Build server + client and run egot-server (EGOT_ADDR, EGOT_UI_ADDR, EGOT_DB, EGOT_SSL)"
 	@echo "  make ssl-refresh         - Regenerate local CA, server, and default client mTLS certs"
+	@echo ""
+	@echo "Large Fleet Tuning (>1,000 distinct mTLS DER clients):"
+	@echo "  ulimit -n 65536"
+	@echo "  sudo sysctl -w net.ipv4.ip_local_port_range='10240 65535'"
 	@echo ""
 	@echo "Go Tests:"
 	@echo "  make test                - Run all Go tests with race detector"
