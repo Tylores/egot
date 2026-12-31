@@ -48,6 +48,6 @@ func NewClientConfig(cert tls.Certificate, rootCAs *x509.CertPool, sessionCache 
 		Certificates:       []tls.Certificate{cert},
 		RootCAs:            rootCAs,
 		ClientSessionCache: sessionCache,
-		NextProtos:         []string{"h2", "http/1.1"},
+		NextProtos:         []string{"http/1.1"},
 	}
 }

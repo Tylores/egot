@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -26,7 +25,7 @@ import (
 
 var (
 	scaleClientsFlag     = flag.Int("egot.scale-clients", 1000, "Number of distinct mTLS DER clients for TestScaleMTLSFleet (set 10000 for 10k benchmark)")
-	scaleConcurrencyFlag = flag.Int("egot.scale-concurrency", 256, "Bounded HTTP/2 worker pool concurrency for TestScaleMTLSFleet")
+	scaleConcurrencyFlag = flag.Int("egot.scale-concurrency", 256, "Bounded HTTP/1.1 worker pool concurrency for TestScaleMTLSFleet")
 	scaleStepsFlag       = flag.Int("egot.scale-steps", 12, "Number of 5-minute steps (12 = 1 simulated hour with staggered postRate=3600)")
 )
 
@@ -71,20 +70,6 @@ func TestScaleMTLSFleet(t *testing.T) {
 	numSteps := *scaleStepsFlag
 	if numSteps <= 0 {
 		numSteps = 12
-	}
-
-	// Determine whether RLIMIT_NOFILE can hold 2*numClients persistent sockets.
-	// If the OS limit is lower (e.g. default 1024/4096), keep-alives are disabled
-	// so only `concurrency` sockets are open at once while TLS 1.3 session cache
-	// accelerates re-handshakes for all distinct client certificates.
-	disableKeepAlives := false
-	var rl syscall.Rlimit
-	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rl); err == nil {
-		if rl.Cur < uint64(numClients*2+1024) {
-			disableKeepAlives = true
-			t.Logf("RLIMIT_NOFILE=%d < %d; running %d distinct mTLS clients with bounded concurrency=%d + TLS 1.3 session resumption (set `ulimit -n 65536` for persistent sockets).",
-				rl.Cur, numClients*2+1024, numClients, concurrency)
-		}
 	}
 
 	tStart := time.Now()
@@ -153,7 +138,7 @@ func TestScaleMTLSFleet(t *testing.T) {
 	defer ts.Close()
 
 	// Create 1 shared RootCA pool + TLS 1.3 LRU session cache across all N DER clients.
-	sharedTLS := egotclient.NewSharedTLSResourcesFromPool(pool, numClients*2+1024)
+	sharedTLS := egotclient.NewSharedTLSResourcesFromPool(pool, numClients+1024)
 	clients := make([]*egotclient.Client, numClients)
 	var totalHTTPReqs atomic.Int64
 	var totalHTTPErrors atomic.Int64
@@ -161,13 +146,15 @@ func TestScaleMTLSFleet(t *testing.T) {
 	for i := 0; i < numClients; i++ {
 		cCopy := certs[i]
 		cli, err := egotclient.NewClient(egotclient.ClientConfig{
-			DERID:             fmt.Sprintf("der_%05d", i+1),
-			BaseURL:           ts.URL,
-			Cert:              &cCopy,
-			SharedTLS:         sharedTLS,
-			StepSeconds:       300,
-			PostRateSeconds:   3600,
-			DisableKeepAlives: disableKeepAlives,
+			DERID:           fmt.Sprintf("der_%05d", i+1),
+			BaseURL:         ts.URL,
+			Cert:            &cCopy,
+			SharedTLS:       sharedTLS,
+			StepSeconds:     300,
+			PostRateSeconds: 3600,
+			// Race instrumentation slows the in-process SQLite writer enough
+			// to back up a full worker pool during the final flush.
+			Timeout: 2 * time.Minute,
 			OnRequest: func(status int, _ float64) {
 				totalHTTPReqs.Add(1)
 				if status == 0 || status >= 400 {
@@ -180,11 +167,6 @@ func TestScaleMTLSFleet(t *testing.T) {
 		}
 		clients[i] = cli
 	}
-	defer func() {
-		for _, cli := range clients {
-			cli.CloseIdleConnections()
-		}
-	}()
 
 	setupDur := time.Since(tStart)
 	ctx := context.Background()
@@ -204,7 +186,10 @@ func TestScaleMTLSFleet(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for idx := range jobs {
-					if err := fn(idx, clients[idx]); err != nil {
+					cli := clients[idx]
+					err := fn(idx, cli)
+					cli.CloseIdleConnections()
+					if err != nil {
 						firstErrMu.Lock()
 						if firstErr == nil {
 							firstErr = fmt.Errorf("client %d: %w", idx, err)
@@ -226,8 +211,12 @@ func TestScaleMTLSFleet(t *testing.T) {
 		if _, err := cli.DiscoverDCAP(ctx); err != nil {
 			return err
 		}
-		if _, err := cli.RegisterEndDevice(ctx, 3600); err != nil {
+		edevID, err := cli.RegisterEndDevice(ctx, 3600)
+		if err != nil {
 			return err
+		}
+		if want := strconv.FormatUint(uint64(cli.SFDIUint), 10); edevID != want {
+			return fmt.Errorf("/edev Location ID = %q, want SFDI %q", edevID, want)
 		}
 		if _, err := cli.RegisterMUP(ctx, cli.DERID, 3600); err != nil {
 			return err
@@ -284,13 +273,21 @@ func TestScaleMTLSFleet(t *testing.T) {
 		t.Fatalf("CountMUPReadings = %d, want %d", persistedRows, wantRows)
 	}
 
+	var owners int
+	if err := repo.DB().QueryRow("SELECT COUNT(DISTINCT owner_id) FROM mup_readings").Scan(&owners); err != nil {
+		t.Fatalf("count MUP owners: %v", err)
+	}
+	if owners != numClients {
+		t.Fatalf("distinct MUP owners = %d, want %d", owners, numClients)
+	}
+
 	if errs := totalHTTPErrors.Load(); errs != 0 {
 		t.Fatalf("HTTP error count = %d, want 0", errs)
 	}
 
 	peakRSSMB := readPeakRSSMB()
 	avgStepMs := float64(stepsDur.Milliseconds()) / float64(numSteps)
-	t.Logf("SCALE BENCHMARK PASS: clients=%d concurrency=%d steps=%d | setup=%v register=%v steps_total=%v (avg_step=%.1fms) | http_reqs=%d http_errors=%d mup_flushes=%d mup_rows=%d | peak_rss=%.1f MB",
+	t.Logf("SCALE BENCHMARK PASS: clients=%d concurrency=%d steps=%d | setup=%v register=%v steps_total=%v (avg_step=%.1fms) | http_reqs=%d http_errors=%d mup_flushes=%d mup_rows=%d owners=%d | peak_rss=%.1f MB",
 		numClients, concurrency, numSteps,
 		setupDur.Round(time.Millisecond),
 		regDur.Round(time.Millisecond),
@@ -300,6 +297,7 @@ func TestScaleMTLSFleet(t *testing.T) {
 		totalHTTPErrors.Load(),
 		stepFlushPosts.Load(),
 		persistedRows,
+		owners,
 		peakRSSMB,
 	)
 }

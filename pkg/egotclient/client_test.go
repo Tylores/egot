@@ -1,6 +1,7 @@
 package egotclient_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -10,10 +11,14 @@ import (
 	"crypto/x509/pkix"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"math/big"
 	"net"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -111,7 +116,7 @@ func TestMUPBatcherHourlyBufferingAndStagger(t *testing.T) {
 	}
 
 	// 3. Verify pre-settlement forced flush triggers on partial buffer.
-	b.Clear()
+	b.ClearPrefix(sampleCount)
 	if b.ShouldFlush(0, true) {
 		t.Fatal("ShouldFlush should be false when buffer is empty")
 	}
@@ -291,5 +296,215 @@ func TestClientFullLifecycleWithMockDriver(t *testing.T) {
 	}
 	if count == 0 {
 		t.Fatal("expected persisted MUP rows after forced flush")
+	}
+}
+
+func newTestClient(t *testing.T, handler http.HandlerFunc) *egotclient.Client {
+	t.Helper()
+	ca, key, _, pool := mintTestPKI(t)
+	cert := mintClientCert(t, ca, key, 101, "test-der")
+	ts := httptest.NewServer(handler)
+	t.Cleanup(ts.Close)
+	cli, err := egotclient.NewClient(egotclient.ClientConfig{
+		DERID: "test-der", BaseURL: ts.URL, Cert: &cert,
+		SharedTLS: egotclient.NewSharedTLSResourcesFromPool(pool, 8),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cli.CloseIdleConnections)
+	return cli
+}
+
+func TestClientSessionResumptionAndBurstReuse(t *testing.T) {
+	ca, key, server, pool := mintTestPKI(t)
+	type request struct {
+		peer, addr string
+		resumed    bool
+	}
+	observed := make(chan request, 1)
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Proto != "HTTP/1.1" {
+			t.Errorf("unexpected protocol %s", r.Proto)
+		}
+		observed <- request{sep.ComputeLFDI(r.TLS.PeerCertificates[0].Raw), r.RemoteAddr, r.TLS.DidResume}
+		fmt.Fprint(w, "<DeviceCapability/>")
+	}))
+	ts.EnableHTTP2 = true
+	ts.TLS = &tls.Config{
+		MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{server},
+		ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pool,
+		NextProtos: []string{"h2", "http/1.1"},
+	}
+	ts.StartTLS()
+	defer ts.Close()
+	shared := egotclient.NewSharedTLSResourcesFromPool(pool, 8)
+	for i := range 2 {
+		// Even identical application IDs must not share tickets across leaves.
+		cert := mintClientCert(t, ca, key, int64(101+i), "test-der")
+		cli, err := egotclient.NewClient(egotclient.ClientConfig{
+			DERID: "test-der", BaseURL: ts.URL, Cert: &cert, SharedTLS: shared,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var firstAddr string
+		for j := range 3 {
+			if j == 2 {
+				cli.CloseIdleConnections()
+			}
+			if _, err := cli.DiscoverDCAP(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			got := <-observed
+			if got.peer != cli.LFDI || got.resumed != (j == 2) {
+				t.Fatalf("leaf %d, request %d: %+v, want peer %s and resumption only on reconnect", i, j, got, cli.LFDI)
+			}
+			if j == 0 {
+				firstAddr = got.addr
+			} else if j == 1 && got.addr != firstAddr {
+				t.Fatal("connection not reused within burst")
+			}
+		}
+		cli.CloseIdleConnections()
+	}
+}
+
+func TestFlushMUPConcurrent(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var posts atomic.Int32
+	cli := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if posts.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		w.WriteHeader(http.StatusCreated)
+	})
+	cli.Batcher().Add(egotclient.TelemetrySample{Timestamp: 100})
+	done := make(chan int, 2)
+	flush := func() {
+		n, err := cli.FlushMUP(t.Context())
+		if err != nil {
+			t.Errorf("FlushMUP: %v", err)
+		}
+		done <- n
+	}
+	go flush()
+	<-started
+	cli.Batcher().Add(egotclient.TelemetrySample{Timestamp: 400})
+	go flush()
+	close(release)
+	a, b := <-done, <-done
+	if a != 1 || b != 1 || posts.Load() != 2 || cli.Batcher().BufferedCount() != 0 {
+		t.Fatalf("flush counts = %d, %d, posts = %d, queued = %d", a, b, posts.Load(), cli.Batcher().BufferedCount())
+	}
+}
+
+func TestFlushMUPRetry(t *testing.T) {
+	payloads := make(chan []byte, 3)
+	var posts atomic.Int32
+	cli := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		payloads <- body
+		if posts.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	})
+	cli.Batcher().Add(egotclient.TelemetrySample{Timestamp: 100})
+	if n, err := cli.FlushMUP(t.Context()); err == nil || n != 0 {
+		t.Fatalf("failed POST: n=%d, err=%v", n, err)
+	}
+	cli.Batcher().Add(egotclient.TelemetrySample{Timestamp: 400})
+	if n, err := cli.FlushMUP(t.Context()); err != nil || n != 2 || posts.Load() != 3 {
+		t.Fatalf("retry: n=%d, posts=%d, err=%v", n, posts.Load(), err)
+	}
+	first, retry, next := <-payloads, <-payloads, <-payloads
+	if !bytes.Equal(first, retry) || bytes.Equal(first, next) {
+		t.Fatal("retry should repeat the original reading set exactly, then send new samples separately")
+	}
+}
+
+func TestMUPBufferBound(t *testing.T) {
+	b := egotclient.NewMUPBatcher("test", 1, ^uint32(0))
+	for i := range 1024 {
+		if err := b.Add(egotclient.TelemetrySample{Timestamp: int64(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !b.ShouldFlush(0, false) || b.Add(egotclient.TelemetrySample{}) == nil || b.BufferedCount() != 1024 {
+		t.Fatal("full buffer must request a flush and reject overflow")
+	}
+	b.ClearPrefix(1023)
+	list, n := b.BuildMirrorMeterReadingList("test")
+	if n != 1 || *list.MirrorMeterReading[0].MirrorReadingSet[0].TimePeriod.Start != 1023 {
+		t.Fatal("ClearPrefix did not preserve the tail")
+	}
+}
+
+func TestClientResponseBounds(t *testing.T) {
+	var calls atomic.Int32
+	cli := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch calls.Add(1) {
+		case 1:
+			fmt.Fprint(w, "  \n")
+		case 2:
+			fmt.Fprint(w, "<DeviceCapability/>", strings.Repeat(" ", 8<<20))
+		default:
+			fmt.Fprint(w, "<DeviceCapability/>")
+		}
+	})
+	for _, want := range []string{"empty", "exceeds"} {
+		if _, err := cli.DiscoverDCAP(t.Context()); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("expected %q error, got %v", want, err)
+		}
+	}
+	if _, err := cli.DiscoverDCAP(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunControlStepPollErrors(t *testing.T) {
+	for _, path := range []string{"/dr/1/actedc", "/edev/1/frp"} {
+		cli := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == path {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			fmt.Fprint(w, "<List/>")
+		})
+		err := cli.RunControlStep(t.Context(), egotclient.NewMockDriver(1, 300), 0, false)
+		if err == nil || !strings.Contains(err.Error(), path) || cli.Batcher().BufferedCount() != 0 {
+			t.Fatalf("failed poll %s: err=%v, buffered=%d", path, err, cli.Batcher().BufferedCount())
+		}
+	}
+}
+
+func TestExtractControlCommandSkipsInactiveEvents(t *testing.T) {
+	start := sep.TimeType(100)
+	event := &sep.Event{
+		Interval:    &sep.DateTimeInterval{Start: &start, Duration: 300},
+		EventStatus: &sep.EventStatus{CurrentStatus: 2},
+	}
+	random := &sep.RandomizableEvent{Event: event}
+	power := &sep.ActivePower{Value: 5000}
+	frps := &sep.FlowReservationResponseList{FlowReservationResponse: []*sep.FlowReservationResponse{
+		{Event: event, PowerAvailable: power},
+	}}
+	dercs := &sep.DERControlList{DERControl: []*sep.DERControl{
+		{RandomizableEvent: random, DERControlBase: &sep.DERControlBase{OpModTargetW: &sep.ActivePowerControlType{ActivePower: power}}},
+	}}
+	edcs := &sep.EndDeviceControlList{EndDeviceControl: []*sep.EndDeviceControl{{RandomizableEvent: random}}}
+	for _, status := range []uint8{2, 3, 4} {
+		event.EventStatus.CurrentStatus = status
+		for _, epoch := range []int64{0, 100} {
+			cmd := egotclient.ExtractControlCommandForEpoch(frps, dercs, edcs, nil, epoch)
+			if cmd.HasPower || cmd.ShedActive || len(cmd.FlowResponses)+len(cmd.DERControls)+len(cmd.EndDeviceControls) != 0 {
+				t.Fatalf("inactive status %d reached driver: %+v", status, cmd)
+			}
+		}
 	}
 }

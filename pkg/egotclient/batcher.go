@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/Tylores/egot/sep"
@@ -15,14 +16,19 @@ const (
 	// DefaultPostRateSeconds is the default 1-hour MUP batching interval (12 readings/POST).
 	DefaultPostRateSeconds uint32 = 3600
 
-	uomVoltageV       sep.UomType = 29
-	uomActivePowerW   sep.UomType = 38
-	uomReactiveVar    sep.UomType = 63
-	uomRealEnergyWh   sep.UomType = 72
-	uomReactiveVarh   sep.UomType = 73
-	flowDirNotApp     sep.FlowDirectionType = 0
-	flowDirForward    sep.FlowDirectionType = 1  // Load / Absorption
-	flowDirReverse    sep.FlowDirectionType = 19 // Generation / Injection
+	// Bound outage backlogs per DER. At the default cadence this holds
+	// over three days of samples, including any in-flight POST.
+	maxBufferSamples = 1024
+	defaultBatchSize = int(DefaultPostRateSeconds / DefaultStepSeconds)
+
+	uomVoltageV     sep.UomType           = 29
+	uomActivePowerW sep.UomType           = 38
+	uomReactiveVar  sep.UomType           = 63
+	uomRealEnergyWh sep.UomType           = 72
+	uomReactiveVarh sep.UomType           = 73
+	flowDirNotApp   sep.FlowDirectionType = 0
+	flowDirForward  sep.FlowDirectionType = 1  // Load / Absorption
+	flowDirReverse  sep.FlowDirectionType = 19 // Generation / Injection
 )
 
 // MUPBatcher buffers per-step TelemetrySamples locally on a DER client and emits
@@ -39,7 +45,6 @@ type MUPBatcher struct {
 	postRateSec      uint32
 	stepsPerPostRate int
 	staggerOffset    int
-	batchSeq         uint64
 	buffer           []TelemetrySample
 }
 
@@ -66,7 +71,7 @@ func NewMUPBatcher(derID string, stepSec, postRateSec uint32) *MUPBatcher {
 		postRateSec:      postRateSec,
 		stepsPerPostRate: stepsPerPost,
 		staggerOffset:    stagger,
-		buffer:           make([]TelemetrySample, 0, stepsPerPost),
+		buffer:           make([]TelemetrySample, 0, min(stepsPerPost, defaultBatchSize)),
 	}
 }
 
@@ -86,14 +91,19 @@ func (b *MUPBatcher) BufferedCount() int {
 	return len(b.buffer)
 }
 
-// Add appends one TelemetrySample to the client's local buffer.
-func (b *MUPBatcher) Add(sample TelemetrySample) {
+// Add rejects new samples when full so it never evicts an unacknowledged
+// sample. Call FlushMUP before retrying a rejected sample.
+func (b *MUPBatcher) Add(sample TelemetrySample) error {
 	if sample.DurationSec == 0 {
 		sample.DurationSec = b.stepSec
 	}
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.buffer) >= maxBufferSamples {
+		return fmt.Errorf("egotclient: MUP buffer full for %s (%d samples)", b.derID, maxBufferSamples)
+	}
 	b.buffer = append(b.buffer, sample)
-	b.mu.Unlock()
+	return nil
 }
 
 // ShouldFlush reports whether the batcher should transmit its buffered readings
@@ -109,7 +119,7 @@ func (b *MUPBatcher) ShouldFlush(stepIdx int, forceFinal bool) bool {
 	if forceFinal || b.stepsPerPostRate <= 1 {
 		return true
 	}
-	if n >= b.stepsPerPostRate {
+	if n >= min(b.stepsPerPostRate, maxBufferSamples) {
 		return true
 	}
 	// Deterministic modulo stagger across [0, stepsPerPostRate-1] spreads the
@@ -119,19 +129,18 @@ func (b *MUPBatcher) ShouldFlush(stepIdx int, forceFinal bool) bool {
 
 // BuildMirrorMeterReadingList builds an IEEE 2030.5-2023 compliant
 // MirrorMeterReadingList containing <MirrorReadingSet> elements for all buffered
-// samples without clearing the buffer yet. Call Clear() once the HTTP POST succeeds.
+// samples. Call ClearPrefix with the returned count once the HTTP POST succeeds.
 func (b *MUPBatcher) BuildMirrorMeterReadingList(mupID string) (*sep.MirrorMeterReadingList, int) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	return b.buildPrefix(mupID, maxBufferSamples)
+}
 
-	if len(b.buffer) == 0 {
+func (b *MUPBatcher) buildPrefix(mupID string, limit int) (*sep.MirrorMeterReadingList, int) {
+	b.mu.Lock()
+	samples := slices.Clone(b.buffer[:min(limit, len(b.buffer))])
+	b.mu.Unlock()
+	if len(samples) == 0 {
 		return nil, 0
 	}
-
-	b.batchSeq++
-	seq := b.batchSeq
-	samples := make([]TelemetrySample, len(b.buffer))
-	copy(samples, b.buffer)
 
 	type chanKey struct {
 		uom  sep.UomType
@@ -236,7 +245,7 @@ func (b *MUPBatcher) BuildMirrorMeterReadingList(mupID string) (*sep.MirrorMeter
 		}
 
 		mmrMRID := sep.NormalizeMRID(fmt.Sprintf("%s-u%d-d%d", mupID, k.uom, k.dir))
-		rsMRID := sep.NormalizeMRID(fmt.Sprintf("%s-u%d-d%d-rs-%d", mupID, k.uom, k.dir, seq))
+		rsMRID := sep.NormalizeMRID(fmt.Sprintf("%s-u%d-d%d-rs-%d-%d", mupID, k.uom, k.dir, minStart, maxEnd))
 		rsStart := sep.TimeType(minStart)
 
 		fd := k.dir
@@ -285,9 +294,18 @@ func (b *MUPBatcher) BuildMirrorMeterReadingList(mupID string) (*sep.MirrorMeter
 	return list, len(samples)
 }
 
-// Clear empties the local sample buffer after a successful MUP POST.
-func (b *MUPBatcher) Clear() {
+// ClearPrefix removes only the acknowledged samples. Add may have appended
+// more samples while the POST was in flight.
+func (b *MUPBatcher) ClearPrefix(n int) {
+	if n <= 0 {
+		return
+	}
 	b.mu.Lock()
-	b.buffer = b.buffer[:0]
-	b.mu.Unlock()
+	defer b.mu.Unlock()
+	remaining := b.buffer[min(n, len(b.buffer)):]
+	if cap(b.buffer) > 2*max(b.stepsPerPostRate, len(remaining)) {
+		b.buffer = slices.Clone(remaining)
+		return
+	}
+	b.buffer = b.buffer[:copy(b.buffer, remaining)]
 }

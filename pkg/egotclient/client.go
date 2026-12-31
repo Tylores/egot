@@ -31,6 +31,21 @@ type SharedTLSResources struct {
 	SessionCache tls.ClientSessionCache
 }
 
+// crypto/tls keys tickets by server. Resumption also restores the client
+// identity, so each leaf certificate needs its own namespace in the fleet LRU.
+type scopedSessionCache struct {
+	cache  tls.ClientSessionCache
+	prefix string
+}
+
+func (s scopedSessionCache) Get(key string) (*tls.ClientSessionState, bool) {
+	return s.cache.Get(s.prefix + key)
+}
+
+func (s scopedSessionCache) Put(key string, state *tls.ClientSessionState) {
+	s.cache.Put(s.prefix+key, state)
+}
+
 // NewSharedTLSResources loads the CA certificate once and creates a shared LRU
 // TLS 1.3 session cache sized for fleet-scale mTLS handshakes.
 func NewSharedTLSResources(caFile string, cacheCapacity int) (*SharedTLSResources, error) {
@@ -83,6 +98,9 @@ type Client struct {
 	batcher    *MUPBatcher
 	onRequest  func(status int, latencyMs float64)
 
+	flushMu    sync.Mutex
+	retryCount int // preserve a failed POST's exact prefix until acknowledged
+
 	mu          sync.RWMutex
 	endDeviceID string
 	mupID       string
@@ -126,7 +144,11 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		return nil, fmt.Errorf("egotclient: derive SFDI for %s: %w", cfg.DERID, err)
 	}
 
-	tlsCfg := tlsutil.NewClientConfig(cert, cfg.SharedTLS.RootCAs, cfg.SharedTLS.SessionCache)
+	cache := cfg.SharedTLS.SessionCache
+	if cache != nil {
+		cache = scopedSessionCache{cache: cache, prefix: lfdi + "|"}
+	}
+	tlsCfg := tlsutil.NewClientConfig(cert, cfg.SharedTLS.RootCAs, cache)
 
 	timeout := cfg.Timeout
 	if timeout <= 0 {
@@ -139,11 +161,11 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 	}
 	transport := &http.Transport{
 		TLSClientConfig:       tlsCfg,
-		ForceAttemptHTTP2:     true,
+		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
 		DisableKeepAlives:     cfg.DisableKeepAlives,
 		MaxIdleConns:          maxIdle,
 		MaxIdleConnsPerHost:   maxIdle,
-		MaxConnsPerHost:       2,
+		MaxConnsPerHost:       1,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
@@ -222,17 +244,31 @@ func (c *Client) doXML(ctx context.Context, method, path string, reqPayload any,
 	}
 	defer resp.Body.Close()
 
-	body, readErr := io.ReadAll(resp.Body)
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	// Reach EOF for HTTP/1.1 reuse, without accepting truncated XML.
+	extra, drainErr := io.Copy(io.Discard, resp.Body)
 	if c.onRequest != nil {
 		c.onRequest(resp.StatusCode, latencyMs)
 	}
 	if readErr != nil {
 		return resp.StatusCode, resp.Header, readErr
 	}
+	if drainErr != nil {
+		return resp.StatusCode, resp.Header, drainErr
+	}
+	if extra > 0 {
+		return resp.StatusCode, resp.Header, fmt.Errorf("%s %s: HTTP %d response exceeds 8 MiB", method, path, resp.StatusCode)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return resp.StatusCode, resp.Header, fmt.Errorf("%s %s returned HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	if respOut != nil && len(bytes.TrimSpace(body)) > 0 {
+	if respOut != nil {
+		if len(bytes.TrimSpace(body)) == 0 {
+			if resp.StatusCode == http.StatusOK {
+				return resp.StatusCode, resp.Header, fmt.Errorf("%s %s: empty HTTP 200 response", method, path)
+			}
+			return resp.StatusCode, resp.Header, nil
+		}
 		if err := xml.Unmarshal(body, respOut); err != nil {
 			return resp.StatusCode, resp.Header, fmt.Errorf("unmarshal %s %s: %w", method, path, err)
 		}
@@ -441,26 +477,55 @@ func (c *Client) PostMUPReadingSet(ctx context.Context, list *sep.MirrorMeterRea
 // <MirrorReadingSet> whenever the client's staggered postRate boundary is hit
 // (or forceFinal is true).
 func (c *Client) RecordTelemetryAndMaybeFlush(ctx context.Context, stepIdx int, sample TelemetrySample, forceFinal bool) (bool, int, error) {
-	c.batcher.Add(sample)
-	if !c.batcher.ShouldFlush(stepIdx, forceFinal) {
-		return false, 0, nil
+	sent := 0
+	if err := c.batcher.Add(sample); err != nil {
+		// Recover a full buffer after an outage without evicting pending data.
+		n, flushErr := c.FlushMUP(ctx)
+		if flushErr != nil {
+			return false, n, fmt.Errorf("%v: %w", err, flushErr)
+		}
+		sent = n
+		if err := c.batcher.Add(sample); err != nil {
+			return false, sent, err
+		}
 	}
-	n, err := c.FlushMUP(ctx)
-	return n > 0 && err == nil, n, err
+	if c.batcher.ShouldFlush(stepIdx, forceFinal) {
+		n, err := c.FlushMUP(ctx)
+		sent += n
+		if err != nil {
+			return false, sent, err
+		}
+	}
+	return sent > 0, sent, nil
 }
 
 // FlushMUP forces transmission of all buffered telemetry samples as a strict
 // IEEE 2030.5-2023 <MirrorReadingSet> batch (e.g., right before Phase 5 settlement).
 func (c *Client) FlushMUP(ctx context.Context) (int, error) {
-	list, count := c.batcher.BuildMirrorMeterReadingList(c.MUPID())
-	if count == 0 || list == nil {
-		return 0, nil
+	c.flushMu.Lock()
+	defer c.flushMu.Unlock()
+
+	// Stop at the original snapshot, even if Add runs during the POST.
+	total := c.batcher.BufferedCount()
+	sent := 0
+	for sent < total {
+		limit := total - sent
+		if c.retryCount > 0 {
+			limit = min(limit, c.retryCount)
+		}
+		list, count := c.batcher.buildPrefix(c.MUPID(), limit)
+		if count == 0 {
+			break
+		}
+		if err := c.PostMUPReadingSet(ctx, list); err != nil {
+			c.retryCount = count
+			return sent, err
+		}
+		c.retryCount = 0
+		c.batcher.ClearPrefix(count)
+		sent += count
 	}
-	if err := c.PostMUPReadingSet(ctx, list); err != nil {
-		return 0, err
-	}
-	c.batcher.Clear()
-	return count, nil
+	return sent, nil
 }
 
 // GetBilling fetches Phase 5 settlement billing resources for this DER:
@@ -505,8 +570,14 @@ func (c *Client) RunControlStep(ctx context.Context, driver DeviceDriver, stepId
 	if err != nil {
 		return err
 	}
-	actEDC, _ := c.PollDR(ctx)
-	frpList, _ := c.PollFlowReservationResponses(ctx)
+	actEDC, err := c.PollDR(ctx)
+	if err != nil {
+		return err
+	}
+	frpList, err := c.PollFlowReservationResponses(ctx)
+	if err != nil {
+		return err
+	}
 
 	cmd := ExtractControlCommand(frpList, actDERC, actEDC, curves)
 	if err := driver.ApplyControls(ctx, cmd); err != nil {
@@ -558,11 +629,18 @@ func ExtractControlCommandForEpoch(
 		return false, st
 	}
 
+	inactive := func(event *sep.Event) bool {
+		return event != nil && event.EventStatus != nil && event.EventStatus.CurrentStatus >= 2
+	}
+
 	if frps != nil {
-		cmd.FlowResponses = frps.FlowReservationResponse
 		var bestStart int64 = math.MinInt64
 		for _, frp := range frps.FlowReservationResponse {
-			if frp == nil || frp.PowerAvailable == nil {
+			if frp == nil || inactive(frp.Event) {
+				continue
+			}
+			cmd.FlowResponses = append(cmd.FlowResponses, frp)
+			if frp.PowerAvailable == nil {
 				continue
 			}
 			var iv *sep.DateTimeInterval
@@ -582,11 +660,14 @@ func ExtractControlCommandForEpoch(
 		}
 	}
 	if dercs != nil {
-		cmd.DERControls = dercs.DERControl
 		var bestStart int64 = math.MinInt64
 		hasDERCPower := false
 		for _, ctrl := range dercs.DERControl {
-			if ctrl == nil || ctrl.DERControlBase == nil || ctrl.DERControlBase.OpModTargetW == nil || ctrl.DERControlBase.OpModTargetW.ActivePower == nil {
+			if ctrl == nil || (ctrl.RandomizableEvent != nil && inactive(ctrl.Event)) {
+				continue
+			}
+			cmd.DERControls = append(cmd.DERControls, ctrl)
+			if ctrl.DERControlBase == nil || ctrl.DERControlBase.OpModTargetW == nil || ctrl.DERControlBase.OpModTargetW.ActivePower == nil {
 				continue
 			}
 			var iv *sep.DateTimeInterval
@@ -608,18 +689,17 @@ func ExtractControlCommandForEpoch(
 		}
 	}
 	if edcs != nil {
-		cmd.EndDeviceControls = edcs.EndDeviceControl
 		for _, edc := range edcs.EndDeviceControl {
-			if edc == nil {
+			if edc == nil || (edc.RandomizableEvent != nil && inactive(edc.Event)) {
 				continue
 			}
+			cmd.EndDeviceControls = append(cmd.EndDeviceControls, edc)
 			var iv *sep.DateTimeInterval
 			if edc.RandomizableEvent != nil && edc.RandomizableEvent.Event != nil {
 				iv = edc.RandomizableEvent.Event.Interval
 			}
 			if ok, _ := intervalMatches(iv); ok {
 				cmd.ShedActive = true
-				break
 			}
 		}
 	}
