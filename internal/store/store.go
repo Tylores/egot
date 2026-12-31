@@ -7,9 +7,12 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/gob"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,21 +29,24 @@ type Entry struct {
 	Value   any
 }
 
-// Store is a thread-safe key/value and append-only MUP reading store backed by
+// Store is a thread-safe key/value and MUP reading store backed by
 // SQLite (CGO-free via modernc.org/sqlite).
 //
 // File-backed databases use a dedicated single writer connection (MaxOpenConns=1)
 // alongside a concurrent read pool under WAL mode so thousands of concurrent
 // mTLS DER clients never contend on SQLite write locks or trigger SQLITE_BUSY.
 type Store struct {
-	writeDB *sql.DB
-	readDB  *sql.DB
-	path    string
+	lifecycleMu sync.Mutex // serializes Load and Close
+	loaded      bool
+	writeDB     *sql.DB
+	readDB      *sql.DB
+	path        string
 
-	// Buffered write-coalescing pipeline for append-only mup_readings.
+	// Buffered write-coalescing pipeline for mup_readings.
 	mupLifecycleMu sync.RWMutex
 	mupStopped     bool
 	mupCh          chan mupWriteItem
+	mupSenders     sync.WaitGroup
 	mupWG          sync.WaitGroup
 }
 
@@ -58,58 +64,106 @@ func (s *Store) DB() *sql.DB {
 	return s.writeDB
 }
 
-// Load opens the SQLite database, ensures schemas exist, and starts the
-// background write-coalescing flusher for mup_readings.
-func (s *Store) Load() error {
-	isMemory := s.path == ":memory:" || strings.Contains(s.path, ":memory:")
-	writeDSN := s.path
-	readDSN := s.path
+// ReadDB returns the reader pool, or the single connection for in-memory databases.
+func (s *Store) ReadDB() *sql.DB { return s.readDB }
 
-	if !isMemory && !strings.HasPrefix(s.path, "file:") {
-		if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
-			return fmt.Errorf("store: mkdir: %w", err)
+// SQLiteDSNs builds the connection strings shared by the store and standalone
+// registry. An empty reader DSN means reads must use the writer connection.
+func SQLiteDSNs(path string) (string, string, error) {
+	var u *url.URL
+	var err error
+	switch {
+	case path == ":memory:" || strings.HasPrefix(path, ":memory:?"):
+		u, err = url.Parse("file:" + path)
+	case strings.HasPrefix(path, "file:"):
+		u, err = url.Parse(path)
+	default:
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return "", "", err
 		}
-		writeDSN = fmt.Sprintf(
-			"file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-64000)&_pragma=busy_timeout(10000)",
-			s.path,
-		)
-		readDSN = fmt.Sprintf(
-			"file:%s?_pragma=journal_mode(WAL)&_pragma=query_only(ON)&_pragma=cache_size(-64000)&_pragma=busy_timeout(10000)",
-			s.path,
-		)
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			return "", "", err
+		}
+		u = &url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}
 	}
-
-	writeDB, err := sql.Open("sqlite", writeDSN)
 	if err != nil {
-		return fmt.Errorf("store: open writer: %w", err)
+		return "", "", err
 	}
-	// Strictly serialize all SQLite writes through a single connection so
-	// concurrent goroutines queue in Go rather than hitting SQLITE_BUSY.
-	writeDB.SetMaxOpenConns(1)
-	writeDB.SetMaxIdleConns(1)
-	writeDB.SetConnMaxLifetime(0)
-
-	pragmas := []string{
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA cache_size=-64000;",
-		"PRAGMA busy_timeout=10000;",
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "", "", err
 	}
-	for _, p := range pragmas {
-		if _, err := writeDB.Exec(p); err != nil {
-			writeDB.Close()
-			return fmt.Errorf("store: pragma %s: %w", p, err)
+	memory := u.Opaque == ":memory:" || u.Path == ":memory:" || q.Get("mode") == "memory"
+	// Retain caller pragmas except those managed by the connection pools.
+	synchronous := "synchronous(NORMAL)"
+	writerCache := "cache_size(-64000)"
+	pragmas := q["_pragma"]
+	q.Del("_pragma")
+	for _, pragma := range pragmas {
+		name, _, _ := strings.Cut(strings.ToLower(pragma), "(")
+		name, _, _ = strings.Cut(name, "=")
+		switch strings.TrimSpace(name) {
+		case "cache_size":
+			writerCache = pragma
+		case "synchronous":
+			synchronous = pragma
+		case "journal_mode", "busy_timeout", "query_only":
+			// These settings are fixed by the store.
+		default:
+			q.Add("_pragma", pragma)
 		}
 	}
+	q.Add("_pragma", "busy_timeout(10000)")
+	q.Del("_txlock")
+	reader := ""
+	if !memory {
+		readQ := url.Values{}
+		for k, values := range q {
+			readQ[k] = append([]string(nil), values...)
+		}
+		readQ.Add("_pragma", "query_only(ON)")
+		readQ.Add("_pragma", "cache_size(-8000)")
+		u.RawQuery = readQ.Encode()
+		reader = u.String()
+		q.Add("_pragma", "journal_mode(WAL)")
+	}
+	q.Add("_pragma", synchronous)
+	q.Add("_pragma", writerCache)
+	q.Set("_txlock", "immediate")
+	u.RawQuery = q.Encode()
+	return u.String(), reader, nil
+}
 
+func initSchema(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Rebuild the previous AUTOINCREMENT table once. Replaying in ID order
+	// retains the most recent value for each interval before enforcing uniqueness.
+	var legacy bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
+		AND name='mup_readings' AND instr(upper(sql),'AUTOINCREMENT')>0)`).Scan(&legacy); err != nil {
+		return err
+	}
+	if legacy {
+		if _, err := tx.Exec(`ALTER TABLE mup_readings RENAME TO mup_readings_legacy;
+			DROP INDEX IF EXISTS idx_mup_readings_owner;
+			DROP INDEX IF EXISTS idx_mup_readings_unique;`); err != nil {
+			return err
+		}
+	}
 	schema := `CREATE TABLE IF NOT EXISTS kv (
 		key TEXT PRIMARY KEY,
 		val BLOB,
 		owner_id TEXT
 	);
-	CREATE INDEX IF NOT EXISTS idx_owner ON kv(owner_id);
+	CREATE INDEX IF NOT EXISTS idx_owner_key ON kv(owner_id, key);
+	DROP INDEX IF EXISTS idx_owner;
 	CREATE TABLE IF NOT EXISTS mup_readings (
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		id INTEGER PRIMARY KEY,
 		owner_id TEXT NOT NULL,
 		mup_id TEXT NOT NULL,
 		mmr_mrid TEXT NOT NULL,
@@ -124,61 +178,90 @@ func (s *Store) Load() error {
 		description TEXT NOT NULL DEFAULT '',
 		has_reading_type INTEGER NOT NULL DEFAULT 0
 	);
-	CREATE INDEX IF NOT EXISTS idx_mup_readings_mup_start ON mup_readings(mup_id, start_time);
+	DROP INDEX IF EXISTS idx_mup_readings_mup_start;
+	CREATE UNIQUE INDEX IF NOT EXISTS idx_mup_readings_unique ON mup_readings
+		(owner_id, mup_id, mmr_mrid, start_time, duration, uom, flow_direction);
 	CREATE INDEX IF NOT EXISTS idx_mup_readings_owner ON mup_readings(owner_id, mup_id, start_time);`
 
-	if _, err := writeDB.Exec(schema); err != nil {
-		writeDB.Close()
+	if _, err := tx.Exec(schema); err != nil {
+		return err
+	}
+	if legacy {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO mup_readings SELECT * FROM mup_readings_legacy ORDER BY id;
+			DROP TABLE mup_readings_legacy;`); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// Load opens SQLite and starts one MUP writer per store.
+func (s *Store) Load() error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.loaded {
+		return nil
+	}
+	writeDSN, readDSN, err := SQLiteDSNs(s.path)
+	if err != nil {
+		return fmt.Errorf("store: SQLite DSN: %w", err)
+	}
+	writer, err := sql.Open("sqlite", writeDSN)
+	if err != nil {
+		return err
+	}
+	writer.SetMaxOpenConns(1)
+	writer.SetMaxIdleConns(1)
+	if err := initSchema(writer); err != nil {
+		writer.Close()
 		return fmt.Errorf("store: schema: %w", err)
 	}
-
-	readDB := writeDB
-	if !isMemory {
-		rdb, err := sql.Open("sqlite", readDSN)
+	reader := writer
+	if readDSN != "" {
+		reader, err = sql.Open("sqlite", readDSN)
 		if err != nil {
-			writeDB.Close()
-			return fmt.Errorf("store: open reader: %w", err)
+			writer.Close()
+			return err
 		}
-		rdb.SetMaxOpenConns(25)
-		rdb.SetMaxIdleConns(8)
-		rdb.SetConnMaxLifetime(time.Hour)
-		if _, err := rdb.Exec("PRAGMA busy_timeout=10000;"); err != nil {
-			rdb.Close()
-			writeDB.Close()
-			return fmt.Errorf("store: reader pragma: %w", err)
+		reader.SetMaxOpenConns(25)
+		reader.SetMaxIdleConns(8)
+		reader.SetConnMaxLifetime(time.Hour)
+		if err := reader.Ping(); err != nil {
+			reader.Close()
+			writer.Close()
+			return fmt.Errorf("store: reader: %w", err)
 		}
-		readDB = rdb
 	}
-
-	s.writeDB = writeDB
-	s.readDB = readDB
+	s.writeDB, s.readDB = writer, reader
 	s.startMUPWriter()
+	s.loaded = true
 	return nil
 }
 
-// Close flushes pending batched MUP readings, stops the background writer,
-// and closes the underlying SQLite connections.
+// Close drains accepted writes before checkpointing and closing SQLite.
 func (s *Store) Close() error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if !s.loaded {
+		return nil
+	}
 	s.stopMUPWriter()
-
-	var firstErr error
-	if s.readDB != nil && s.readDB != s.writeDB {
-		if err := s.readDB.Close(); err != nil && firstErr == nil {
-			firstErr = err
+	s.loaded = false
+	var err error
+	if s.readDB != s.writeDB {
+		err = s.readDB.Close()
+		var busy, frames, checkpointed int
+		checkpointErr := s.writeDB.QueryRow("PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &checkpointed)
+		if busy != 0 {
+			checkpointErr = fmt.Errorf("store: WAL checkpoint busy (%d of %d frames)", checkpointed, frames)
 		}
+		err = errors.Join(err, checkpointErr)
 	}
-	if s.writeDB != nil {
-		if err := s.writeDB.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
+	return errors.Join(err, s.writeDB.Close())
 }
 
-// Save flushes any buffered MUP readings so all state is durable on disk.
-func (s *Store) Save() error {
-	return s.FlushMUPReadings()
-}
+// Save waits for previously queued writes.
+func (s *Store) Save() error { return s.FlushMUPReadings(context.Background()) }
 
 // HasKey reports whether key exists in the kv table without decoding its blob.
 func (s *Store) HasKey(key string) bool {
@@ -379,19 +462,7 @@ func (s *Store) Delete(key string) {
 // preserving sibling tables on the shared SQLite database (such as
 // authorized_devices).
 func (s *Store) Clear() error {
-	if s.writeDB == nil {
-		return fmt.Errorf("store: database not loaded")
-	}
-	if err := s.FlushMUPReadings(); err != nil {
-		return fmt.Errorf("store: flush mup_readings before clear: %w", err)
-	}
-	if _, err := s.writeDB.Exec("DELETE FROM kv"); err != nil {
-		return fmt.Errorf("store: clear kv: %w", err)
-	}
-	if _, err := s.writeDB.Exec("DELETE FROM mup_readings"); err != nil {
-		return fmt.Errorf("store: clear mup_readings: %w", err)
-	}
-	return nil
+	return s.enqueueMUP(context.Background(), mupWriteItem{op: mupClear})
 }
 
 // Keys returns all keys currently in the store.

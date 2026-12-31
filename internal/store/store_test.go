@@ -2,11 +2,15 @@ package store_test
 
 import (
 	"encoding/gob"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Tylores/egot/internal/store"
 )
@@ -26,6 +30,7 @@ func TestGetSetDelete(t *testing.T) {
 	if err := s.Load(); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
+	defer s.Close()
 
 	if _, ok := s.Get("missing"); ok {
 		t.Fatal("expected missing key to not be found")
@@ -54,6 +59,7 @@ func TestKeys(t *testing.T) {
 	if err := s.Load(); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
+	defer s.Close()
 	s.Set("b", 1)
 	s.Set("a", 2)
 	s.Set("c", 3)
@@ -77,6 +83,7 @@ func TestSaveLoad(t *testing.T) {
 	if err := s1.Load(); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
+	defer s1.Close()
 	s1.Set("x", item{Name: "hello", Value: 7})
 	s1.Set("y", item{Name: "world", Value: 99})
 
@@ -84,10 +91,14 @@ func TestSaveLoad(t *testing.T) {
 		t.Fatalf("Save: %v", err)
 	}
 
+	if err := s1.Close(); err != nil {
+		t.Fatal(err)
+	}
 	s2 := store.New(path)
 	if err := s2.Load(); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
+	defer s2.Close()
 
 	v, ok := s2.Get("x")
 	if !ok {
@@ -113,6 +124,7 @@ func TestLoadMissingFile(t *testing.T) {
 	if err := s.Load(); err != nil {
 		t.Fatalf("Load on missing file should return nil, got: %v", err)
 	}
+	defer s.Close()
 }
 
 func TestSaveCreatesParentDirs(t *testing.T) {
@@ -121,6 +133,7 @@ func TestSaveCreatesParentDirs(t *testing.T) {
 	if err := s.Load(); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
+	defer s.Close()
 	s.Set("k", item{Name: "v"})
 	if err := s.Save(); err != nil {
 		t.Fatalf("Save with missing parent dirs: %v", err)
@@ -137,6 +150,7 @@ func TestAtomicSave(t *testing.T) {
 	if err := s.Load(); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
+	defer s.Close()
 	s.Set("k", 1)
 	if err := s.Save(); err != nil {
 		t.Fatalf("Save: %v", err)
@@ -151,6 +165,7 @@ func TestConcurrentAccess(t *testing.T) {
 	if err := s.Load(); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
+	defer s.Close()
 
 	var wg sync.WaitGroup
 	for i := 0; i < 100; i++ {
@@ -164,7 +179,6 @@ func TestConcurrentAccess(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	_ = s.Close()
 }
 
 type unregisteredType struct {
@@ -186,6 +200,7 @@ func TestSetAndSetWithOwnerErrorPropagation(t *testing.T) {
 	if err := s.Load(); err != nil {
 		t.Fatalf("Load: %v", err)
 	}
+	defer s.Close()
 	if err := s.Set("bad", unregisteredType{Secret: "nope"}); err == nil {
 		t.Fatal("expected gob encode error for unregistered type from Set")
 	}
@@ -236,3 +251,77 @@ func TestGetByPrefixAndAllEntries(t *testing.T) {
 	}
 }
 
+func TestStoreDSNs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a?#% b.db")
+	uri := url.URL{Scheme: "file", Path: path, RawQuery: "_pragma=foreign_keys(ON)&_pragma=journal_mode(WAL)&mode=rwc"}
+	for _, name := range []string{path, uri.String(), ":memory:", "file::memory:?cache=shared", "file:registry?mode=memory&cache=shared"} {
+		t.Run(name, func(t *testing.T) {
+			s := store.New(name)
+			if err := s.Load(); err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if err := s.Set("example", 1); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := s.Get("example"); !ok {
+				t.Fatal("failed to read back key")
+			}
+			if strings.Contains(name, "memory") {
+				if s.DB() != s.ReadDB() || s.DB().Stats().MaxOpenConnections != 1 {
+					t.Fatal("memory database must share one connection")
+				}
+				return
+			}
+			if _, err := os.Stat(path); err != nil {
+				t.Fatal(err)
+			}
+			for pragma, want := range map[string]int{"cache_size": -8000, "query_only": 1, "busy_timeout": 10000} {
+				var got int
+				if err := s.ReadDB().QueryRow("PRAGMA " + pragma).Scan(&got); err != nil || got != want {
+					t.Fatalf("%s=%d, want %d: %v", pragma, got, want, err)
+				}
+			}
+			if name == uri.String() {
+				var enabled int
+				if err := s.ReadDB().QueryRow("PRAGMA foreign_keys").Scan(&enabled); err != nil || enabled != 1 {
+					t.Fatalf("foreign_keys=%d: %v", enabled, err)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadCloseNoGoroutineLeaks(t *testing.T) {
+	// Only count the store and database/sql workers, excluding the test runner.
+	workers := func() int {
+		buf := make([]byte, 1<<20)
+		stacks := string(buf[:runtime.Stack(buf, true)])
+		return strings.Count(stacks, "store.(*Store).mupWriterLoop(") + strings.Count(stacks, "database/sql.(*DB).connectionOpener(")
+	}
+	before := workers()
+	s := store.New(filepath.Join(t.TempDir(), "lifecycle.db"))
+	defer s.Close()
+	for range 3 {
+		if err := s.Load(); err != nil {
+			t.Fatal(err)
+		}
+		writer, reader := s.DB(), s.ReadDB()
+		if err := s.Load(); err != nil {
+			t.Fatal(err)
+		}
+		if writer != s.DB() || reader != s.ReadDB() {
+			t.Fatal("Load replaced live handles")
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for workers() > before && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if n := workers() - before; n > 0 {
+		t.Fatalf("%d leaked database goroutines", n)
+	}
+}

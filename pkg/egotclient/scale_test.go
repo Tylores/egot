@@ -51,7 +51,7 @@ func readPeakRSSMB() float64 {
 // TestScaleMTLSFleet exercises 1,000+ (configurable up to 10,000 via
 // -egot.scale-clients=10000 or EGOT_SCALE_CLIENTS=10000) distinct per-DER mTLS
 // client certificates against an in-process egot-server backed by WAL SQLite +
-// append-only batched mup_readings, verifying 0 HTTP errors and reporting peak
+// batched mup_readings, verifying 0 HTTP errors and reporting peak
 // RSS and per-step wall time.
 func TestScaleMTLSFleet(t *testing.T) {
 	numClients := *scaleClientsFlag
@@ -260,7 +260,7 @@ func TestScaleMTLSFleet(t *testing.T) {
 		}
 	}
 
-	if err := repo.FlushMUPReadings(); err != nil {
+	if err := repo.FlushMUPReadings(t.Context()); err != nil {
 		t.Fatalf("FlushMUPReadings: %v", err)
 	}
 	persistedRows, err := repo.CountMUPReadings()

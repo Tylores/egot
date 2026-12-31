@@ -205,7 +205,7 @@ func (h *Handler) POSTMirrorUsagePointList(w http.ResponseWriter, req *http.Requ
 		mup.UsagePointBase.RoleFlags = &rf
 	}
 
-	// Offload any inline readings into append-only mup_readings and keep only
+	// Offload any inline readings into mup_readings and keep only
 	// the lightweight MirrorUsagePoint header in kv.
 	inlineReadings := mup.MirrorMeterReading
 	mup.MirrorMeterReading = nil
@@ -217,7 +217,7 @@ func (h *Handler) POSTMirrorUsagePointList(w http.ResponseWriter, req *http.Requ
 	}
 	if len(inlineReadings) > 0 {
 		rows := store.ExtractMUPReadingRows(owner, id, inlineReadings)
-		if err := h.repo.AppendMUPReadings(rows); err != nil {
+		if err := h.repo.AppendMUPReadings(req.Context(), rows); err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
@@ -354,7 +354,7 @@ func (h *Handler) PUTMirrorUsagePoint(w http.ResponseWriter, req *http.Request) 
 	}
 	if len(inlineReadings) > 0 {
 		rows := store.ExtractMUPReadingRows(owner, id, inlineReadings)
-		if err := h.repo.AppendMUPReadings(rows); err != nil {
+		if err := h.repo.AppendMUPReadings(req.Context(), rows); err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
@@ -365,7 +365,7 @@ func (h *Handler) PUTMirrorUsagePoint(w http.ResponseWriter, req *http.Request) 
 }
 
 // POSTMirrorUsagePoint appends MirrorMeterReading(s) to the MirrorUsagePoint at /mup/{id1}
-// via the append-only batched mup_readings table. Accepts MirrorMeterReading,
+// via the batched mup_readings table. Accepts MirrorMeterReading,
 // MirrorMeterReadingList, or MirrorUsagePoint XML payloads per IEEE 2030.5 §10.11.
 func (h *Handler) POSTMirrorUsagePoint(w http.ResponseWriter, req *http.Request) {
 	h.appendMeterReadings(w, req)
@@ -523,7 +523,7 @@ func (h *Handler) appendMeterReadings(w http.ResponseWriter, req *http.Request) 
 	}
 
 	rows := store.ExtractMUPReadingRows(owner, id, incoming)
-	if err := h.repo.AppendMUPReadings(rows); err != nil {
+	if err := h.repo.AppendMUPReadings(req.Context(), rows); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
@@ -557,9 +557,16 @@ func (h *Handler) DELETEMirrorUsagePoint(w http.ResponseWriter, req *http.Reques
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
-	rows, _ := h.repo.GetMUPReadings(owner, id)
+	rows, err := h.repo.GetMUPReadings(owner, id)
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	if err := h.repo.DeleteMUPReadings(owner, id); err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
 	h.repo.Delete(key)
-	_ = h.repo.DeleteMUPReadings(owner, id)
 
 	w.Header().Set("Content-Type", sep.ContentType)
 	w.WriteHeader(http.StatusOK)

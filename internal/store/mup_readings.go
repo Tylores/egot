@@ -1,10 +1,10 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
-	"log"
-	"sync/atomic"
+	"slices"
 	"time"
 
 	"github.com/Tylores/egot/sep"
@@ -21,7 +21,7 @@ const (
 )
 
 // MUPReadingRow represents a single flattened IEEE 2030.5 reading stored in the
-// append-only mup_readings table.
+// mup_readings table.
 type MUPReadingRow struct {
 	OwnerID        string
 	MUPID          string
@@ -38,20 +38,29 @@ type MUPReadingRow struct {
 	HasReadingType bool
 }
 
-type mupWriteItem struct {
-	rows  []MUPReadingRow
-	flush chan error
-}
+type mupOperation int
 
-var fallbackMMRSeq atomic.Uint64
+const (
+	mupAppend mupOperation = iota
+	mupFlush
+	mupClear
+	mupDelete
+)
+
+type mupWriteItem struct {
+	op             mupOperation
+	ownerID, mupID string
+	rows           []MUPReadingRow
+	done           chan error
+	err            error // first row failure across all chunks of this request
+}
 
 func (s *Store) startMUPWriter() {
 	s.mupLifecycleMu.Lock()
+	defer s.mupLifecycleMu.Unlock()
 	s.mupStopped = false
 	s.mupCh = make(chan mupWriteItem, mupChannelBuffer)
 	s.mupWG.Add(1)
-	s.mupLifecycleMu.Unlock()
-
 	go s.mupWriterLoop()
 }
 
@@ -59,160 +68,212 @@ func (s *Store) stopMUPWriter() {
 	s.mupLifecycleMu.Lock()
 	if s.mupStopped || s.mupCh == nil {
 		s.mupLifecycleMu.Unlock()
+		s.mupWG.Wait()
 		return
 	}
 	s.mupStopped = true
-	close(s.mupCh)
 	s.mupLifecycleMu.Unlock()
 
+	// No new senders can enter. Let accepted sends finish or cancel before
+	// closing the channel, then wait for the last transaction.
+	s.mupSenders.Wait()
+	close(s.mupCh)
 	s.mupWG.Wait()
+}
+
+func (s *Store) enqueueMUP(ctx context.Context, item mupWriteItem) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	item.done = make(chan error, 1)
+	s.mupLifecycleMu.RLock()
+	if s.mupStopped || s.mupCh == nil {
+		defer s.mupLifecycleMu.RUnlock()
+		if item.op == mupFlush && s.mupStopped {
+			s.mupWG.Wait()
+			return nil
+		}
+		return fmt.Errorf("store: mup writer is not running")
+	}
+	s.mupSenders.Add(1)
+	s.mupLifecycleMu.RUnlock()
+	select {
+	case s.mupCh <- item:
+		s.mupSenders.Done()
+	case <-ctx.Done():
+		s.mupSenders.Done()
+		return ctx.Err()
+	}
+	// Once accepted the writer owns the rows. A canceled client can leave
+	// without blocking the writer or aborting other requests in its batch.
+	select {
+	case err := <-item.done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *Store) mupWriterLoop() {
 	defer s.mupWG.Done()
-
 	ticker := time.NewTicker(mupFlushInterval)
 	defer ticker.Stop()
-
+	// Each request may span several transactions. Track its last row in this
+	// batch and only acknowledge it when its final chunk has committed.
+	type chunk struct {
+		item *mupWriteItem
+		end  int
+	}
+	var chunks []chunk
 	pending := make([]MUPReadingRow, 0, mupBatchMaxRows)
-
 	flush := func() error {
 		if len(pending) == 0 {
 			return nil
 		}
-		err := s.insertMUPBatch(pending)
-		pending = pending[:0]
-		if err != nil {
-			log.Printf("store: mup_readings batch insert failed: %v", err)
+		batchErr := s.insertMUPBatch(pending)
+		var firstErr error
+		start := 0
+		for _, c := range chunks {
+			if batchErr != nil {
+				// Rollback released the transaction. Isolate failures by row.
+				err := s.retryMUPRows(pending[start:c.end])
+				if c.item.err == nil {
+					c.item.err = err
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
+			}
+			if len(c.item.rows) == 0 {
+				c.item.done <- c.item.err
+			}
+			start = c.end
 		}
-		return err
+		clear(chunks)
+		chunks = chunks[:0]
+		clear(pending)
+		pending = pending[:0]
+		return firstErr
 	}
-
 	for {
 		select {
 		case item, ok := <-s.mupCh:
 			if !ok {
-				_ = flush()
+				flush()
 				return
 			}
-			if len(item.rows) > 0 {
-				pending = append(pending, item.rows...)
-				if len(pending) >= mupBatchMaxRows {
-					_ = flush()
+			if item.op != mupAppend {
+				err := flush()
+				if item.op == mupClear || item.op == mupDelete {
+					err = s.deleteReadings(item)
+				}
+				item.done <- err
+				continue
+			}
+			for len(item.rows) > 0 {
+				n := min(len(item.rows), mupBatchMaxRows-len(pending))
+				pending = append(pending, item.rows[:n]...)
+				item.rows = item.rows[n:]
+				chunks = append(chunks, chunk{&item, len(pending)})
+				if len(pending) == mupBatchMaxRows {
+					flush()
 				}
 			}
-			if item.flush != nil {
-				item.flush <- flush()
-			}
 		case <-ticker.C:
-			if len(pending) > 0 {
-				_ = flush()
-			}
+			flush()
 		}
 	}
+}
+
+const upsertReading = `INSERT INTO mup_readings
+	(owner_id, mup_id, mmr_mrid, reading_set_mrid, start_time, duration, value,
+	 uom, flow_direction, multiplier, local_id, description, has_reading_type)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	ON CONFLICT(owner_id, mup_id, mmr_mrid, start_time, duration, uom, flow_direction)
+	DO UPDATE SET value = excluded.value, reading_set_mrid = excluded.reading_set_mrid,
+		multiplier = excluded.multiplier, local_id = excluded.local_id,
+		description = excluded.description, has_reading_type = excluded.has_reading_type`
+
+func (r MUPReadingRow) args() []any {
+	return []any{r.OwnerID, r.MUPID, r.MMRMID, r.ReadingSetMRID, r.StartTime, r.Duration, r.Value,
+		r.Uom, r.FlowDirection, r.Multiplier, r.LocalID, r.Description, r.HasReadingType}
 }
 
 func (s *Store) insertMUPBatch(rows []MUPReadingRow) error {
-	if s.writeDB == nil {
-		return fmt.Errorf("store: database not loaded")
-	}
 	tx, err := s.writeDB.Begin()
 	if err != nil {
-		return fmt.Errorf("begin mup batch tx: %w", err)
+		return err
 	}
-
-	stmt, err := tx.Prepare(`INSERT INTO mup_readings
-		(owner_id, mup_id, mmr_mrid, reading_set_mrid, start_time, duration, value, uom, flow_direction, multiplier, local_id, description, has_reading_type)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(upsertReading)
 	if err != nil {
-		_ = tx.Rollback()
-		return fmt.Errorf("prepare mup batch insert: %w", err)
+		return err
 	}
 	defer stmt.Close()
-
-	for _, r := range rows {
-		hasRT := 0
-		if r.HasReadingType {
-			hasRT = 1
-		}
-		if _, err := stmt.Exec(
-			r.OwnerID,
-			r.MUPID,
-			r.MMRMID,
-			r.ReadingSetMRID,
-			r.StartTime,
-			r.Duration,
-			r.Value,
-			r.Uom,
-			r.FlowDirection,
-			r.Multiplier,
-			r.LocalID,
-			r.Description,
-			hasRT,
-		); err != nil {
-			_ = tx.Rollback()
-			return fmt.Errorf("exec mup batch insert: %w", err)
+	for _, row := range rows {
+		if _, err := stmt.Exec(row.args()...); err != nil {
+			return err
 		}
 	}
-
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit mup batch tx: %w", err)
-	}
-	return nil
+	return tx.Commit()
 }
 
-// AppendMUPReadings enqueues rows onto the write-coalescing pipeline for
-// batched WAL insertion into mup_readings.
-func (s *Store) AppendMUPReadings(rows []MUPReadingRow) error {
+func (s *Store) retryMUPRows(rows []MUPReadingRow) error {
+	var firstErr error
+	for _, row := range rows {
+		_, err := s.writeDB.Exec(upsertReading, row.args()...)
+		if err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("store: write MUP reading: %w", err)
+		}
+	}
+	return firstErr
+}
+
+func (s *Store) deleteReadings(item mupWriteItem) error {
+	tx, err := s.writeDB.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if item.op == mupClear {
+		if _, err = tx.Exec("DELETE FROM kv"); err != nil {
+			return err
+		}
+		_, err = tx.Exec("DELETE FROM mup_readings")
+	} else {
+		_, err = tx.Exec("DELETE FROM mup_readings WHERE owner_id = ? AND mup_id = ?", item.ownerID, item.mupID)
+	}
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// AppendMUPReadings waits for the shared batch commit or context cancellation.
+func (s *Store) AppendMUPReadings(ctx context.Context, rows []MUPReadingRow) error {
 	if len(rows) == 0 {
 		return nil
 	}
-	copied := make([]MUPReadingRow, len(rows))
-	copy(copied, rows)
-
-	s.mupLifecycleMu.RLock()
-	if s.mupStopped || s.mupCh == nil {
-		s.mupLifecycleMu.RUnlock()
-		return fmt.Errorf("store: mup writer is not running")
-	}
-	s.mupCh <- mupWriteItem{rows: copied}
-	s.mupLifecycleMu.RUnlock()
-	return nil
+	return s.enqueueMUP(ctx, mupWriteItem{rows: slices.Clone(rows)})
 }
 
-// FlushMUPReadings blocks until all previously enqueued MUP reading rows have
-// been committed to SQLite.
-func (s *Store) FlushMUPReadings() error {
-	s.mupLifecycleMu.RLock()
-	if s.mupStopped || s.mupCh == nil {
-		s.mupLifecycleMu.RUnlock()
-		return nil
-	}
-	done := make(chan error, 1)
-	s.mupCh <- mupWriteItem{flush: done}
-	s.mupLifecycleMu.RUnlock()
-	return <-done
+// FlushMUPReadings waits for queued writes, including the final shutdown drain.
+func (s *Store) FlushMUPReadings(ctx context.Context) error {
+	return s.enqueueMUP(ctx, mupWriteItem{op: mupFlush})
 }
 
-// DeleteMUPReadings removes all rows for a given (ownerID, mupID) pair.
+// DeleteMUPReadings removes the owner's readings in queue order.
 func (s *Store) DeleteMUPReadings(ownerID, mupID string) error {
-	if s.writeDB == nil {
-		return fmt.Errorf("store: database not loaded")
-	}
-	if err := s.FlushMUPReadings(); err != nil {
-		return err
-	}
-	_, err := s.writeDB.Exec("DELETE FROM mup_readings WHERE owner_id = ? AND mup_id = ?", ownerID, mupID)
-	return err
+	return s.enqueueMUP(context.Background(), mupWriteItem{op: mupDelete, ownerID: ownerID, mupID: mupID})
 }
 
-// GetMUPReadings returns all append-only readings for (ownerID, mupID) ordered
+// GetMUPReadings returns all readings for (ownerID, mupID) ordered
 // chronologically by start_time and insertion order.
 func (s *Store) GetMUPReadings(ownerID, mupID string) ([]MUPReadingRow, error) {
 	if s.readDB == nil {
 		return nil, fmt.Errorf("store: database not loaded")
 	}
-	if err := s.FlushMUPReadings(); err != nil {
+	if err := s.FlushMUPReadings(context.Background()); err != nil {
 		return nil, err
 	}
 	rows, err := s.readDB.Query(`SELECT owner_id, mup_id, mmr_mrid, reading_set_mrid,
@@ -232,7 +293,7 @@ func (s *Store) GetMUPReadingsByOwner(ownerID string) (map[string][]MUPReadingRo
 	if s.readDB == nil {
 		return nil, fmt.Errorf("store: database not loaded")
 	}
-	if err := s.FlushMUPReadings(); err != nil {
+	if err := s.FlushMUPReadings(context.Background()); err != nil {
 		return nil, err
 	}
 	rows, err := s.readDB.Query(`SELECT owner_id, mup_id, mmr_mrid, reading_set_mrid,
@@ -262,7 +323,7 @@ func (s *Store) GetAllMUPReadingsByOwner() (map[string]map[string][]MUPReadingRo
 	if s.readDB == nil {
 		return nil, fmt.Errorf("store: database not loaded")
 	}
-	if err := s.FlushMUPReadings(); err != nil {
+	if err := s.FlushMUPReadings(context.Background()); err != nil {
 		return nil, err
 	}
 	rows, err := s.readDB.Query(`SELECT owner_id, mup_id, mmr_mrid, reading_set_mrid,
@@ -293,7 +354,7 @@ func (s *Store) CountMUPReadings() (int64, error) {
 	if s.readDB == nil {
 		return 0, fmt.Errorf("store: database not loaded")
 	}
-	if err := s.FlushMUPReadings(); err != nil {
+	if err := s.FlushMUPReadings(context.Background()); err != nil {
 		return 0, err
 	}
 	var count int64
@@ -332,10 +393,10 @@ func scanMUPReadingRows(rows *sql.Rows) ([]MUPReadingRow, error) {
 }
 
 // ExtractMUPReadingRows flattens incoming IEEE 2030.5 MirrorMeterReading payloads
-// (both single Reading and batched MirrorReadingSet) into append-only SQLite rows.
+// (both single Reading and batched MirrorReadingSet) into SQLite rows.
 func ExtractMUPReadingRows(ownerID, mupID string, incoming []*sep.MirrorMeterReading) []MUPReadingRow {
 	var out []MUPReadingRow
-	for i, mmr := range incoming {
+	for _, mmr := range incoming {
 		if mmr == nil {
 			continue
 		}
@@ -346,12 +407,6 @@ func ExtractMUPReadingRows(ownerID, mupID string, incoming []*sep.MirrorMeterRea
 			}
 			desc = mmr.MeterReadingBase.IdentifiedObject.Description
 		}
-		if rawMRID == "" {
-			seq := fallbackMMRSeq.Add(1)
-			rawMRID = fmt.Sprintf("%s-mr-%d-%d", mupID, seq, i+1)
-		}
-		mmrMRID := sep.NormalizeMRID(rawMRID)
-
 		var uom uint8
 		var flowDir uint8
 		var mult int8
@@ -368,6 +423,11 @@ func ExtractMUPReadingRows(ownerID, mupID string, incoming []*sep.MirrorMeterRea
 				mult = int8(*mmr.ReadingType.PowerOfTenMultiplier)
 			}
 		}
+
+		if rawMRID == "" {
+			rawMRID = fmt.Sprintf("%s-mr-%d-%d-%d", mupID, uom, flowDir, mult)
+		}
+		mmrMRID := sep.NormalizeMRID(rawMRID)
 
 		// Single direct Reading under MirrorMeterReading.
 		if mmr.Reading != nil && mmr.Reading.ReadingBase != nil {
@@ -418,8 +478,7 @@ func ExtractMUPReadingRows(ownerID, mupID string, incoming []*sep.MirrorMeterRea
 				}
 			}
 			if rawRSMRID == "" {
-				seq := fallbackMMRSeq.Add(1)
-				rawRSMRID = fmt.Sprintf("%s-rs-%d-%d", mmrMRID, seq, rsIdx+1)
+				rawRSMRID = fmt.Sprintf("%s-rs-%d-%d-%d", mmrMRID, rsStart, rsDur, rsIdx+1)
 			}
 			rsMRID := sep.NormalizeMRID(rawRSMRID)
 
@@ -468,7 +527,7 @@ type mmrChannelKey struct {
 
 // ReconstructMirrorMeterReadings rebuilds strict IEEE 2030.5-2023 compliant
 // MirrorMeterReading elements (preserving single-Reading vs. batched
-// MirrorReadingSet structures) from flat append-only SQLite rows.
+// MirrorReadingSet structures) from flat SQLite rows.
 func ReconstructMirrorMeterReadings(rows []MUPReadingRow) []*sep.MirrorMeterReading {
 	if len(rows) == 0 {
 		return nil
