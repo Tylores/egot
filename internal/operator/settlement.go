@@ -118,6 +118,25 @@ func (e *SettlementEngine) CalculatePerformance(lfdi string, controls []*sep.DER
 	totalDelivered := 0.0
 	totalScheduled := 0.0
 
+	// When a MirrorUsagePoint provides authoritative real-energy (Uom=72 Wh)
+	// readings alongside instantaneous/average power (Uom=38 W), integrate only
+	// the Wh register so active energy is never double-counted.
+	hasWhChannel := false
+	for _, r := range readings {
+		if r == nil {
+			continue
+		}
+		for _, mmr := range r.MirrorMeterReading {
+			if mmr != nil && mmr.ReadingType != nil && mmr.ReadingType.Uom != nil && *mmr.ReadingType.Uom == UomRealEnergyWh {
+				hasWhChannel = true
+				break
+			}
+		}
+		if hasWhChannel {
+			break
+		}
+	}
+
 	for _, r := range readings {
 		if r == nil {
 			continue
@@ -125,6 +144,11 @@ func (e *SettlementEngine) CalculatePerformance(lfdi string, controls []*sep.DER
 		for _, mmr := range r.MirrorMeterReading {
 			if mmr == nil {
 				continue
+			}
+			if hasWhChannel {
+				if mmr.ReadingType == nil || mmr.ReadingType.Uom == nil || *mmr.ReadingType.Uom != UomRealEnergyWh {
+					continue
+				}
 			}
 			if mmr.Reading != nil && mmr.Reading.ReadingBase != nil {
 				if kwh, ok := readingEnergyKWh(mmr.Reading.ReadingBase, mmr.ReadingType); ok {

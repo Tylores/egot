@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Tylores/egot/internal/registry"
@@ -654,10 +655,19 @@ func (s *Service) HandleSettlement(w http.ResponseWriter, r *http.Request) {
 		rate = s.ResolveTariffRateUSDPerKWh()
 	}
 
+	// Flush and fetch append-only MUP readings across all owners once for Phase 5 settlement.
+	mupRowsByOwner, err := s.repo.GetAllMUPReadingsByOwner()
+	if err != nil {
+		log.Printf("operator: failed to load mup_readings for settlement: %v", err)
+		http.Error(w, "failed to load mup readings", http.StatusInternalServerError)
+		return
+	}
+
 	// Group live DERControls and MirrorUsagePoints by owner SFDI.
 	controlsByOwner := make(map[string][]*sep.DERControl)
 	mupsByOwner := make(map[string][]*sep.MirrorUsagePoint)
 	ownersSet := make(map[string]struct{})
+	attachedMUPs := make(map[string]map[string]bool)
 
 	for _, entry := range s.repo.GetAllEntries() {
 		if entry.OwnerID == "" || entry.OwnerID == "global" {
@@ -668,8 +678,38 @@ func (s *Service) HandleSettlement(w http.ResponseWriter, r *http.Request) {
 			controlsByOwner[entry.OwnerID] = append(controlsByOwner[entry.OwnerID], v)
 			ownersSet[entry.OwnerID] = struct{}{}
 		case *sep.MirrorUsagePoint:
-			mupsByOwner[entry.OwnerID] = append(mupsByOwner[entry.OwnerID], v)
+			clone := *v
+			parts := strings.SplitN(entry.Key, ":", 3)
+			if len(parts) == 3 {
+				mupID := parts[2]
+				if ownerMUPs := mupRowsByOwner[entry.OwnerID]; ownerMUPs != nil {
+					if rows := ownerMUPs[mupID]; len(rows) > 0 {
+						clone.MirrorMeterReading = store.ReconstructMirrorMeterReadings(rows)
+						if attachedMUPs[entry.OwnerID] == nil {
+							attachedMUPs[entry.OwnerID] = make(map[string]bool)
+						}
+						attachedMUPs[entry.OwnerID][mupID] = true
+					}
+				}
+			}
+			mupsByOwner[entry.OwnerID] = append(mupsByOwner[entry.OwnerID], &clone)
 			ownersSet[entry.OwnerID] = struct{}{}
+		}
+	}
+
+	// Attach any mup_readings whose owner/mupID did not have a kv header entry.
+	for ownerID, mupMap := range mupRowsByOwner {
+		if ownerID == "" || ownerID == "global" {
+			continue
+		}
+		for mupID, rows := range mupMap {
+			if len(rows) == 0 || (attachedMUPs[ownerID] != nil && attachedMUPs[ownerID][mupID]) {
+				continue
+			}
+			mupsByOwner[ownerID] = append(mupsByOwner[ownerID], &sep.MirrorUsagePoint{
+				MirrorMeterReading: store.ReconstructMirrorMeterReadings(rows),
+			})
+			ownersSet[ownerID] = struct{}{}
 		}
 	}
 
