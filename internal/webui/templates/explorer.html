@@ -1,0 +1,293 @@
+{{define "content"}}
+<header class="page-header">
+  <div>
+    <h1>Grid Service Algorithm Explorer</h1>
+    <p class="page-subtitle" id="exp-header-subtitle">Headless OpenDSS + 100% <code>dhw-event-gen</code> algorithm sandbox — tune schema-driven weights and inspect 24h constraint trade-offs directly on the feeder.</p>
+  </div>
+  <div class="header-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    <select id="exp-saved-config" class="inline-input" style="min-width:190px;" aria-label="Saved configuration">
+      <option value="">Saved Configurations…</option>
+    </select>
+    <button type="button" id="btn-exp-save-open" class="btn btn-sm">Save Configuration</button>
+    <button type="button" id="btn-exp-run" class="btn btn-primary">Run OpenDSS</button>
+  </div>
+</header>
+
+<div class="page-body">
+  <!-- Algorithm Tabs & Feeder/Fleet Context Bar -->
+  <section class="panel" aria-label="Algorithm selector and feeder context">
+    <div class="panel-body" style="display:flex;flex-direction:column;gap:12px;">
+      <div id="exp-algo-tabs" class="exp-tab-bar" role="tablist" aria-label="Grid service algorithms">
+        <span class="muted">Loading Python algorithm schemas…</span>
+      </div>
+
+      <div class="exp-context-bar">
+        <div class="exp-context-field">
+          <label for="exp-feeder-dss">OpenDSS Feeder</label>
+          <select id="exp-feeder-dss" class="inline-input">
+            {{range .Feeders}}
+              <option value="{{.RelPath}}" {{if eq .RelPath $.DefaultFeeder}}selected{{end}}>{{.Name}} ({{.RelPath}})</option>
+            {{end}}
+            <option value="">Synthetic Residential Feeder (Fallback)</option>
+          </select>
+        </div>
+        <div class="exp-context-field">
+          <label for="exp-fleet-config">DER Fleet Topology</label>
+          <select id="exp-fleet-config" class="inline-input">
+            <option value="auto" selected>Auto Residential Fleet (100% dhw-event-gen)</option>
+            {{range .TopologyFiles}}
+              <option value="{{.}}">{{.}}</option>
+            {{end}}
+          </select>
+        </div>
+        <div class="exp-context-field" style="max-width:155px;">
+          <label for="exp-steps">Horizon (5-min steps)</label>
+          <select id="exp-steps" class="inline-input">
+            <option value="288" selected>24h (288 steps)</option>
+            <option value="96">8h (96 steps)</option>
+            <option value="48">4h (48 steps)</option>
+          </select>
+        </div>
+        <div id="exp-objective-pill" class="exp-objective-banner">
+          <span class="exp-obj-tag">Objective</span>
+          <span id="exp-objective-text">Select a grid service to inspect its plain-English control goal.</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4-Card KPI Strip -->
+  <section class="kpi-grid" aria-label="Explorer KPIs">
+    <div class="kpi-card">
+      <div class="kpi-label">Feeder &amp; Fleet Context</div>
+      <div class="kpi-value" id="kpi-feeder-main">—</div>
+      <div class="kpi-sub" id="kpi-feeder-sub">Waiting for headless OpenDSS solve</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">ANSI Voltage Excursions</div>
+      <div class="kpi-value" id="kpi-volt-main">—</div>
+      <div class="kpi-sub" id="kpi-volt-sub">ANSI C84.1 ±5% (0.95–1.05 pu)</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Comfort &amp; SoC Clamps</div>
+      <div class="kpi-value" id="kpi-clamp-main">—</div>
+      <div class="kpi-sub" id="kpi-clamp-sub">ETP thermal bounds &amp; inverter limits</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Objective Attainment</div>
+      <div class="kpi-value" id="kpi-obj-main">—</div>
+      <div class="kpi-sub" id="kpi-obj-sub">24h mean vs. worst timestep</div>
+    </div>
+  </section>
+
+  <!-- Constraint Violation Strip (24h Clickable Timelines) -->
+  <section class="panel" aria-label="24-hour constraint violation strip">
+    <div class="panel-header">
+      <div>
+        <h2 class="panel-title">Constraint Violation Strip (24h Horizon)</h2>
+        <span style="font-size:12px;color:var(--text-secondary);">Click any tick to jump the scrubber straight to that timestep.</span>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;font-size:11.5px;color:var(--text-secondary);">
+        <span><i class="exp-dot exp-dot-ok"></i> Normal</span>
+        <span><i class="exp-dot exp-dot-warn"></i> Margin Warning</span>
+        <span><i class="exp-dot exp-dot-viol"></i> Violation / Active Clamp</span>
+      </div>
+    </div>
+    <div class="panel-body exp-strip-stack">
+      <div class="exp-strip-row">
+        <div class="exp-strip-label">Bus Voltage ANSI ±5%</div>
+        <canvas id="strip-voltage" class="exp-strip-canvas" height="22"></canvas>
+      </div>
+      <div class="exp-strip-row">
+        <div class="exp-strip-label">Thermal Comfort ETP</div>
+        <canvas id="strip-thermal" class="exp-strip-canvas" height="22"></canvas>
+      </div>
+      <div class="exp-strip-row">
+        <div class="exp-strip-label">BESS / Inverter Clamp</div>
+        <canvas id="strip-clamp" class="exp-strip-canvas" height="22"></canvas>
+      </div>
+    </div>
+  </section>
+
+  <!-- Two-Column Workspace: Left Schema Params | Right Scrubber, Attainment, Charts, Inspector -->
+  <div class="exp-main-grid">
+    <!-- Left Column: Auto-Rendered PARAM_SCHEMA Controls -->
+    <aside class="panel" aria-label="Auto-rendered algorithm parameters">
+      <div class="panel-header">
+        <div>
+          <h2 class="panel-title" id="exp-params-title">Algorithm Parameters</h2>
+          <div style="font-size:11.5px;color:var(--text-secondary);">Auto-rendered directly from Python <code>PARAM_SCHEMA</code></div>
+        </div>
+        <div style="display:flex;gap:6px;">
+          <button type="button" id="btn-exp-reset-params" class="btn btn-sm">Reset</button>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div id="exp-params-container" class="exp-params-container">
+          <div class="muted">Loading schema controls…</div>
+        </div>
+
+        <details class="exp-schema-details" style="margin-top:16px;">
+          <summary>View Python <code>PARAM_SCHEMA</code> JSON</summary>
+          <pre id="exp-schema-json" class="exp-schema-pre">{}</pre>
+        </details>
+      </div>
+    </aside>
+
+    <!-- Right Column: Scrubber + Attainment + Charts + Step Inspector -->
+    <div class="exp-right-stack">
+      <!-- Step-by-Step Scrubber -->
+      <section class="panel" aria-label="Step-by-step timestep scrubber">
+        <div class="panel-body exp-scrubber-bar">
+          <div class="exp-scrubber-controls">
+            <button type="button" id="btn-scrub-prev" class="btn btn-sm">Prev</button>
+            <button type="button" id="btn-scrub-play" class="btn btn-sm">Play</button>
+            <button type="button" id="btn-scrub-next" class="btn btn-sm">Next</button>
+          </div>
+          <input type="range" id="exp-scrubber-range" min="0" max="287" value="0" class="exp-scrubber-slider" aria-label="Simulation timestep scrubber">
+          <div class="exp-scrubber-meta">
+            <span id="exp-step-badge" class="badge badge-accent mono">00:00 · Step 0 / 0</span>
+            <span id="exp-pill-volt" class="badge badge-neutral">Volt: —</span>
+            <span id="exp-pill-therm" class="badge badge-neutral">Thermal: —</span>
+            <span id="exp-pill-clamp" class="badge badge-neutral">Clamp: —</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Objective Attainment Panel (Dual Mode: Deconfliction Breakdown vs. Individual Service 24h Curve) -->
+      <section class="panel" aria-label="Objective attainment panel">
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title" id="exp-attain-title">Objective Attainment</h2>
+            <span id="exp-attain-subtitle" style="font-size:12px;color:var(--text-secondary);">Comparing achieved response against ideal 100% service target.</span>
+          </div>
+          <span id="exp-solve-badge" class="badge badge-neutral mono">idle</span>
+        </div>
+        <div class="panel-body">
+          <!-- Mode A: Multi-Service Deconfliction Trade-Off Bars -->
+          <div id="exp-deconfliction-view" style="display:none;">
+            <div id="exp-deconf-bars" class="exp-deconf-bars"></div>
+            <div class="exp-summary-grid" id="exp-deconf-summary">
+              <div class="exp-mini-stat">
+                <div class="exp-mini-label">Mean Retention</div>
+                <div class="exp-mini-val mono" id="stat-deconf-mean">—</div>
+              </div>
+              <div class="exp-mini-stat">
+                <div class="exp-mini-label">Services ≥ 85% Ideal</div>
+                <div class="exp-mini-val mono" id="stat-deconf-above85">—</div>
+              </div>
+              <div class="exp-mini-stat">
+                <div class="exp-mini-label">Max Single-Service Loss</div>
+                <div class="exp-mini-val mono" id="stat-deconf-maxloss">—</div>
+              </div>
+              <div class="exp-mini-stat">
+                <div class="exp-mini-label">Nash Residual</div>
+                <div class="exp-mini-val mono" id="stat-deconf-nash">—</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Mode B: Individual Service 24h Desired (100%) vs. Achieved (%) Chart -->
+          <div id="exp-single-view">
+            <div class="exp-chart-wrap">
+              <canvas id="chart-attainment" class="exp-chart-canvas" height="175"></canvas>
+            </div>
+            <div class="exp-summary-grid">
+              <div class="exp-mini-stat">
+                <div class="exp-mini-label">24h Mean Attainment</div>
+                <div class="exp-mini-val mono" id="stat-single-mean">—</div>
+              </div>
+              <div class="exp-mini-stat">
+                <div class="exp-mini-label">Step t Attainment</div>
+                <div class="exp-mini-val mono" id="stat-single-step">—</div>
+              </div>
+              <div class="exp-mini-stat">
+                <div class="exp-mini-label">Worst Step</div>
+                <div class="exp-mini-val mono" id="stat-single-worst">—</div>
+              </div>
+              <div class="exp-mini-stat">
+                <div class="exp-mini-label">Average Shortfall Gap</div>
+                <div class="exp-mini-val mono" id="stat-single-gap">—</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Substation Power & Feeder Voltage Envelope Charts -->
+      <div class="split-2">
+        <section class="panel" aria-label="Substation active power chart">
+          <div class="panel-header">
+            <h2 class="panel-title">Substation Active Power (kW)</h2>
+            <span style="font-size:11.5px;color:var(--text-secondary);">Baseline vs. Algorithm vs. Target</span>
+          </div>
+          <div class="panel-body">
+            <canvas id="chart-power" class="exp-chart-canvas" height="210"></canvas>
+          </div>
+        </section>
+
+        <section class="panel" aria-label="Feeder bus voltage envelope chart">
+          <div class="panel-header">
+            <h2 class="panel-title">Feeder Bus Voltage Envelope (pu)</h2>
+            <span style="font-size:11.5px;color:var(--text-secondary);">Min–Max band · Median · ANSI ±5%</span>
+          </div>
+          <div class="panel-body">
+            <canvas id="chart-voltage" class="exp-chart-canvas" height="210"></canvas>
+          </div>
+        </section>
+      </div>
+
+      <!-- Step t Bus & DER Dispatch Inspector -->
+      <section class="panel" aria-label="Step t bus and DER dispatch inspector">
+        <div class="panel-header">
+          <h2 class="panel-title" id="exp-inspector-title">Step 0 Bus &amp; DER Dispatch Inspector</h2>
+          <span style="font-size:12px;color:var(--text-secondary);">Top constrained &amp; highest-impact DER assets at active timestep</span>
+        </div>
+        <div class="panel-body" style="padding:0;overflow-x:auto;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Bus</th>
+                <th>DER Asset</th>
+                <th>Flex Bounds (kW)</th>
+                <th>Chosen P / Q</th>
+                <th>Bus V (pu)</th>
+                <th>Constraint State</th>
+              </tr>
+            </thead>
+            <tbody id="exp-inspector-tbody">
+              <tr><td colspan="6" class="muted" style="text-align:center;padding:18px;">Run an algorithm to inspect per-bus DER dispatch.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<!-- In-Page Save Configuration Modal -->
+<div id="exp-save-modal" class="exp-modal-backdrop" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="exp-save-modal-title">
+  <div class="exp-modal-card">
+    <div class="panel-header">
+      <h2 class="panel-title" id="exp-save-modal-title">Save Algorithm Configuration</h2>
+      <button type="button" id="btn-exp-save-close" class="btn btn-sm">✕</button>
+    </div>
+    <div class="panel-body" style="display:flex;flex-direction:column;gap:12px;">
+      <p style="margin:0;font-size:12.5px;color:var(--text-secondary);">
+        Save the current <strong id="exp-modal-algo-name">—</strong> parameter weights for instant reload without modifying full IEEE 2030.5 scenarios.
+      </p>
+      <div class="field">
+        <label for="exp-modal-cfg-name">Configuration Name</label>
+        <input type="text" id="exp-modal-cfg-name" placeholder="e.g. High Comfort Priority / Tight Volt-Var">
+      </div>
+      <div id="exp-modal-error" class="notice notice-warn" style="display:none;"></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+        <button type="button" id="btn-exp-save-cancel" class="btn btn-sm">Cancel</button>
+        <button type="button" id="btn-exp-save-confirm" class="btn btn-primary btn-sm">Save Weights</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="/ui/static/explorer.js"></script>
+{{end}}

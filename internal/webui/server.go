@@ -42,6 +42,7 @@ type Workbench struct {
 	SmartDS  *SmartDSClient
 	Configs  *ConfigStore
 	Runs     *RunManager
+	Explorer *ExplorerManager
 	pages    map[string]*template.Template
 	partials *template.Template
 	mux      *http.ServeMux
@@ -82,14 +83,16 @@ func New(opts Options) (*Workbench, error) {
 	caPath := filepath.Join(opts.SSLDir, "ca.crt")
 	runs := NewRunManager(opts.RepoRoot, serverURL, caPath, configs, resetFn)
 	runs.SetTrafficBuffer(traffic)
+	explorer := NewExplorerManager(opts.RepoRoot, configs)
 
 	wb := &Workbench{
-		opts:    opts,
-		Traffic: traffic,
-		SmartDS: smartds,
-		Configs: configs,
-		Runs:    runs,
-		pages:   make(map[string]*template.Template),
+		opts:     opts,
+		Traffic:  traffic,
+		SmartDS:  smartds,
+		Configs:  configs,
+		Runs:     runs,
+		Explorer: explorer,
+		pages:    make(map[string]*template.Template),
 	}
 
 	if err := wb.parseTemplates(); err != nil {
@@ -187,7 +190,7 @@ func (wb *Workbench) parseTemplates() error {
 	}
 	wb.partials = base
 
-	pageNames := []string{"feeders", "ders", "scenarios", "traffic", "runs", "compare"}
+	pageNames := []string{"feeders", "ders", "scenarios", "traffic", "runs", "compare", "explorer"}
 	for _, name := range pageNames {
 		cloned, err := base.Clone()
 		if err != nil {
@@ -215,7 +218,7 @@ func (wb *Workbench) registerRoutes() {
 	mux.HandleFunc("GET /ui", redirectRoot)
 	mux.HandleFunc("GET /ui/{$}", redirectRoot)
 
-	// Six Workbench Views
+	// Workbench Views
 	mux.HandleFunc("GET /ui/feeders", wb.handleFeedersPage)
 	mux.HandleFunc("GET /ui/ders", wb.handleDERsPage)
 	mux.HandleFunc("GET /ui/scenarios", wb.handleScenariosPage)
@@ -223,6 +226,7 @@ func (wb *Workbench) registerRoutes() {
 	mux.HandleFunc("GET /ui/runs", wb.handleRunsPage)
 	mux.HandleFunc("GET /ui/runs/{runID}", wb.handleRunsPage)
 	mux.HandleFunc("GET /ui/compare", wb.handleComparePage)
+	mux.HandleFunc("GET /ui/explorer", wb.handleExplorerPage)
 
 	// HTMX Partials
 	mux.HandleFunc("GET /ui/partials/traffic", wb.handleTrafficPartial)
@@ -261,6 +265,11 @@ func (wb *Workbench) registerRoutes() {
 
 	mux.HandleFunc("GET /ui/api/compare/export.csv", wb.handleCompareExportCSV)
 	mux.HandleFunc("GET /ui/api/compare/figures.zip", wb.handleCompareExportFigures)
+
+	mux.HandleFunc("GET /ui/api/explorer/schema", wb.handleExplorerSchemaAPI)
+	mux.HandleFunc("POST /ui/api/explorer/run", wb.handleExplorerRunAPI)
+	mux.HandleFunc("GET /ui/api/explorer/configs", wb.handleExplorerConfigsListAPI)
+	mux.HandleFunc("POST /ui/api/explorer/configs/save", wb.handleExplorerConfigsSaveAPI)
 
 	wb.mux = mux
 }
