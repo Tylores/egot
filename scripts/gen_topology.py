@@ -273,7 +273,7 @@ def _resolve_residential_buses(graph: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 def assign_bus_laterals(
     graph: Dict[str, Any], res_buses: List[Dict[str, Any]]
-) -> Tuple[Dict[str, str], List[str], Dict[str, Dict[str, float]]]:
+) -> Tuple[Dict[str, str], List[str], Dict[str, Tuple[float, float]]]:
     """Deterministically group residential buses into feeder lateral / transformer clusters."""
     if not res_buses:
         return {}, [], {}
@@ -395,28 +395,51 @@ def assign_bus_laterals(
         else:
             all_coords = False
 
-    dist_mat: Dict[str, Dict[str, float]] = {}
-    for i, a in enumerate(lateral_order):
-        dist_mat[a] = {}
-        for j, b in enumerate(lateral_order):
-            if i == j:
-                dist_mat[a][b] = 0.0
-            elif all_coords:
-                dist_mat[a][b] = math.hypot(
-                    centroids[a][0] - centroids[b][0],
-                    centroids[a][1] - centroids[b][1],
-                )
-            else:
-                dist_mat[a][b] = float(abs(i - j))
-    return bus_lateral, lateral_order, dist_mat
+    # Keep one coordinate per lateral. A dense matrix of pairwise
+    # distances can dominate memory on a feeder with thousands of transformers.
+    if not all_coords:
+        centroids = {lat: (float(i), 0.0) for i, lat in enumerate(lateral_order)}
+    return bus_lateral, lateral_order, centroids
 
 
-def _sample_rating(rng: random.Random, mode: str, mean_v: float, min_v: float, max_v: float) -> float:
-    if mode == "average" or max_v <= min_v + 1e-9:
-        return round(mean_v, 2)
-    sigma = (max_v - min_v) / 4.0
-    val = rng.gauss(mean_v, sigma)
-    return round(max(min_v, min(max_v, val)), 2)
+def _cluster_scale(centroids):
+    """Preserve the diameter-based decay radius without storing pairwise distances."""
+    from itertools import combinations
+
+    diameter = max((math.dist(a, b) for a, b in combinations(centroids.values(), 2)), default=0.0)
+    return max(1e-9, diameter * 0.22)
+
+
+def _ratings(seed, key, spec, count, unit="kw"):
+    """Location-calibrated clipped Gaussian, sigma = range/4.
+
+    Solve for the shift of this realized sample, then apportion hundredths
+    by largest remainder. A mean at a support endpoint forces zero variance.
+    Independent streams keep the rating multiset fixed across placements.
+    """
+    mean, low, high = (spec[f"{name}_{unit}"] for name in ("mean", "min", "max"))
+    if not count:
+        return []
+    if spec["rating_mode"] == "average" or mean in (low, high):
+        return [mean] * count
+    rng = random.Random(f"{seed}:ratings:{key}:{unit}")
+    draws = [rng.gauss(0, (high - low) / 4) for _ in range(count)]
+    left, right = low - max(draws), high - min(draws)
+    for _ in range(48):
+        shift = (left + right) / 2
+        values = [max(low, min(high, shift + x)) for x in draws]
+        if math.fsum(values) < mean * count:
+            left = shift
+        else:
+            right = shift
+    if any(round(x, 2) != x for x in (low, high, mean)):
+        return values
+    cents = [math.floor(x * 100) for x in values]
+    remainder = round(mean * count * 100) - sum(cents)
+    order = sorted(range(count), key=lambda i: cents[i] - values[i] * 100)
+    for i in order[:remainder]:
+        cents[i] += 1
+    return [v / 100 for v in cents]
 
 
 def _weighted_select(
@@ -439,7 +462,8 @@ def _build_clustered_weights(
     rng: random.Random,
     home_laterals: List[str],
     lateral_order: List[str],
-    dist_mat: Dict[str, Dict[str, float]],
+    centroids: Dict[str, Tuple[float, float]],
+    sigma: float,
     pen_frac: float,
     alpha: float,
 ) -> List[float]:
@@ -452,11 +476,9 @@ def _build_clustered_weights(
     num_seeds = max(1, min(num_lat - 1, round(num_lat * seed_frac)))
     seeds = perm[:num_seeds]
 
-    max_dist = max((d for row in dist_mat.values() for d in row.values()), default=1.0)
-    sigma = max(1e-9, max_dist * 0.22)
     lat_w: Dict[str, float] = {}
     for lat in lateral_order:
-        min_d = min(dist_mat[lat][sd] for sd in seeds)
+        min_d = min(math.dist(centroids[lat], centroids[sd]) for sd in seeds)
         prox = math.exp(-min_d / sigma)
         lat_w[lat] = (1.0 - alpha) + alpha * (0.03 + 25.0 * prox * prox)
     return [lat_w.get(lat, 1.0) for lat in home_laterals]
@@ -520,7 +542,7 @@ def distribute_fleet_on_graph(
 
     rng = random.Random(int(cfg["seed"]))
     n_homes = len(res_buses)
-    bus_lateral, lateral_order, dist_mat = assign_bus_laterals(graph, res_buses)
+    bus_lateral, lateral_order, centroids = assign_bus_laterals(graph, res_buses)
 
     base_seed = abs(int(cfg["seed"])) % 1000000 or 42
     home_ids: List[str] = []
@@ -557,43 +579,32 @@ def distribute_fleet_on_graph(
     adopted_by_cat: Dict[str, List[bool]] = {}
     spatial_mode = cfg["spatial_mode"]
     alpha = float(cfg["peer_alpha"])
+    sigma = _cluster_scale(centroids) if spatial_mode == "clustered" and alpha else 0.0
 
     for key in ORDERED_DEVICE_KEYS:
         spec = cfg["devices"][key]
         p = float(spec["penetration_pct"]) / 100.0
         adopted = [False] * n_homes
 
+        target_k = round(n_homes * p)
+        rng = random.Random(f"{cfg['seed']}:placement:{key}")
+        weights = ([1.0] * n_homes if spatial_mode == "uniform" else
+                   _build_clustered_weights(rng, home_laterals, lateral_order, centroids, sigma, p, alpha))
+        groups = [all_idx]
         if key == "bess" and cfg["pair_bess_with_pv"]:
-            pv_mask = adopted_by_cat.get("pv", [False] * n_homes)
-            pv_idx = [i for i in all_idx if pv_mask[i]]
-            non_pv_idx = [i for i in all_idx if not pv_mask[i]]
-            if spatial_mode == "uniform":
-                target_k = sum(1 for _ in range(n_homes) if rng.random() < p)
-                weights = [1.0] * n_homes
-            else:
-                target_k = min(n_homes, round(n_homes * p))
-                weights = _build_clustered_weights(rng, home_laterals, lateral_order, dist_mat, p, alpha)
-            on_pv = min(target_k, len(pv_idx))
-            for idx in _weighted_select(rng, pv_idx, weights, on_pv):
+            pv_mask = adopted_by_cat["pv"]
+            groups = [[i for i in all_idx if pv_mask[i] == paired] for paired in (True, False)]
+        for group in groups:
+            chosen = _weighted_select(rng, group, weights, min(len(group), target_k))
+            for idx in chosen:
                 adopted[idx] = True
-            spill = target_k - on_pv
-            if spill > 0 and non_pv_idx:
-                for idx in _weighted_select(rng, non_pv_idx, weights, spill):
-                    adopted[idx] = True
-            adopted_by_cat[key] = adopted
-            continue
-
-        if spatial_mode == "uniform":
-            for i in range(n_homes):
-                if rng.random() < p:
-                    adopted[i] = True
-        else:
-            target_k = min(n_homes, round(n_homes * p))
-            weights = _build_clustered_weights(rng, home_laterals, lateral_order, dist_mat, p, alpha)
-            for idx in _weighted_select(rng, all_idx, weights, target_k):
-                adopted[idx] = True
+            target_k -= len(chosen)
         adopted_by_cat[key] = adopted
 
+    ratings = {key: iter(_ratings(cfg["seed"], key, cfg["devices"][key], sum(mask)))
+               for key, mask in adopted_by_cat.items()}
+    capacities = iter(_ratings(cfg["seed"], "bess", cfg["devices"]["bess"],
+                               sum(adopted_by_cat["bess"]), "kwh"))
     ders: Dict[str, Dict[str, Any]] = {}
     paths = sorted(glob.glob(os.path.join(ssl_dir, "client-*.crt"))) if ssl_dir else []
 
@@ -612,9 +623,7 @@ def distribute_fleet_on_graph(
             if not adopted_by_cat[key][i]:
                 continue
             spec = cfg["devices"][key]
-            kw = _sample_rating(
-                rng, spec["rating_mode"], float(spec["mean_kw"]), float(spec["min_kw"]), float(spec["max_kw"])
-            )
+            kw = next(ratings[key])
             kvar = 0.0
             cap_kwh = 0.0
             if key == "pv":
@@ -623,13 +632,7 @@ def distribute_fleet_on_graph(
             elif key == "bess":
                 der_type, role, suffix = "battery", "battery", "bess"
                 kvar = round(0.44 * kw, 2)
-                cap_kwh = _sample_rating(
-                    rng,
-                    spec["rating_mode"],
-                    float(spec.get("mean_kwh", 13.5)),
-                    float(spec.get("min_kwh", 10.0)),
-                    float(spec.get("max_kwh", 20.0)),
-                )
+                cap_kwh = next(capacities)
             elif key == "hvac":
                 der_type, role, suffix = "hvac", "hvac", "hvac"
             elif key == "ev":
@@ -778,7 +781,9 @@ def main(argv: List[str] | None = None) -> int:
                 raw_cfg = json.load(f)
         cfg = normalize_fleet_distribution_config(raw_cfg)
         if args.preset:
-            cfg = default_fleet_distribution_config(args.preset)
+            cfg["preset"] = args.preset
+            for key, pct in FLEET_PRESET_PENETRATIONS[args.preset].items():
+                cfg["devices"][key]["penetration_pct"] = pct
         if args.dss:
             cfg["feeder_dss"] = args.dss
         if args.spatial_mode:

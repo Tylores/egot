@@ -10,9 +10,10 @@ SMART-DS ``.csv`` load-shape files.
 from __future__ import annotations
 
 from bisect import bisect_right
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 import math
 from typing import Any, Dict, List, Optional, Tuple
@@ -29,7 +30,8 @@ from der_models import (
 DHW_CONTROLLABLE_ROLES: Tuple[str, ...] = ("water_heater", "cw", "dw", "dryer")
 
 _REF_DATA_CACHE: Any = None
-_SCHEDULE_CACHE: Dict[Tuple[Any, ...], Any] = {}
+_SCHEDULE_LIMIT = 32
+_SCHEDULE_CACHE = OrderedDict()
 
 
 @dataclass
@@ -116,7 +118,7 @@ class HouseDHWBundle:
     dhw_profile: DHWProfileConfig
     step_seconds: int
     steps: int
-    timestamps: List[str]
+    timestamps: Tuple[str, ...]
     hot_volume_gal: List[float]
     mains_temp_f: List[float]
     start_steps_by_device: Dict[str, List[int]]
@@ -195,6 +197,7 @@ def is_dhw_controllable_role(role: str) -> bool:
 def clear_dhw_schedule_cache() -> None:
     """Clear the process-local ``(house_id, seed, ...)`` schedule cache (used in tests)."""
     _SCHEDULE_CACHE.clear()
+    _calendar.cache_clear()
 
 
 def _get_reference_data() -> Any:
@@ -247,7 +250,17 @@ def get_or_generate_house_schedule(
         _SCHEDULE_CACHE[cache_key] = generate_event_schedule(
             gen_cfg, ref_data=_get_reference_data()
         )
+        if len(_SCHEDULE_CACHE) > _SCHEDULE_LIMIT:
+            _SCHEDULE_CACHE.popitem(last=False)
+    _SCHEDULE_CACHE.move_to_end(cache_key)
     return _SCHEDULE_CACHE[cache_key]
+
+
+@lru_cache(maxsize=4)
+def _calendar(start_epoch, steps, dt, zone):
+    """Share immutable calendar coordinates across homes on the same feeder."""
+    times = tuple(datetime.fromtimestamp(start_epoch + i * dt, zone) for i in range(steps))
+    return times, tuple(t.isoformat() for t in times)
 
 
 def build_house_dhw_bundle(
@@ -269,7 +282,7 @@ def build_house_dhw_bundle(
         start_epoch = int(
             (datetime(2007, 1, 1, tzinfo=zone) + timedelta(days=dhw_cfg.start_day - 1)).timestamp()
         )
-    times = [datetime.fromtimestamp(start_epoch + i * dt, zone) for i in range(steps)]
+    times, timestamps = _calendar(start_epoch, steps, dt, zone)
     last = datetime.fromtimestamp(start_epoch + steps * dt - 1, zone).date()
     hot = [0.0] * steps
     mains = [58.0] * steps
@@ -336,7 +349,7 @@ def build_house_dhw_bundle(
         indices.sort()
     events.sort(key=lambda e: e["start_step"])
     return HouseDHWBundle(
-        house_id, dhw_cfg, dt, steps, [t.isoformat() for t in times], hot, mains, starts, events
+        house_id, dhw_cfg, dt, steps, timestamps, hot, mains, starts, events
     )
 
 

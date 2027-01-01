@@ -374,6 +374,10 @@ def _is_missing_or_placeholder_id(val: str) -> bool:
     return not s or s.startswith("<")
 
 
+def house_seed(house_id: str) -> int:
+    return int.from_bytes(hashlib.sha256(house_id.encode()).digest()[:4], "big")
+
+
 def load_topology(topology_path: str, require_certs: bool = True) -> TopologyConfig:
     """Load feeder-agnostic DER & house topology JSON (see config/der_topology.example.json)."""
     abs_path = os.path.abspath(topology_path)
@@ -460,6 +464,9 @@ def load_topology(topology_path: str, require_certs: bool = True) -> TopologyCon
         )
 
     houses: Dict[str, HouseConfig] = {}
+    house_buses = {}
+    for device in ders.values():
+        house_buses.setdefault(device.effective_house_id, device.bus)
     raw_houses = raw.get("houses")
     if isinstance(raw_houses, dict):
         for h_id, h_raw in raw_houses.items():
@@ -469,19 +476,15 @@ def load_topology(topology_path: str, require_certs: bool = True) -> TopologyCon
             if not hid:
                 continue
             bus = str(h_raw.get("bus", "")).strip()
-            if not bus:
-                for d in ders.values():
-                    if d.effective_house_id == hid:
-                        bus = d.bus
-                        break
-            if not bus:
-                bus = hid
+            bus = bus or house_buses.get(hid, hid)
             load_name = str(h_raw.get("load_name", "")).strip() or bus
             dhw_raw = h_raw.get("dhw_profile")
             dhw_cfg = DHWProfileConfig.from_dict(
                 dhw_raw if isinstance(dhw_raw, dict) else None,
                 enabled_default=isinstance(dhw_raw, dict),
             )
+            if not isinstance(dhw_raw, dict) or dhw_raw.get("seed") is None:
+                dhw_cfg.seed = house_seed(hid)
             houses[hid] = HouseConfig(
                 house_id=hid,
                 bus=bus,
@@ -497,7 +500,7 @@ def load_topology(topology_path: str, require_certs: bool = True) -> TopologyCon
                 house_id=hid,
                 bus=d.bus,
                 load_name=d.bus,
-                dhw_profile=DHWProfileConfig(enabled=False),
+                dhw_profile=DHWProfileConfig(enabled=False, seed=house_seed(hid)),
             )
 
     for section in (raw, raw.get("distribution")):

@@ -25,6 +25,7 @@ from egot_sim import (  # noqa: E402
     _compile_circuit,
     _load_services,
     load_topology,
+    house_seed,
 )
 from der_models import (  # noqa: E402
     BatteryStorageModel,
@@ -786,7 +787,7 @@ def build_feeder_context(
                 house_id=hid,
                 bus=bus,
                 load_name=bus,
-                dhw_profile=DHWProfileConfig(enabled=True, bedrooms=2 + (i % 3), seed=42 + i),
+                dhw_profile=DHWProfileConfig(enabled=True, bedrooms=2 + (i % 3), seed=house_seed(hid)),
             )
             # Every home has a DHW-coupled water heater + HVAC; alternate PV, BESS, EV, appliance
             asset_specs.append(
