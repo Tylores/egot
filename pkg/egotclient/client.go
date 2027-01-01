@@ -81,6 +81,8 @@ type ClientConfig struct {
 	Timeout           time.Duration
 	DisableKeepAlives bool
 	OnRequest         func(status int, latencyMs float64)
+	// OnHTTPStats receives application payload sizes (excluding headers and TLS).
+	OnHTTPStats func(method, path string, status int, elapsed time.Duration, requestBytes, responseBytes int64)
 }
 
 // Client is a single DER's IEEE 2030.5-2023 mTLS client bound to one leaf
@@ -92,11 +94,12 @@ type Client struct {
 	SFDI     string
 	SFDIUint sep.SFDIType
 
-	baseURL    string
-	httpClient *http.Client
-	transport  *http.Transport
-	batcher    *MUPBatcher
-	onRequest  func(status int, latencyMs float64)
+	baseURL     string
+	httpClient  *http.Client
+	transport   *http.Transport
+	batcher     *MUPBatcher
+	onRequest   func(status int, latencyMs float64)
+	onHTTPStats func(string, string, int, time.Duration, int64, int64)
 
 	flushMu    sync.Mutex
 	retryCount int // preserve a failed POST's exact prefix until acknowledged
@@ -185,6 +188,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		transport:   transport,
 		batcher:     NewMUPBatcher(cfg.DERID, cfg.StepSeconds, cfg.PostRateSeconds),
 		onRequest:   cfg.OnRequest,
+		onHTTPStats: cfg.OnHTTPStats,
 		endDeviceID: "1",
 		mupID:       cfg.DERID,
 	}, nil
@@ -240,6 +244,9 @@ func (c *Client) doXML(ctx context.Context, method, path string, reqPayload any,
 		if c.onRequest != nil {
 			c.onRequest(0, latencyMs)
 		}
+		if c.onHTTPStats != nil {
+			c.onHTTPStats(method, path, 0, time.Since(t0), req.ContentLength, 0)
+		}
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
@@ -249,6 +256,9 @@ func (c *Client) doXML(ctx context.Context, method, path string, reqPayload any,
 	extra, drainErr := io.Copy(io.Discard, resp.Body)
 	if c.onRequest != nil {
 		c.onRequest(resp.StatusCode, latencyMs)
+	}
+	if c.onHTTPStats != nil {
+		c.onHTTPStats(method, path, resp.StatusCode, time.Since(t0), req.ContentLength, int64(len(body))+extra)
 	}
 	if readErr != nil {
 		return resp.StatusCode, resp.Header, readErr

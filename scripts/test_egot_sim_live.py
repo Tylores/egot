@@ -360,6 +360,15 @@ class TestLiveMTLSClosedLoop(unittest.TestCase):
         self.assertEqual(summary["mup_post_rate"], 3600)
         self.assertEqual(summary["boot_latency"]["errors"], 0)
 
+        with open(summary["traffic_stats_path"], encoding="utf-8") as f:
+            traffic = json.load(f)
+        self.assertEqual(sum(traffic["latency_us"].values()), traffic["total_requests"])
+        self.assertEqual(sum(traffic["endpoints"].values()), traffic["total_requests"])
+        self.assertGreater(traffic["by_phase"]["Verify"]["req_bytes"], 0)
+        self.assertGreater(traffic["by_phase"]["Settlement"]["resp_bytes"], 0)
+        self.assertEqual(traffic["by_phase"]["Verify"]["endpoints"]["POST /mup/{mup_id}/mr"], 3)
+        self.assertLessEqual(traffic["p99_ms"], traffic["max_ms"])
+
         s0, s1 = summary["step_records"]
         self.assertEqual(s0["http_errors"], 0)
         self.assertEqual(s1["http_errors"], 0)

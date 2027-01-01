@@ -101,12 +101,24 @@ type derMetaOut struct {
 	MUPID  string `json:"mup_id"`
 }
 
+type endpointStats struct {
+	Requests      int           `json:"requests"`
+	Errors        int           `json:"errors"`
+	RequestBytes  int64         `json:"req_bytes"`
+	ResponseBytes int64         `json:"resp_bytes"`
+	Histogram     map[int64]int `json:"latency_us"`
+	MaxMS         float64       `json:"max_ms"`
+}
+
 type httpStatsOut struct {
-	TotalRequests int            `json:"total_requests"`
-	ErrorCount    int            `json:"error_count"`
-	StatusCounts  map[string]int `json:"status_counts"`
-	P50Ms         float64        `json:"p50_ms"`
-	P95Ms         float64        `json:"p95_ms"`
+	TotalRequests int                       `json:"total_requests"`
+	ErrorCount    int                       `json:"error_count"`
+	StatusCounts  map[string]int            `json:"status_counts"`
+	RequestBytes  int64                     `json:"req_bytes"`
+	ResponseBytes int64                     `json:"resp_bytes"`
+	Histogram     map[int64]int             `json:"latency_us"`
+	MaxMS         float64                   `json:"max_ms"`
+	Endpoints     map[string]*endpointStats `json:"endpoints"`
 }
 
 type workerResponse struct {
@@ -127,62 +139,79 @@ type workerResponse struct {
 }
 
 type statsCollector struct {
-	mu           sync.Mutex
-	total        int
-	errCount     int
-	statusCounts map[string]int
-	latencies    []float64
+	mu    sync.Mutex
+	stats httpStatsOut
 }
 
-func newStatsCollector() *statsCollector {
-	return &statsCollector{
-		statusCounts: make(map[string]int),
+func emptyStats() httpStatsOut {
+	return httpStatsOut{StatusCounts: make(map[string]int), Histogram: make(map[int64]int), Endpoints: make(map[string]*endpointStats)}
+}
+
+func newStatsCollector() *statsCollector { return &statsCollector{stats: emptyStats()} }
+
+// Inclusive upper edges in microseconds, three significant decimal digits.
+// The number of buckets is bounded by the range of time.Duration.
+func latencyBucket(elapsed time.Duration) int64 {
+	us := elapsed.Microseconds()
+	if elapsed%time.Microsecond != 0 {
+		us++
 	}
+	width := int64(1)
+	for us/width >= 1000 {
+		width *= 10
+	}
+	return (us + width - 1) / width * width
 }
 
-func (sc *statsCollector) record(status int, latencyMs float64) {
+func endpointKey(method, path string) string {
+	path, _, _ = strings.Cut(path, "?")
+	parts := strings.Split(strings.Trim(path, "/"), "/")
+	if len(parts) > 1 {
+		switch parts[0] {
+		case "edev", "bill", "ppy":
+			parts[1] = "{id}"
+		case "mup":
+			parts[1] = "{mup_id}"
+		}
+	}
+	return method + " /" + strings.Join(parts, "/")
+}
+
+func (sc *statsCollector) record(method, path string, status int, elapsed time.Duration, req, resp int64) {
+	key := endpointKey(method, path)
+	bucket := latencyBucket(elapsed)
+	ms := float64(elapsed) / float64(time.Millisecond)
 	sc.mu.Lock()
-	sc.total++
-	if status == 0 || status >= 400 {
-		sc.errCount++
+	defer sc.mu.Unlock()
+	s := &sc.stats
+	ep := s.Endpoints[key]
+	if ep == nil {
+		ep = &endpointStats{Histogram: make(map[int64]int)}
+		s.Endpoints[key] = ep
 	}
-	sc.statusCounts[fmt.Sprintf("%d", status)]++
-	sc.latencies = append(sc.latencies, latencyMs)
-	sc.mu.Unlock()
+	s.TotalRequests++
+	ep.Requests++
+	if status == 0 || status >= 400 {
+		s.ErrorCount++
+		ep.Errors++
+	}
+	s.StatusCounts[fmt.Sprint(status)]++
+	s.Histogram[bucket]++
+	ep.Histogram[bucket]++
+	s.MaxMS = max(s.MaxMS, ms)
+	ep.MaxMS = max(ep.MaxMS, ms)
+	s.RequestBytes += req
+	ep.RequestBytes += req
+	s.ResponseBytes += resp
+	ep.ResponseBytes += resp
 }
 
 func (sc *statsCollector) drain() httpStatsOut {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
-	out := httpStatsOut{
-		TotalRequests: sc.total,
-		ErrorCount:    sc.errCount,
-		StatusCounts:  sc.statusCounts,
-	}
-	if len(sc.latencies) > 0 {
-		sort.Float64s(sc.latencies)
-		out.P50Ms = percentile(sc.latencies, 50)
-		out.P95Ms = percentile(sc.latencies, 95)
-	}
-	sc.total = 0
-	sc.errCount = 0
-	sc.statusCounts = make(map[string]int)
-	sc.latencies = sc.latencies[:0]
+	out := sc.stats
+	sc.stats = emptyStats()
 	return out
-}
-
-func percentile(sorted []float64, p float64) float64 {
-	if len(sorted) == 0 {
-		return 0
-	}
-	idx := int(math.Ceil((p/100.0)*float64(len(sorted)))) - 1
-	if idx < 0 {
-		idx = 0
-	}
-	if idx >= len(sorted) {
-		idx = len(sorted) - 1
-	}
-	return math.Round(sorted[idx]*1000.0) / 1000.0
 }
 
 func main() {
@@ -368,7 +397,7 @@ func runFleetWorker(
 			StepSeconds:       stepSec,
 			PostRateSeconds:   postRate,
 			DisableKeepAlives: !keepAlive,
-			OnRequest:         stats.record,
+			OnHTTPStats:       stats.record,
 		})
 		if err != nil {
 			return fmt.Errorf("init client %s: %w", id, err)

@@ -48,7 +48,7 @@ import math
 import os
 import selectors
 import shutil
-from collections import deque
+from collections import Counter, deque
 import subprocess
 import sys
 import tempfile
@@ -209,7 +209,7 @@ def classify_esi_phase(path: str) -> str:
     if (
         "/frq" in p
         or "/lsl" in p
-        or "/dc" in p
+        or p.endswith("/dc")
         or p.startswith("/operator/schedule")
         or p.startswith("/operator/dr")
         or p.startswith("/operator/clock")
@@ -522,172 +522,140 @@ def load_topology(topology_path: str, require_certs: bool = True) -> TopologyCon
 # ---------------------------------------------------------------------------
 
 
-class LatencyTracker:
-    """Thread-safe HTTP status count, byte overhead, and ESI-phase latency tracker."""
+class _Traffic:
+    """Bounded log-linear histogram of inclusive microsecond upper edges."""
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._latencies_ms: List[float] = []
-        self._status_counts: Dict[str, int] = {}
-        self._errors: int = 0
-        self._cum_latencies_ms: List[float] = []
-        self._cum_errors: int = 0
-        self._cum_req_bytes: int = 0
-        self._cum_resp_bytes: int = 0
-        self._phase_buckets: Dict[str, Dict[str, Any]] = {
-            ph: {
-                "requests": 0,
-                "errors": 0,
-                "req_bytes": 0,
-                "resp_bytes": 0,
-                "latencies_ms": [],
-                "endpoints": {},
-            }
-            for ph in ESI_PHASES
-        }
+    def __init__(self):
+        self.requests = self.errors = 0
+        self.req_bytes = self.resp_bytes = 0
+        self.max_ms = 0.0
+        self.hist = Counter()
+        self.endpoints = Counter()
+        self.endpoint_errors = Counter()
+        self.status = Counter()
+        self.missing = set()
 
-    def record(
-        self,
-        status_code: Optional[int],
-        latency_ms: float,
-        method: str = "",
-        path: str = "",
-        req_bytes: int = 0,
-        resp_bytes: int = 0,
-    ) -> None:
-        phase = classify_esi_phase(path) if path else "Registration"
-        ep_key = f"{method.upper()} {normalize_endpoint_pattern(path)}".strip() if path else ""
-        is_err = status_code is None or status_code >= 400
-        with self._lock:
-            self._latencies_ms.append(latency_ms)
-            self._cum_latencies_ms.append(latency_ms)
-            self._cum_req_bytes += int(req_bytes)
-            self._cum_resp_bytes += int(resp_bytes)
-            if status_code is None:
-                self._errors += 1
-                self._cum_errors += 1
-                self._status_counts["ERR"] = self._status_counts.get("ERR", 0) + 1
+    def add(self, n, errors, stats, endpoint=None):
+        self.requests += n
+        self.errors += errors
+        for key in ("req_bytes", "resp_bytes"):
+            if stats.get(key) is None:
+                self.missing.add(key)
             else:
-                key = str(status_code)
-                self._status_counts[key] = self._status_counts.get(key, 0) + 1
-                if status_code >= 400:
-                    self._errors += 1
-                    self._cum_errors += 1
+                setattr(self, key, getattr(self, key) + int(stats[key]))
+        if stats.get("max_ms") is None:
+            self.missing.add("max_ms")
+        else:
+            self.max_ms = max(self.max_ms, stats["max_ms"])
+        hist = stats.get("latency_us") or {}
+        if sum(hist.values()) != n:
+            self.missing.add("latency_us")
+        else:
+            for edge, count in hist.items():
+                self.hist[int(edge)] += count
+        if endpoint:
+            self.endpoints[endpoint] += n
+            self.endpoint_errors[endpoint] += errors
+        if not stats.get("status_counts"):
+            self.missing.add("status_counts")
+        for code, count in (stats.get("status_counts") or {}).items():
+            self.status["ERR" if str(code) == "0" else str(code)] += count
 
-            pb = self._phase_buckets[phase]
-            pb["requests"] += 1
-            if is_err:
-                pb["errors"] += 1
-            pb["req_bytes"] += int(req_bytes)
-            pb["resp_bytes"] += int(resp_bytes)
-            pb["latencies_ms"].append(latency_ms)
-            if ep_key:
-                pb["endpoints"][ep_key] = pb["endpoints"].get(ep_key, 0) + 1
-
-    def merge_external_stats(self, http_stats: Dict[str, Any], phase: str) -> None:
-        """Merge aggregated HTTP stats reported by the Go fleet-worker subprocess."""
-        if not http_stats:
-            return
-        total = int(http_stats.get("total_requests", 0))
-        if total <= 0:
-            return
-        errs = int(http_stats.get("error_count", 0))
-        p50 = float(http_stats.get("p50_ms", 0.0))
-        p95 = float(http_stats.get("p95_ms", p50))
-        status_counts = http_stats.get("status_counts") or {}
-        target_phase = phase if phase in self._phase_buckets else "Operation"
-        with self._lock:
-            self._errors += errs
-            self._cum_errors += errs
-            for code, cnt in status_counts.items():
-                key = "ERR" if str(code) == "0" else str(code)
-                self._status_counts[key] = self._status_counts.get(key, 0) + int(cnt)
-            # Represent aggregated batch latencies concisely while preserving total count & p50/p95.
-            n_p95 = max(1, int(round(total * 0.05))) if total >= 2 else 0
-            n_p50 = total - n_p95
-            sample_lats = [p50] * n_p50 + [p95] * n_p95
-            self._latencies_ms.extend(sample_lats)
-            self._cum_latencies_ms.extend(sample_lats)
-            pb = self._phase_buckets[target_phase]
-            pb["requests"] += total
-            pb["errors"] += errs
-            pb["latencies_ms"].extend(sample_lats)
-
-    def snapshot_and_reset(self) -> Dict[str, Any]:
-        with self._lock:
-            lats = list(self._latencies_ms)
-            counts = dict(self._status_counts)
-            errs = self._errors
-            self._latencies_ms.clear()
-            self._status_counts.clear()
-            self._errors = 0
-        return self._summarize(lats, counts, errs)
-
-    def export_traffic_stats(self, run_id: str = "") -> Dict[str, Any]:
-        """Export cumulative per-ESI-phase traffic metadata (zero XML/JSON bodies)."""
-        with self._lock:
-            all_lats = sorted(self._cum_latencies_ms)
-            total_reqs = len(all_lats)
-            total_errs = self._cum_errors
-            total_req_b = self._cum_req_bytes
-            total_resp_b = self._cum_resp_bytes
-            by_phase: Dict[str, Dict[str, Any]] = {}
-            for ph in ESI_PHASES:
-                pb = self._phase_buckets[ph]
-                p_lats = sorted(pb["latencies_ms"])
-                eps = dict(sorted(pb["endpoints"].items()))
-                by_phase[ph] = {
-                    "phase": ph,
-                    "requests": pb["requests"],
-                    "errors": pb["errors"],
-                    "p50_ms": self._percentile(p_lats, 50.0),
-                    "p95_ms": self._percentile(p_lats, 95.0),
-                    "p99_ms": self._percentile(p_lats, 99.0),
-                    "req_bytes": pb["req_bytes"],
-                    "resp_bytes": pb["resp_bytes"],
-                    "total_bytes": pb["req_bytes"] + pb["resp_bytes"],
-                    "unique_endpoints": len(eps),
-                    "endpoints": eps,
-                }
-        return {
-            "run_id": run_id,
-            "captured_at": datetime.now(timezone.utc).isoformat(),
-            "total_requests": total_reqs,
-            "total_errors": total_errs,
-            "error_pct": round((total_errs / total_reqs) * 100.0, 3) if total_reqs else 0.0,
-            "p50_ms": self._percentile(all_lats, 50.0),
-            "p95_ms": self._percentile(all_lats, 95.0),
-            "p99_ms": self._percentile(all_lats, 99.0),
-            "req_bytes": total_req_b,
-            "resp_bytes": total_resp_b,
-            "total_bytes": total_req_b + total_resp_b,
-            "by_phase": by_phase,
+    def summary(self):
+        result = {
+            "requests": self.requests, "errors": self.errors,
+            "status_counts": dict(self.status),
+            "endpoints": dict(self.endpoints), "endpoint_errors": dict(self.endpoint_errors),
+            "unique_endpoints": len(self.endpoints),
+            "latency_us": dict(self.hist),
+            "req_bytes": self.req_bytes, "resp_bytes": self.resp_bytes,
+            "total_bytes": self.req_bytes + self.resp_bytes,
+            "max_ms": self.max_ms,
         }
+        for key in self.missing:
+            result[key] = None
+        if self.missing.intersection(("req_bytes", "resp_bytes")):
+            result["total_bytes"] = None
+        if "endpoints" in self.missing:
+            result["endpoint_errors"] = result["unique_endpoints"] = None
+        for pct in (50, 95, 99):
+            rank = (pct * self.requests + 99) // 100
+            value = None if self.requests else 0.0
+            if "latency_us" not in self.missing:
+                for edge in sorted(self.hist):
+                    rank -= self.hist[edge]
+                    if rank <= 0:
+                        value = edge / 1000
+                        if result["max_ms"] is not None:
+                            value = min(value, self.max_ms)
+                        break
+            result[f"p{pct}_ms"] = value
+        return result
 
-    @staticmethod
-    def _percentile(sorted_vals: List[float], pct: float) -> float:
-        if not sorted_vals:
-            return 0.0
-        idx = int(math.ceil((pct / 100.0) * len(sorted_vals))) - 1
-        idx = max(0, min(idx, len(sorted_vals) - 1))
-        return round(sorted_vals[idx], 3)
 
-    @classmethod
-    def _summarize(
-        cls,
-        lats: List[float],
-        counts: Dict[str, int],
-        errs: int,
-    ) -> Dict[str, Any]:
-        ordered = sorted(lats)
-        return {
-            "requests": len(ordered),
-            "errors": errs,
-            "status_counts": counts,
-            "p50_ms": cls._percentile(ordered, 50.0),
-            "p95_ms": cls._percentile(ordered, 95.0),
-            "max_ms": round(ordered[-1], 3) if ordered else 0.0,
-        }
+class LatencyTracker:
+    """Merge Python and worker requests using the same nearest-rank estimator."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._step = _Traffic()
+        self._total = _Traffic()
+        self._phases = {ph: _Traffic() for ph in ESI_PHASES}
+
+    def record(self, status_code, latency_ms, method="", path="", req_bytes=0, resp_bytes=0):
+        if not math.isfinite(latency_ms) or latency_ms < 0:
+            raise ValueError("invalid HTTP duration")
+        us = math.ceil(latency_ms * 1000)
+        width = 10 ** max(0, len(str(us)) - 3)
+        edge = ((us + width - 1) // width) * width
+        endpoint = f"{method.upper()} {normalize_endpoint_pattern(path)}".strip()
+        stats = dict(latency_us={edge: 1}, max_ms=latency_ms, req_bytes=req_bytes,
+                     resp_bytes=resp_bytes, status_counts={str(status_code or 0): 1})
+        with self._lock:
+            for bucket in (self._total, self._step, self._phases[classify_esi_phase(path)]):
+                bucket.add(1, int(not status_code or status_code >= 400), stats, endpoint)
+
+    def merge_external_stats(self, http_stats, phase):
+        n = http_stats.get("total_requests", 0)
+        if not n:
+            return
+        errors = http_stats.get("error_count", 0)
+        endpoints = http_stats.get("endpoints") or {}
+        if endpoints and sum(e["requests"] for e in endpoints.values()) != n:
+            raise ValueError("worker endpoint counts disagree with request total")
+        with self._lock:
+            for bucket in (self._step, self._total):
+                bucket.add(n, errors, http_stats)
+                if not endpoints:
+                    bucket.missing.add("endpoints")
+                for key, ep in endpoints.items():
+                    bucket.endpoints[key] += ep["requests"]
+                    bucket.endpoint_errors[key] += ep["errors"]
+            if not endpoints:
+                pb = self._phases.get(phase, self._phases["Operation"])
+                pb.add(n, errors, http_stats)
+                pb.missing.add("endpoints")
+            for key, ep in endpoints.items():
+                pb = self._phases[classify_esi_phase(key.split(" ", 1)[-1])]
+                pb.add(ep["requests"], ep["errors"], ep, key)
+
+    def snapshot_and_reset(self):
+        with self._lock:
+            result = self._step.summary()
+            self._step = _Traffic()
+            return result
+
+    def export_traffic_stats(self, run_id=""):
+        with self._lock:
+            result = self._total.summary()
+            phases = {ph: dict(phase=ph, **pb.summary()) for ph, pb in self._phases.items()}
+        n = result.pop("requests")
+        errors = result.pop("errors")
+        return dict(result, run_id=run_id, captured_at=datetime.now(timezone.utc).isoformat(),
+                    total_requests=n, total_errors=errors, by_phase=phases,
+                    latency_estimator="nearest rank, inclusive upper us edge (3 significant digits)",
+                    byte_basis="request payload and decoded response body, excluding HTTP/TLS framing",
+                    error_pct=round(100 * errors / n, 3) if n else 0.0)
 
 
 @dataclass
@@ -2861,7 +2829,7 @@ class LiveCoSimulator:
             reg_count = len(reg_results)
         boot_latency = self.tracker.snapshot_and_reset()
         logger.info(
-            "Boot registration complete for %d DER(s) [backend=%s]: requests=%d errors=%d p50=%.2fms p95=%.2fms",
+            "Boot registration complete for %d DER(s) [backend=%s]: requests=%d errors=%d p50=%sms p95=%sms",
             reg_count,
             self.client_backend,
             boot_latency["requests"],
@@ -3239,12 +3207,13 @@ class LiveCoSimulator:
                 "http_errors": step_latency["errors"],
                 "http_p50_ms": step_latency["p50_ms"],
                 "http_p95_ms": step_latency["p95_ms"],
+                "http_p99_ms": step_latency["p99_ms"],
                 "http_max_ms": step_latency["max_ms"],
                 "http_status_counts": json.dumps(step_latency["status_counts"], sort_keys=True),
             }
             step_records.append(row)
             logger.info(
-                "Step %d/%d | V=[%.4f, %.4f, %.4f] pu | loss=%.2f kW | sched=%.4f kWh | MUP=%.4f kWh / %.4f kvarh | credit=$%.3f | HTTP n=%d err=%d p50=%.1fms p95=%.1fms",
+                "Step %d/%d | V=[%.4f, %.4f, %.4f] pu | loss=%.2f kW | sched=%.4f kWh | MUP=%.4f kWh / %.4f kvarh | credit=$%.3f | HTTP n=%d err=%d p50=%sms p95=%sms",
                 step_idx + 1,
                 self.steps,
                 row["bus_min_pu"],
