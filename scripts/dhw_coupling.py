@@ -10,7 +10,10 @@ SMART-DS ``.csv`` load-shape files.
 from __future__ import annotations
 
 from bisect import bisect_right
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 import math
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -118,6 +121,8 @@ class HouseDHWBundle:
     mains_temp_f: List[float]
     start_steps_by_device: Dict[str, List[int]]
     appliance_events: List[Dict[str, Any]]
+    shadow_hot: List[float] = field(default_factory=list)
+    shadow_kw: Dict[str, List[float]] = field(default_factory=dict)
 
 
 @dataclass
@@ -250,92 +255,161 @@ def build_house_dhw_bundle(
     dhw_cfg: DHWProfileConfig,
     step_seconds: int,
     steps: int,
+    start_epoch: Optional[int] = None,
+    timezone: str = "UTC",
 ) -> HouseDHWBundle:
-    """Resample ``dhw-event-gen`` hot-water draws and extract ``cw``/``dw``/``dryer`` start steps."""
+    """Place generator wall-time events on the same absolute intervals as the feeder."""
     from dhw_event_gen import extract_appliance_start_times, resample_schedule_to_timeseries
 
-    dt_s = max(1, int(step_seconds))
-    n_steps = max(1, int(steps))
-    result = get_or_generate_house_schedule(house_id, dhw_cfg, dt_s * n_steps)
-
-    ts_df = resample_schedule_to_timeseries(result, timestep_sec=dt_s)
-    if ts_df.empty:
-        return HouseDHWBundle(
-            house_id=house_id,
-            dhw_profile=dhw_cfg,
-            step_seconds=dt_s,
-            steps=n_steps,
-            timestamps=["" for _ in range(n_steps)],
-            hot_volume_gal=[0.0 for _ in range(n_steps)],
-            mains_temp_f=[58.0 for _ in range(n_steps)],
-            start_steps_by_device={"cw": [], "dw": [], "dryer": []},
-            appliance_events=[],
+    zone = ZoneInfo(timezone)
+    dt = int(step_seconds)
+    if dt <= 0 or steps <= 0:
+        raise ValueError("Expected positive DHW timestep and horizon")
+    if start_epoch is None:
+        start_epoch = int(
+            (datetime(2007, 1, 1, tzinfo=zone) + timedelta(days=dhw_cfg.start_day - 1)).timestamp()
         )
+    times = [datetime.fromtimestamp(start_epoch + i * dt, zone) for i in range(steps)]
+    last = datetime.fromtimestamp(start_epoch + steps * dt - 1, zone).date()
+    hot = [0.0] * steps
+    mains = [58.0] * steps
+    starts = {"cw": [], "dw": [], "dryer": []}
+    events = []
+    day = times[0].date()
+    while day <= last:
+        # The reference calendar is non-leap. Repeat Feb 28 on leap day.
+        ref = day.replace(year=2007, day=28 if (day.month, day.day) == (2, 29) else day.day)
+        cfg = replace(dhw_cfg, start_day=ref.timetuple().tm_yday, num_days=1)
+        result = get_or_generate_house_schedule(house_id, cfg, 86400)
+        ts = resample_schedule_to_timeseries(result, timestep_sec=3600)
+        if not ts.empty:
+            for i, instant in enumerate(times):
+                if instant.date() == day:
+                    mains[i] = float(ts["mains_temp_f"].iloc[instant.hour % len(ts)])
 
-    t0 = ts_df["timestamp"].iloc[0]
-    raw_ts = [ts.isoformat() for ts in ts_df["timestamp"]]
-    raw_hot = [round(max(0.0, float(v)), 5) for v in ts_df["hot_volume_gal"]]
-    raw_mains = [round(float(v), 3) for v in ts_df["mains_temp_f"]]
+        def offset(stamp):
+            local = datetime.combine(day, stamp.time(), zone)
+            return local.timestamp() - start_epoch
 
-    # Tile cleanly if steps exceed the generated day count (e.g. near day 365).
-    timestamps = [raw_ts[i % len(raw_ts)] for i in range(n_steps)]
-    hot_vol = [raw_hot[i % len(raw_hot)] for i in range(n_steps)]
-    mains_f = [raw_mains[i % len(raw_mains)] for i in range(n_steps)]
-
-    app_df = extract_appliance_start_times(result)
-    starts_by_dev: Dict[str, List[int]] = {"cw": [], "dw": [], "dryer": []}
-    events: List[Dict[str, Any]] = []
-
-    if not app_df.empty:
-        for _, row in app_df.iterrows():
-            dev = str(row["device"]).strip().lower()
-            if dev not in starts_by_dev:
+        fills = {}
+        for row in result.events_df.itertuples():
+            if row.start_time.date() != ref:
                 continue
-            start_dt = row["start_time"]
-            end_dt = row["end_time"]
-            dur_s = max(float(dt_s), float(row["duration_sec"]))
-            st_step = int(max(0.0, (start_dt - t0).total_seconds()) // dt_s)
-            if st_step >= n_steps:
+            begin = offset(row.start_time)
+            end = begin + row.duration_sec
+            for i in range(max(0, math.floor(begin / dt)), min(steps, math.ceil(end / dt))):
+                seconds = min(end, (i + 1) * dt) - max(begin, i * dt)
+                volume = seconds * row.flow_rate_hot_gpm / 60
+                hot[i] += volume
+                fills.setdefault(row.load_id, []).append((i, volume))
+
+        for row in extract_appliance_start_times(result).itertuples():
+            role = row.device.lower()
+            if role not in starts or row.start_time.date() != ref:
                 continue
-            # Ensure visual timeline span reflects actual cycle duration in steps.
-            default_stages = len(
-                default_appliance_cycle_kw(
-                    dev,
-                    step_seconds=dt_s,
-                    dryer_duration_min=dhw_cfg.dryer_duration_min,
-                )
+            begin = offset(row.start_time)
+            idx = math.floor(begin / dt)
+            if not 0 <= idx < steps:
+                continue
+            stages = len(
+                default_appliance_cycle_kw(role, step_seconds=dt, dryer_duration_min=cfg.dryer_duration_min)
             )
-            dur_steps = max(default_stages, int(math.ceil(dur_s / float(dt_s))))
-            en_step = min(n_steps, st_step + max(1, dur_steps))
-            starts_by_dev[dev].append(st_step)
+            starts[role].append(idx)
             events.append(
                 {
-                    "load_id": str(row["load_id"]),
-                    "device": dev,
-                    "start_step": st_step,
-                    "end_step": en_step,
-                    "start_time": start_dt.isoformat(),
-                    "end_time": end_dt.isoformat() if end_dt is not None else "",
-                    "duration_min": round(max(dur_s, dur_steps * dt_s) / 60.0, 2),
-                    "hot_volume_gal": round(float(row["hot_volume_gal"]), 3),
+                    "load_id": row.load_id,
+                    "device": role,
+                    "start_step": idx,
+                    "end_step": min(steps, idx + stages),
+                    "start_time": datetime.fromtimestamp(start_epoch + begin, zone).isoformat(),
+                    "end_time": datetime.fromtimestamp(
+                        start_epoch + begin + row.duration_sec, zone
+                    ).isoformat(),
+                    "duration_min": stages * dt / 60,
+                    "hot_volume_gal": float(row.hot_volume_gal),
+                    "fills": fills.get(row.load_id, []),
                 }
             )
+        day += timedelta(days=1)
 
-    for dev in starts_by_dev:
-        starts_by_dev[dev].sort()
-    events.sort(key=lambda e: (int(e["start_step"]), str(e["device"])))
-
+    for indices in starts.values():
+        indices.sort()
+    events.sort(key=lambda e: e["start_step"])
     return HouseDHWBundle(
-        house_id=house_id,
-        dhw_profile=dhw_cfg,
-        step_seconds=dt_s,
-        steps=n_steps,
-        timestamps=timestamps,
-        hot_volume_gal=hot_vol,
-        mains_temp_f=mains_f,
-        start_steps_by_device=starts_by_dev,
-        appliance_events=events,
+        house_id, dhw_cfg, dt, steps, [t.isoformat() for t in times], hot, mains, starts, events
     )
+
+
+class HouseEvents:
+    """Mutable execution state, shared only within one house and one trajectory."""
+
+    def __init__(self, bundle):
+        self.bundle = bundle
+        self.hot = bundle.hot_volume_gal.copy()
+        self.cycles = {}
+        self.dryer = None
+        self.delay = math.ceil(bundle.dhw_profile.dryer_delay_min * 60 / bundle.step_seconds)
+
+    def attach(self, model):
+        model.events = self
+        if not isinstance(model, CycleApplianceModel):
+            return
+        role = model.appliance_role
+        if role == "dryer":
+            self.dryer = model
+        else:
+            if role in self.cycles:
+                raise ValueError(f"Ambiguous {role} event ownership in house {self.bundle.house_id}")
+            queue = self.cycles[role] = deque()
+            for event in self.bundle.appliance_events:
+                if event["device"] != role:
+                    continue
+                stages = [0.0] * len(model.cycle_kw)
+                for idx, gallons in event["fills"]:
+                    self.hot[idx] -= gallons
+                    stages[min(len(stages) - 1, idx - event["start_step"])] += gallons
+                queue.append(stages)
+        if self.dryer is not None and "cw" in self.cycles:
+            self.dryer.set_scheduled_starts([])
+
+    def run_stage(self, role, idx, stage, count):
+        queue = self.cycles.get(role)
+        if not queue:
+            return
+        self.hot[idx] += queue[0][stage]
+        if stage == count - 1:
+            queue.popleft()
+            if role == "cw" and self.dryer and self.bundle.dhw_profile.include_dryer:
+                release = idx + 1 + self.delay
+                self.dryer.queue_start(release)
+
+    def hot_gallons(self, idx):
+        return max(0, self.hot[idx])
+
+
+def reconcile_loads(houses, shadow, step, seconds, original):
+    """Subtract the sum for each physical load once and report unreconciled energy."""
+    groups = {}
+    for house in houses:
+        groups.setdefault(house.load_name.lower(), []).append(house)
+    updates, warnings = {}, []
+    for name, group in groups.items():
+        demand = sum(shadow[h.house_id][step] for h in group)
+        source = original(name, step, start_day=group[0].dhw_profile.start_day)
+        updates[name] = max(0, source - demand)
+        if demand > source:
+            warnings.append(
+                dict(
+                    step=step,
+                    load_name=name,
+                    orig_kw=source,
+                    der_uncoord_kw=demand,
+                    house_ids=[h.house_id for h in group],
+                    clamped_kw=0,
+                    mismatch_kwh=(demand - source) * seconds / 3600,
+                )
+            )
+    return updates, warnings
 
 
 def attach_house_dhw_to_model(
@@ -346,6 +420,7 @@ def attach_house_dhw_to_model(
     bundle: HouseDHWBundle,
     step_seconds: int,
     disaggregated: bool = True,
+    events: Optional[HouseEvents] = None,
 ) -> bool:
     """Wire a house's shared ``HouseDHWBundle`` into a DER's physical model.
 
@@ -364,12 +439,15 @@ def attach_house_dhw_to_model(
             model.t_min_c = round(setpoint_c - 3.2, 3)
             if "t_init_c" not in model_params:
                 model.t_in_c = round(setpoint_c - 0.4, 3)
+        model.delivery_c = fahrenheit_to_celsius(bundle.dhw_profile.tank_temp_f)
         model.disaggregated = bool(disaggregated)
         model.set_dhw_timeseries(
             bundle.hot_volume_gal,
             bundle.mains_temp_f,
             reset_standby="thermostat_on" not in model_params,
         )
+        if events is not None:
+            events.attach(model)
         return True
 
     if isinstance(model, CycleApplianceModel) and role in ("cw", "dw", "dryer"):
@@ -389,6 +467,8 @@ def attach_house_dhw_to_model(
             )
             model.rated_kw = max(model.cycle_kw) if model.cycle_kw else model.rated_kw
         model.set_scheduled_starts(bundle.start_steps_by_device.get(role, []))
+        if events is not None:
+            events.attach(model)
         return True
 
     return False
@@ -415,6 +495,7 @@ def compute_house_uncoordinated_kw(
     }
     tank_temp_c: List[float] = []
 
+    events = HouseEvents(bundle)
     shadow_models: List[Tuple[str, DERPhysicalModel]] = []
     for der_type, app_role, raw_params in der_specs:
         role = effective_appliance_role(der_type, app_role)
@@ -434,10 +515,11 @@ def compute_house_uncoordinated_kw(
             model_params=params,
             bundle=bundle,
             step_seconds=dt_s,
-            disaggregated=True,
+            disaggregated=True, events=events,
         ):
             shadow_models.append((role, model))
 
+    shadow_models.sort(key=lambda item: item[0] == "water_heater")
     for step_idx in range(n_steps):
         epoch_s = int(start_epoch) + step_idx * dt_s
         wh_temps: List[float] = []
@@ -457,13 +539,17 @@ def compute_house_uncoordinated_kw(
             )
             # out.actual_kw <= 0 for disaggregated loads consuming from the grid.
             consumed_kw = max(0.0, -float(out.actual_kw))
-            total_kw[step_idx] = round(total_kw[step_idx] + consumed_kw, 4)
-            device_kw[role][step_idx] = round(device_kw[role][step_idx] + consumed_kw, 4)
+            total_kw[step_idx] += consumed_kw
+            device_kw[role][step_idx] += consumed_kw
             if role == "water_heater" and "t_in_c" in out.internal_state:
                 wh_temps.append(float(out.internal_state["t_in_c"]))
         if wh_temps:
             tank_temp_c.append(round(sum(wh_temps) / len(wh_temps), 3))
 
+    # Freeze the reference before any controlled run. Deferred loads and fills
+    # can then diverge without changing the reference clock.
+    bundle.shadow_hot = events.hot.copy()
+    bundle.shadow_kw = device_kw
     return total_kw, device_kw, tank_temp_c
 
 

@@ -479,6 +479,30 @@ def _validate_manifest(ders):
     validate_identities((key, d["cert"], d["lfdi"], d["sfdi"]) for key, d in ders.items())
 
 
+def index_loads(loads):
+    """Index service terminals once, even for large residential feeders."""
+    by_bus = {}
+    for name, (terminal, _, _) in loads.items():
+        base, *nodes = terminal.lower().split(".")
+        by_bus.setdefault(base, {})[name.lower()] = nodes
+    return by_bus
+
+
+def resolve_load_name(bus, by_bus, requested=""):
+    """Match only an unambiguous Load terminal on the specified bus."""
+    base, *nodes = bus.lower().split(".")
+    matches = []
+    for name, available in by_bus.get(base, {}).items():
+        if all(n in available for n in nodes):
+            matches.append(name)
+    key = requested.lower().removeprefix("load.")
+    if key in matches:
+        return key
+    if key and key != bus.lower():
+        return ""
+    return matches[0] if len(matches) == 1 else ""
+
+
 def distribute_fleet_on_graph(
     graph: Dict[str, Any],
     dist_cfg: Dict[str, Any],
@@ -486,6 +510,10 @@ def distribute_fleet_on_graph(
 ) -> Dict[str, Any]:
     """Deterministically distribute residential DERs across a FeederGraph dict."""
     cfg = normalize_fleet_distribution_config(dist_cfg)
+    loads = {}
+    if cfg["feeder_dss"]:
+        from egot_sim import _compile_circuit, _load_services
+        loads = index_loads(_load_services(_compile_circuit(cfg["feeder_dss"])))
     res_buses = _resolve_residential_buses(graph)
     if not res_buses:
         raise ValueError("Feeder graph contains no buses for distribution")
@@ -508,7 +536,7 @@ def distribute_fleet_on_graph(
         bedrooms = rng.randint(2, 4)
         houses[hid] = {
             "bus": bus_id,
-            "load_name": bus_id,
+            "load_name": resolve_load_name(bus_id, loads) if loads else b.get("load_name", ""),
             "dhw_profile": {
                 "enabled": True,
                 "bedrooms": bedrooms,
@@ -767,6 +795,7 @@ def main(argv: List[str] | None = None) -> int:
         dss_path = cfg.get("feeder_dss") or "model/IEEE13Nodeckt.dss"
         from export_feeder_graph import extract_feeder_graph
 
+        cfg["feeder_dss"] = dss_path
         graph = extract_feeder_graph(dss_path)
         topo = distribute_fleet_on_graph(graph, cfg, ssl_dir=args.ssl_dir)
     else:

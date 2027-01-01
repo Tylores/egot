@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, List
 
-from der_models import BatteryStorageModel, ETPThermalModel, SolarPVModel
+from der_models import BatteryStorageModel, ETPThermalModel, EVModel, SolarPVModel
 
 from .base import FeederContext, GridServiceAlgorithm, ParamSpec
 
@@ -142,9 +142,12 @@ class ReserveService(GridServiceAlgorithm):
                         break
                     a = assets[idx]
                     m = a.model
-                    if isinstance(m, ETPThermalModel):
-                        chosen_shed[a.der_id] = True
-                        remaining_shed = max(0.0, remaining_shed - a.rated_kw * 0.75)
+                    if isinstance(m, (ETPThermalModel, EVModel)):
+                        available = m.compute_flexibility(
+                            step_idx, epoch_s, feeder_ctx.step_seconds, "reserve").sheddable_kw
+                        if available > 0:
+                            chosen_shed[a.der_id] = True
+                            remaining_shed = max(0.0, remaining_shed - available)
                     elif isinstance(m, BatteryStorageModel) and a.flex_max_kw > 0.05:
                         dis = min(a.flex_max_kw, remaining_shed)
                         chosen_bess_kw[a.der_id] = dis
@@ -163,7 +166,7 @@ class ReserveService(GridServiceAlgorithm):
                     der_q[a.der_id] = 0.0
                     continue
 
-                m.compute_flexibility(step_idx, epoch_s, feeder_ctx.step_seconds, "reserve")
+                flex = m.compute_flexibility(step_idx, epoch_s, feeder_ctx.step_seconds, "reserve")
                 if in_event and chosen_shed.get(a.der_id, False):
                     out = m.step(feeder_ctx.step_seconds, epoch_s, "reserve", scheduled_kw=0.0, dr_shed_active=True)
                 elif in_event and a.der_id in chosen_bess_kw:
@@ -177,7 +180,7 @@ class ReserveService(GridServiceAlgorithm):
                 elif in_rebound and isinstance(m, ETPThermalModel) and rebound_damp > 0.05:
                     # Hold later cohorts offline briefly so post-DR thermal rebound stays flat
                     cohort_frac = (cohort_by_id[a.der_id] + 1) / 4.0
-                    hold_shed = rebound_progress < (cohort_frac * rebound_damp)
+                    hold_shed = rebound_progress < (cohort_frac * rebound_damp) and flex.sheddable_kw > 0
                     out = m.step(
                         feeder_ctx.step_seconds,
                         epoch_s,

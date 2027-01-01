@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, List
 
-from der_models import BatteryStorageModel, ETPThermalModel, SolarPVModel
+from der_models import BatteryStorageModel, ETPThermalModel, EVModel, SolarPVModel
 
 from .base import FeederContext, GridServiceAlgorithm, ParamSpec
 
@@ -111,7 +111,7 @@ class DayAheadService(GridServiceAlgorithm):
 
         for step_idx in range(feeder_ctx.steps):
             epoch_s = feeder_ctx.start_epoch + step_idx * feeder_ctx.step_seconds
-            hour = ((step_idx * feeder_ctx.step_seconds) / 3600.0) % 24.0
+            hour = feeder_ctx.backend.local_hour(step_idx)
             tou = _tou_price_signal(hour)
             base_val = feeder_ctx.base_kw[step_idx]
 
@@ -136,7 +136,7 @@ class DayAheadService(GridServiceAlgorithm):
                     der_q[a.der_id] = 0.0
                     continue
 
-                m.compute_flexibility(step_idx, epoch_s, feeder_ctx.step_seconds, "day-ahead")
+                flex = m.compute_flexibility(step_idx, epoch_s, feeder_ctx.step_seconds, "day-ahead")
                 sched_p = 0.0
                 dr_shed = False
                 scenario_mode = "day-ahead"
@@ -156,6 +156,8 @@ class DayAheadService(GridServiceAlgorithm):
                         sched_p = max(fmin, m.rated_kw * max(-1.0, drive))
                     else:
                         sched_p = 0.0
+                elif isinstance(m, EVModel):
+                    sched_p = fmax if tou > 0.2 else flex.bid_kw
                 elif isinstance(m, SolarPVModel):
                     sched_p, _ = m.available_power_kw(epoch_s)
                 elif isinstance(m, ETPThermalModel) and a.der_type == "water_heater":
@@ -163,7 +165,7 @@ class DayAheadService(GridServiceAlgorithm):
                     if 13.0 <= hour < 16.0 and preheat_c > 0.05 and m.t_in_c < (m.t_max_c + preheat_c):
                         # Force heating ON within preheat margin
                         sched_p = -m.rated_kw
-                    elif 16.0 <= hour < 21.0 and (price_w > 0.2 or peak_w > 0.2) and m.t_in_c > (m.t_min_c + 0.6):
+                    elif 16.0 <= hour < 21.0 and (price_w > 0.2 or peak_w > 0.2) and flex.sheddable_kw > 0:
                         dr_shed = True
                         scenario_mode = "reserve"
                     else:

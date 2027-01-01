@@ -40,6 +40,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 import ipaddress
 import json
 import logging
@@ -65,6 +66,7 @@ if _SCRIPT_DIR not in sys.path:
 from der_models import (  # noqa: E402
     DERFlexibility,
     DERPhysicalModel,
+    EVModel,
     create_der_model,
     reservation_wh,
 )
@@ -73,6 +75,8 @@ from dhw_coupling import (  # noqa: E402
     HouseConfig,
     HouseDHWBundle,
     OpenDSSLoadProfile,
+    HouseEvents,
+    reconcile_loads,
     attach_house_dhw_to_model,
     build_house_dhw_bundle,
     capture_opendss_loads,
@@ -80,7 +84,7 @@ from dhw_coupling import (  # noqa: E402
     effective_appliance_role,
     effective_house_id_for_der,
 )
-from gen_topology import derive_ids_from_cert, validate_identities  # noqa: E402
+from gen_topology import derive_ids_from_cert, index_loads, resolve_load_name, validate_identities  # noqa: E402
 
 try:
     import requests
@@ -165,6 +169,8 @@ _PHYSICS_PARAM_KEYS: Tuple[str, ...] = (
     "cycle_kw",
     "cycle_index",
     "auto_restart",
+    "plug_in_hour", "plugin_hour", "departure_hour", "departure_soc", "departure_energy_kwh",
+    "v2g_enabled", "connection_intervals", "tank_temp_f", "tank_volume_gal", "min_on_minutes", "min_off_minutes",
 )
 
 _DEFAULT_RATED_KW_BY_TYPE: Dict[str, float] = {
@@ -306,6 +312,7 @@ class TopologyConfig:
     ders: Dict[str, DERConfig]
     houses: Dict[str, HouseConfig] = field(default_factory=dict)
     mtls_mode: str = "per_der"
+    timezone: str = "UTC"
 
     def validate_manifest(self) -> None:
         if self.mtls_mode != "per_der" or not self.ders:
@@ -416,11 +423,11 @@ def load_topology(topology_path: str, require_certs: bool = True) -> TopologyCon
             eff_role,
             _DEFAULT_RATED_KW_BY_TYPE.get(der_type, 10.0),
         )
-        rated_kw = float(cfg.get("rated_kw", default_rated))
+        nested_params = cfg.get("model_params") or {}
+        rated_kw = float(cfg.get("rated_kw", nested_params.get("rated_kw", default_rated)))
         rated_kvar = float(cfg.get("rated_kvar", round(0.5 * rated_kw, 3) if der_type else 5.0))
 
         model_params: Dict[str, Any] = {}
-        nested_params = cfg.get("model_params")
         if isinstance(nested_params, dict):
             model_params.update(nested_params)
         for p_key in _PHYSICS_PARAM_KEYS:
@@ -501,6 +508,7 @@ def load_topology(topology_path: str, require_certs: bool = True) -> TopologyCon
         node_capacities=node_capacities,
         ders=ders,
         houses=houses,
+        timezone=raw.get("timezone", "UTC"),
     )
     if require_certs:
         topology.validate_manifest()
@@ -1596,9 +1604,9 @@ def _terminal_power(dss: Any, index: int) -> Tuple[float, float]:
     return p, q
 
 
-def _epoch_seconds(epoch: int) -> int:
-    dt = datetime.fromtimestamp(epoch, timezone.utc)
-    return int((dt - datetime(dt.year, 1, 1, tzinfo=timezone.utc)).total_seconds())
+def _epoch_seconds(epoch: int, zone=timezone.utc) -> int:
+    dt = datetime.fromtimestamp(epoch, zone)
+    return int((dt - datetime(dt.year, 1, 1, tzinfo=zone)).total_seconds())
 
 
 def _load_services(dss: Any) -> Dict[str, Tuple[str, str, int]]:
@@ -1634,6 +1642,14 @@ class OpenDSSBackend(CircuitBackend):
         self._dss = dss = compiled if compiled is not None else _compile_circuit(dss_file)
         self._load_profiles: Dict[str, OpenDSSLoadProfile] = capture_opendss_loads(dss, step_seconds)
         loads = _load_services(dss)
+        self.zone = ZoneInfo(topology.timezone)
+        load_index = index_loads(loads)
+        self.matched_houses = set()
+        for house in topology.houses.values():
+            match = resolve_load_name(house.bus, load_index, house.load_name)
+            if match:
+                house.load_name = match
+                self.matched_houses.add(house.house_id)
         by_bus = {}
         for service in loads.values():
             by_bus.setdefault(service[0].split(".")[0], set()).add(service)
@@ -1679,7 +1695,8 @@ class OpenDSSBackend(CircuitBackend):
         self.set_epoch(start_epoch)
 
     def set_epoch(self, epoch: Optional[int]) -> None:
-        offset = _epoch_seconds(epoch) if epoch is not None else 0
+        self._epoch = epoch
+        offset = _epoch_seconds(epoch, self.zone) if epoch is not None else 0
         if getattr(self, "_offset_s", None) == offset:
             return
         self._offset_s = offset
@@ -1717,9 +1734,15 @@ class OpenDSSBackend(CircuitBackend):
         # DSS recomputes kvar from power factor when kW is set. Restore Q last.
         self._dss.Loads.kvar(kvar)
 
+    def _profile_offset(self, step_idx):
+        if self._epoch is None:
+            return self._offset_s
+        elapsed = step_idx * self.step_seconds
+        return _epoch_seconds(self._epoch + elapsed, self.zone) - elapsed
+
     def _replay_shapes(self, step_idx: int) -> None:
         for key, profile in self._replay.items():
-            self._write_load(key, *profile.power_at(step_idx, self.step_seconds, offset_s=self._offset_s))
+            self._write_load(key, *profile.power_at(step_idx, self.step_seconds, offset_s=self._profile_offset(step_idx)))
 
     def prepare_disaggregated_load(self, load_name: str) -> bool:
         key = load_name.strip().lower()
@@ -1739,7 +1762,7 @@ class OpenDSSBackend(CircuitBackend):
         prof = self._load_profiles.get((load_name or "").strip().lower())
         if prof is None:
             return 0.0
-        p, _ = prof.power_at(step_idx, step_seconds, start_day, offset_s=self._offset_s)
+        p, _ = prof.power_at(step_idx, step_seconds, start_day, offset_s=self._profile_offset(step_idx))
         return max(0.0, p)
 
     def set_load_kw(
@@ -1749,7 +1772,7 @@ class OpenDSSBackend(CircuitBackend):
         if prof is None:
             return
         if kvar is None:
-            _, kvar = prof.power_at(step_idx, self.step_seconds, offset_s=self._offset_s)
+            _, kvar = prof.power_at(step_idx, self.step_seconds, offset_s=self._profile_offset(step_idx))
         self._write_load(prof.dss_name.lower(), max(float(kw), 0.0), float(kvar))
 
     def get_active_load_kw(self, load_name: str) -> Optional[float]:
@@ -1773,7 +1796,7 @@ class OpenDSSBackend(CircuitBackend):
     def solve(self, step_idx: int) -> SolveSnapshot:
         dss = self._dss
         self._replay_shapes(step_idx)
-        dss.Solution.DblHour((self._offset_s + step_idx * self.step_seconds) / 3600)
+        dss.Solution.DblHour((self._profile_offset(step_idx) + step_idx * self.step_seconds) / 3600)
         dss.Solution.Solve()
         _require_solution(dss)
         bus_pu, mags = _voltages(dss, self.services)
@@ -2301,8 +2324,10 @@ class LiveCoSimulator:
                 else list(DEFAULT_VOLT_VAR_POINTS)
             )
             m_params = dict(der_cfg.model_params)
-            m_params.setdefault("step_seconds", self.step_seconds)
-            phys_model = create_der_model(der_cfg.der_type, m_params)
+            m_params["step_seconds"] = self.step_seconds
+            m_params["timezone"] = topology.timezone
+            m_params.setdefault("rated_kw", der_cfg.rated_kw)
+            phys_model = create_der_model(der_cfg.der_type, m_params) if der_cfg.der_type else None
             self.states[der_id] = DERRuntimeState(
                 config=der_cfg,
                 session=sess,
@@ -2321,22 +2346,25 @@ class LiveCoSimulator:
         self.disaggregated_houses: List[HouseConfig] = []
         self.missing_house_loads: List[Dict[str, str]] = []
 
+        members = {}
+        for _, st in sorted(self.states.items()):
+            members.setdefault(st.config.effective_house_id, []).append(st)
+        self.physics_order = sorted(self.states.items(), key=lambda item: item[1].config.der_type == "water_heater")
         for house_id, house_cfg in sorted(self.topology.houses.items()):
             if not house_cfg.dhw_profile.enabled:
                 continue
-            member_states = [
-                st
-                for _, st in sorted(self.states.items())
-                if st.config.effective_house_id == house_id
-            ]
+            member_states = members.get(house_id)
             if not member_states:
                 continue
             bundle = build_house_dhw_bundle(
                 house_id=house_id,
                 dhw_cfg=house_cfg.dhw_profile,
                 step_seconds=self.step_seconds,
-                steps=self.steps,
+                steps=self.steps, start_epoch=self.start_epoch, timezone=topology.timezone,
             )
+            events = HouseEvents(bundle)
+            matched = (not isinstance(self.circuit, OpenDSSBackend) or house_id in self.circuit.matched_houses)
+            enabled = matched and self.circuit.prepare_disaggregated_load(house_cfg.load_name)
             self.house_bundles[house_id] = bundle
 
             member_specs: List[Tuple[str, str, Dict[str, Any]]] = []
@@ -2348,7 +2376,7 @@ class LiveCoSimulator:
                     model_params=st.config.model_params,
                     bundle=bundle,
                     step_seconds=self.step_seconds,
-                    disaggregated=True,
+                    disaggregated=enabled, events=events,
                 )
                 member_specs.append(
                     (
@@ -2368,8 +2396,7 @@ class LiveCoSimulator:
             self.house_uncoord_kw[house_id] = uncoord_kw
             self.house_device_uncoord_kw[house_id] = dev_kw
 
-            if self.circuit.has_load(house_cfg.load_name):
-                self.circuit.prepare_disaggregated_load(house_cfg.load_name)
+            if enabled:
                 self.disaggregated_houses.append(house_cfg)
                 logger.info(
                     "Option B disaggregation active for house '%s' -> Load.%s (bus=%s, seed=%d)",
@@ -2379,9 +2406,9 @@ class LiveCoSimulator:
                     house_cfg.dhw_profile.seed,
                 )
             else:
-                logger.info(
+                logger.warning(
                     "Option B fallback: House '%s' mapped to Load.%s (not found in feeder '%s'); "
-                    "applying DER actual_kw directly without base-load subtraction.",
+                    "leaving the original load intact and applying incremental changes only.",
                     house_id,
                     house_cfg.load_name,
                     self.topology.feeder,
@@ -2501,9 +2528,9 @@ class LiveCoSimulator:
         if not der.schedule:
             return base_kw
 
-        utc_hour: Optional[int] = None
+        local_hour: Optional[int] = None
         if step_epoch is not None:
-            utc_hour = datetime.fromtimestamp(step_epoch, tz=timezone.utc).hour
+            local_hour = datetime.fromtimestamp(step_epoch, tz=ZoneInfo(self.topology.timezone)).hour
 
         for win in der.schedule:
             matched = False
@@ -2514,10 +2541,10 @@ class LiveCoSimulator:
                     matched = step_idx == st_step
                 else:
                     matched = st_step <= step_idx < en_step
-            elif utc_hour is not None and ("start_hour" in win or "end_hour" in win):
+            elif local_hour is not None and ("start_hour" in win or "end_hour" in win):
                 st_hr = int(win.get("start_hour", 0))
                 en_hr = int(win.get("end_hour", 24))
-                matched = st_hr <= utc_hour < en_hr
+                matched = st_hr <= local_hour < en_hr
 
             if matched:
                 if "kw" in win and win["kw"] is not None:
@@ -2561,7 +2588,11 @@ class LiveCoSimulator:
                 bid_kw = self._apply_schedule_window(
                     st.config, flex.bid_kw, step_idx, step_epoch
                 )
-                if st.model is not None and hasattr(st.model, "clamp_power_kw"):
+                if isinstance(st.model, EVModel) and self.scenario not in ("blackstart", "reserve"):
+                    low, high = st.model.bounds(step_epoch, self.step_seconds)
+                    if self.scenario != "baseline":
+                        bid_kw = max(low, min(high, bid_kw))
+                elif hasattr(st.model, "clamp_power_kw"):
                     bid_kw = round(st.model.clamp_power_kw(bid_kw, self.step_seconds), 3)  # type: ignore[attr-defined]
                 elif bid_kw and (bid_kw * flex.bid_kw <= 0 or abs(bid_kw) > abs(flex.bid_kw)):
                     raise ValueError(f"Schedule exceeds feasible one-step power for {der_id}")
@@ -2852,7 +2883,8 @@ class LiveCoSimulator:
             # Strictly single-threaded physics state step, Volt-Var evaluation & OpenDSS solve.
             pre_bus_pu = self.circuit.get_bus_voltages_pu()
             der_dispatch: Dict[str, Tuple[float, float, float]] = {}  # (sched_kw, actual_kw, q_kvar)
-            for der_id, st in self.states.items():
+            # Appliance stages release their water fills before integrating tanks.
+            for der_id, st in self.physics_order:
                 sched_kw = float(ctrl_by_der[der_id]["scheduled_kw"])
                 dr_active = ctrl_by_der[der_id]["active_dr_mrid"] is not None
                 bus_v_pu = pre_bus_pu[self.circuit.voltage_key(st.config)]
@@ -2883,6 +2915,9 @@ class LiveCoSimulator:
                             "epoch": step_epoch,
                             "der_type": st.config.der_type or "generic",
                             "raw_physical_kw": outcome.baseline_kw,
+                            "physical_kw": outcome.physical_kw,
+                            "relief_kw": outcome.relief_kw,
+                            "baseline_kw": outcome.baseline_kw,
                             "esi_bid_kw": outcome.esi_bid_kw,
                             "scheduled_kw": round(sched_kw, 4),
                             "internal_state": outcome.internal_state,
@@ -2909,37 +2944,14 @@ class LiveCoSimulator:
                 self.circuit.set_der_power(der_id, kw=actual_kw, kvar=q_kvar)
                 der_dispatch[der_id] = (sched_kw, actual_kw, q_kvar)
 
-            # Option B Disaggregated Base Load update:
-            # Load.<load_name>.kW = max(0.0, P_orig(t) - P_der_uncoord(t))
-            for house_cfg in self.disaggregated_houses:
-                p_orig = self.circuit.get_original_load_kw(
-                    house_cfg.load_name,
-                    step_idx,
-                    self.step_seconds,
-                    start_day=house_cfg.dhw_profile.start_day,
-                )
-                p_uncoord = self.house_uncoord_kw[house_cfg.house_id][step_idx]
-                if p_uncoord > p_orig + 1e-6:
-                    clamp_warnings.append(
-                        {
-                            "step": step_idx,
-                            "house_id": house_cfg.house_id,
-                            "load_name": house_cfg.load_name,
-                            "orig_kw": round(p_orig, 4),
-                            "der_uncoord_kw": round(p_uncoord, 4),
-                            "clamped_kw": 0.0,
-                        }
-                    )
-                    logger.warning(
-                        "Option B clamp on step %d for house '%s' (Load.%s): P_der_uncoord=%.3f kW > P_orig=%.3f kW; clamped to 0.0 kW",
-                        step_idx,
-                        house_cfg.house_id,
-                        house_cfg.load_name,
-                        p_uncoord,
-                        p_orig,
-                    )
-                p_disagg = max(0.0, p_orig - p_uncoord)
-                self.circuit.set_load_kw(house_cfg.load_name, p_disagg, step_idx=step_idx)
+            updates, mismatches = reconcile_loads(
+                self.disaggregated_houses, self.house_uncoord_kw, step_idx, self.step_seconds,
+                lambda name, idx, start_day: self.circuit.get_original_load_kw(
+                    name, idx, self.step_seconds, start_day),
+            )
+            clamp_warnings.extend(mismatches)
+            for name, residual in updates.items():
+                self.circuit.set_load_kw(name, residual, step_idx=step_idx)
 
             snap = self.circuit.solve(step_idx)
             # Both MUP clients and the interval energy integrals use the same solved terminal.
@@ -3285,6 +3297,7 @@ class LiveCoSimulator:
                     for h in self.disaggregated_houses
                 ],
                 "missing_loads": self.missing_house_loads,
+                "clamped_energy_kwh": sum(w["mismatch_kwh"] for w in clamp_warnings),
                 "clamp_warning_count": len(clamp_warnings),
                 "clamp_warnings": clamp_warnings,
             },

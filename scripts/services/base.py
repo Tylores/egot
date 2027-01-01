@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import math
 import os
 import statistics
@@ -21,12 +22,15 @@ from egot_sim import (  # noqa: E402
     TopologyConfig,
     _compile_circuit,
     _load_services,
+    _PHYSICS_PARAM_KEYS,
+    _DEFAULT_RATED_KW_BY_TYPE,
 )
 from der_models import (  # noqa: E402
     BatteryStorageModel,
     CycleApplianceModel,
     DERPhysicalModel,
     ETPThermalModel,
+    EVModel,
     SolarPVModel,
     create_der_model,
 )
@@ -34,6 +38,8 @@ from dhw_coupling import (  # noqa: E402
     DHWProfileConfig,
     HouseConfig,
     HouseDHWBundle,
+    HouseEvents,
+    reconcile_loads,
     attach_house_dhw_to_model,
     build_house_dhw_bundle,
     compute_house_uncoordinated_kw,
@@ -119,6 +125,7 @@ class _HeadlessDSSBackend:
         steps: int,
         start_epoch: int = 0,
         compiled: Any = None,
+        timezone: str = "UTC",
     ) -> None:
         self.step_seconds = int(step_seconds)
         self.steps = int(steps)
@@ -126,6 +133,7 @@ class _HeadlessDSSBackend:
         self.feeder_name = "Synthetic-Residential-Feeder"
         self._path = os.path.abspath(dss_path) if dss_path else None
         self._epoch = start_epoch
+        self.zone = ZoneInfo(timezone)
         self._prepared: set[str] = set()
         self._started = False
         self._buses: List[str] = []
@@ -134,7 +142,7 @@ class _HeadlessDSSBackend:
 
         if self._path:
             self._topology = TopologyConfig(
-                feeder=self._path, default_kv=0, node_capacities={}, houses=houses,
+                feeder=self._path, timezone=timezone, default_kv=0, node_capacities={}, houses=houses,
                 ders={
                     a.der_id: DERConfig(
                         a.der_id, a.bus, a.kv, a.phases, "", "", "", "",
@@ -163,12 +171,16 @@ class _HeadlessDSSBackend:
             # Smooth residential feeder diurnal load curve (kW) scaled by home count
             n_homes = max(4, len(houses) or len(all_buses))
             for t in range(self.steps):
-                hour = ((t * self.step_seconds) / 3600.0) % 24.0
+                hour = self.local_hour(t)
                 # Morning bump (~8h) + evening peak (~18.5h)
                 morning = 0.45 * math.exp(-((hour - 8.0) ** 2) / 5.0)
                 evening = 1.15 * math.exp(-((hour - 18.5) ** 2) / 7.5)
                 base_per_home = 1.15 + morning + evening
                 self._synthetic_base_kw.append(round(n_homes * base_per_home, 4))
+
+    def local_hour(self, step_idx):
+        now = datetime.fromtimestamp(self._epoch + step_idx * self.step_seconds, self.zone)
+        return now.hour + now.minute / 60 + now.second / 3600
 
     def _init_circuit(self, compiled: Any = None) -> None:
         self._electrical = OpenDSSBackend(
@@ -188,6 +200,8 @@ class _HeadlessDSSBackend:
         return self.is_opendss and self._electrical.has_load(load_name)
 
     def prepare_disaggregated_load(self, load_name: str) -> bool:
+        if load_name in self._prepared:
+            return True
         if self.is_opendss and self._electrical.prepare_disaggregated_load(load_name):
             self._prepared.add(load_name)
             return True
@@ -235,7 +249,7 @@ class _HeadlessDSSBackend:
                 bus_p[b] = bus_p.get(b, 0.0) + p_kw
                 bus_q[b] = bus_q.get(b, 0.0) + der_q_kvar.get(der_id, 0.0)
 
-        hour = ((step_idx * self.step_seconds) / 3600.0) % 24.0
+        hour = self.local_hour(step_idx)
         # Midday solar voltage rise + evening peak voltage sag
         solar_rise = 0.042 * math.exp(-((hour - 13.0) ** 2) / 5.5)
         peak_sag = -0.058 * math.exp(-((hour - 18.5) ** 2) / 6.5)
@@ -300,6 +314,7 @@ class FeederContext:
     backend: _HeadlessDSSBackend
 
     # Precomputed 24h uncoordinated baseline trace for apples-to-apples comparisons
+    mismatch_kwh: Dict[int, float] = field(default_factory=dict)
     base_kw: List[float] = field(default_factory=list)
     base_v_min_pu: List[float] = field(default_factory=list)
     base_v_med_pu: List[float] = field(default_factory=list)
@@ -321,11 +336,14 @@ class FeederContext:
         """Instantiate fresh deterministic DERPhysicalModel objects attached to cached house DHW bundles."""
         self.backend.start_evaluation()
         assets: List[DERAsset] = []
+        events = {hid: HouseEvents(b) for hid, b in self.house_bundles.items()}
+        confirmed = {h.house_id for h in self.disaggregated_houses}
         for spec in self.asset_specs:
             der_type = str(spec["der_type"])
             app_role = str(spec["appliance_role"])
             params = dict(spec["model_params"])
             params["step_seconds"] = self.step_seconds
+            params["timezone"] = self.backend.zone.key
             eff_type = "appliance" if app_role in ("cw", "dw", "dryer") else der_type
             model = create_der_model(eff_type, params)
             house_id = str(spec["house_id"])
@@ -338,7 +356,7 @@ class FeederContext:
                     model_params=params,
                     bundle=bundle,
                     step_seconds=self.step_seconds,
-                    disaggregated=True,
+                    disaggregated=house_id in confirmed, events=events[house_id],
                 )
             assets.append(
                 DERAsset(
@@ -355,24 +373,22 @@ class FeederContext:
                     model=model,
                 )
             )
-        return assets
+        return sorted(assets, key=lambda a: a.der_type == "water_heater")
 
     def load_updates_for_step(self, step_idx: int) -> Dict[str, float]:
         """Compute Option B disaggregated Load.<name>.kW = max(0, P_orig - P_der_uncoord)."""
-        if not self.disaggregated_houses:
-            return {}
-        updates: Dict[str, float] = {}
-        for h in self.disaggregated_houses:
-            p_orig = self.backend.get_original_load_kw(
-                h.load_name, step_idx, start_day=h.dhw_profile.start_day
-            )
-            p_uncoord = self.house_uncoord_kw.get(h.house_id, [0.0] * self.steps)[step_idx]
-            updates[h.load_name] = max(0.0, p_orig - p_uncoord)
+        updates, warnings = reconcile_loads(
+            self.disaggregated_houses, self.house_uncoord_kw, step_idx, self.step_seconds,
+            self.backend.get_original_load_kw,
+        )
+        self.mismatch_kwh[step_idx] = sum(w["mismatch_kwh"] for w in warnings)
         return updates
 
     def compute_flex_bounds(self, asset: DERAsset, step_idx: int, epoch_s: int) -> Tuple[float, float]:
         """Return feasible (flex_min_kw, flex_max_kw) in OpenDSS sign (+inject, -load)."""
         m = asset.model
+        if isinstance(m, EVModel):
+            return m.bounds(epoch_s, self.step_seconds)
         if isinstance(m, BatteryStorageModel):
             return (-round(m.max_charge_kw(self.step_seconds), 3), round(m.max_discharge_kw(self.step_seconds), 3))
         if isinstance(m, SolarPVModel):
@@ -528,6 +544,9 @@ class FeederContext:
             },
             "meta": {
                 "feeder": self.feeder_name,
+                "timezone": self.backend.zone.key,
+                "clamped_energy_kwh": sum(self.mismatch_kwh.values()),
+                "unmatched_houses": sorted(set(self.houses) - {h.house_id for h in self.disaggregated_houses}),
                 "feeder_path": self.feeder_path or "",
                 "backend": "opendss" if self.backend.is_opendss else "synthetic_lindistflow",
                 "homes": self.home_count,
@@ -619,8 +638,8 @@ def build_feeder_context(
     n_steps = max(4, int(steps))
     dt_s = max(60, int(step_seconds))
 
-    t0 = datetime.fromtimestamp(start_epoch, tz=timezone.utc)
-    timestamps = [(t0 + timedelta(seconds=i * dt_s)).strftime("%H:%M") for i in range(n_steps)]
+    zone = ZoneInfo((fleet_config or {}).get("timezone", "UTC"))
+    timestamps = [datetime.fromtimestamp(start_epoch + i * dt_s, zone).strftime("%H:%M") for i in range(n_steps)]
 
     houses: Dict[str, HouseConfig] = {}
     asset_specs: List[Dict[str, Any]] = []
@@ -649,16 +668,19 @@ def build_feeder_context(
                 raise ValueError(f"Missing bus for DER {der_id}")
             hid = effective_house_id_for_der(bus, str(ddata.get("house_id") or ""))
             dtype = str(ddata.get("der_type") or "battery").strip().lower()
+            original_type = dtype
             if dtype == "bess":
                 dtype = "battery"
             elif dtype == "wh":
                 dtype = "water_heater"
             elif dtype in ("appliances", "cw", "dw", "dryer"):
                 dtype = "appliance"
-            role = effective_appliance_role(dtype, str(ddata.get("appliance_role") or ""))
-            rated_kw = float(ddata.get("rated_kw") or 5.0)
+            role = effective_appliance_role(original_type if original_type in ("cw", "dw", "dryer") else dtype, str(ddata.get("appliance_role") or ""))
+            default_kw = _DEFAULT_RATED_KW_BY_TYPE.get(role or dtype, 5.0)
+            rated_kw = float(ddata.get("rated_kw", (ddata.get("model_params") or {}).get("rated_kw", default_kw)))
             rated_kvar = float(ddata.get("rated_kvar") or round(rated_kw * 0.44, 3))
             mparams = dict(ddata.get("model_params") or {})
+            mparams.update({k: ddata[k] for k in _PHYSICS_PARAM_KEYS if ddata.get(k) is not None})
             mparams.setdefault("rated_kw", rated_kw)
             if dtype == "pv":
                 mparams.setdefault("s_rated_kva", max(rated_kw * 1.1, math.hypot(rated_kw, rated_kvar)))
@@ -807,7 +829,7 @@ def build_feeder_context(
         )
         for s in asset_specs
     ]
-    backend = _HeadlessDSSBackend(feeder_path, dummy_assets, houses, dt_s, n_steps, start_epoch, compiled)
+    backend = _HeadlessDSSBackend(feeder_path, dummy_assets, houses, dt_s, n_steps, start_epoch, compiled, zone.key)
     # Controllers use the same terminal voltage keys as the electrical solver.
     for spec, da in zip(asset_specs, dummy_assets):
         spec["bus"] = da.bus
@@ -818,19 +840,19 @@ def build_feeder_context(
     house_uncoord_kw: Dict[str, List[float]] = {}
     disaggregated_houses: List[HouseConfig] = []
 
+    specs_by_house = {}
+    for spec in asset_specs:
+        specs_by_house.setdefault(spec["house_id"], []).append(
+            (spec["der_type"], spec["appliance_role"], spec["model_params"]))
     for hid, hcfg in sorted(houses.items()):
         bundle = build_house_dhw_bundle(
             house_id=hid,
             dhw_cfg=hcfg.dhw_profile,
             step_seconds=dt_s,
-            steps=n_steps,
+            steps=n_steps, start_epoch=start_epoch, timezone=zone.key,
         )
         house_bundles[hid] = bundle
-        member_specs = [
-            (s["der_type"], s["appliance_role"], s["model_params"])
-            for s in asset_specs
-            if s["house_id"] == hid
-        ]
+        member_specs = specs_by_house.get(hid, [])
         uncoord, _, _ = compute_house_uncoordinated_kw(
             der_specs=member_specs,
             bundle=bundle,
@@ -839,8 +861,8 @@ def build_feeder_context(
             start_epoch=start_epoch,
         )
         house_uncoord_kw[hid] = uncoord
-        if backend.has_load(hcfg.load_name):
-            backend.prepare_disaggregated_load(hcfg.load_name)
+        if (backend.is_opendss and hid in backend._electrical.matched_houses
+                and backend.prepare_disaggregated_load(hcfg.load_name)):
             disaggregated_houses.append(hcfg)
 
     ctx = FeederContext(

@@ -6,7 +6,7 @@ import math
 import time
 from typing import Any, Dict, List
 
-from der_models import BatteryStorageModel, ETPThermalModel, SolarPVModel
+from der_models import BatteryStorageModel, ETPThermalModel, EVModel, SolarPVModel
 
 from .base import FeederContext, GridServiceAlgorithm, ParamSpec
 
@@ -97,7 +97,7 @@ class EIMService(GridServiceAlgorithm):
         flex_cap = sum(
             a.rated_kw
             for a in assets
-            if isinstance(a.model, (BatteryStorageModel, ETPThermalModel))
+            if isinstance(a.model, (BatteryStorageModel, ETPThermalModel, EVModel))
         )
         flex_cap = max(5.0, flex_cap)
 
@@ -138,6 +138,8 @@ class EIMService(GridServiceAlgorithm):
                 m = a.model
                 if isinstance(m, BatteryStorageModel):
                     weights[a.der_id] = max(0.1, a.rated_kw * 1.4)
+                elif isinstance(m, EVModel):
+                    weights[a.der_id] = max(0, fmax - fmin)
                 elif isinstance(m, ETPThermalModel):
                     # Distance to comfort edge reduces participation when comfort_penalty is high
                     mid = 0.5 * (m.t_min_c + m.t_max_c)
@@ -160,17 +162,20 @@ class EIMService(GridServiceAlgorithm):
                     der_q[a.der_id] = 0.0
                     continue
 
-                m.compute_flexibility(step_idx, epoch_s, feeder_ctx.step_seconds, "eim")
+                flex = m.compute_flexibility(step_idx, epoch_s, feeder_ctx.step_seconds, "eim")
                 alloc = (cmd_delta * weights[a.der_id] / w_sum) if w_sum > 1e-9 else 0.0
 
                 if isinstance(m, BatteryStorageModel):
                     sched = max(a.flex_min_kw, min(a.flex_max_kw, alloc))
                     out = m.step(feeder_ctx.step_seconds, epoch_s, "eim", scheduled_kw=sched, dr_shed_active=False)
                     actual_fleet_delta += float(out.actual_kw)
+                elif isinstance(m, EVModel):
+                    out = m.step(feeder_ctx.step_seconds, epoch_s, "eim", flex.baseline_kw + alloc, False)
+                    actual_fleet_delta += out.relief_kw
                 elif isinstance(m, SolarPVModel):
                     out = m.step(feeder_ctx.step_seconds, epoch_s, "baseline", scheduled_kw=0.0, dr_shed_active=False)
                 elif isinstance(m, ETPThermalModel):
-                    if alloc > 0.35 * a.rated_kw:
+                    if alloc > 0.35 * a.rated_kw and flex.sheddable_kw > 0:
                         # Shed TCL load to provide upward regulation
                         out = m.step(feeder_ctx.step_seconds, epoch_s, "reserve", scheduled_kw=0.0, dr_shed_active=True)
                     elif alloc < -0.35 * a.rated_kw:
@@ -178,7 +183,7 @@ class EIMService(GridServiceAlgorithm):
                         out = m.step(feeder_ctx.step_seconds, epoch_s, "eim", scheduled_kw=-a.rated_kw, dr_shed_active=False)
                     else:
                         out = m.step(feeder_ctx.step_seconds, epoch_s, "baseline", scheduled_kw=0.0, dr_shed_active=False)
-                    actual_fleet_delta += float(out.actual_kw) - float(out.baseline_kw)
+                    actual_fleet_delta += out.relief_kw
                 else:
                     out = m.step(feeder_ctx.step_seconds, epoch_s, "baseline", scheduled_kw=0.0, dr_shed_active=False)
 
