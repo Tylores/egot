@@ -75,7 +75,8 @@ class TestPhysicsDERModels(unittest.TestCase):
         )
         self.assertTrue(out1.internal_state["rebound_active"])
         self.assertEqual(out1.internal_state["duty_cycle"], 1.0)
-        self.assertAlmostEqual(out1.actual_kw, -4.5, places=3)
+        self.assertAlmostEqual(out1.physical_kw, -4.5, places=3)
+        self.assertEqual(out1.relief_kw, 0.0)
         self.assertGreater(out1.internal_state["t_in_c"], out0.internal_state["t_in_c"])
 
     def test_etp_hvac_cooling_deadband(self) -> None:
@@ -90,16 +91,18 @@ class TestPhysicsDERModels(unittest.TestCase):
                 "t_max_c": 23.5,
                 "t_amb_c": 34.0,
                 "t_init_c": 23.4,
+                "thermostat_on": True,
             },
         )
         epoch = 1735138800  # 15:00 UTC
-        # Shed during DR -> indoor temperature rises toward/above T_max
+        # Only the fraction before crossing T_max can be curtailed.
+        self.assertEqual(hvac.compute_flexibility(0, epoch, 300, "reserve").sheddable_kw, 0)
         s0 = hvac.step(300, epoch, "blackstart", scheduled_kw=3.5, dr_shed_active=True)
-        self.assertGreater(s0.internal_state["t_in_c"], 23.4)
-        # Release DR -> cooling compressor latches ON in thermal rebound
+        self.assertLess(s0.internal_state["t_in_c"], 23.5)
+        self.assertTrue(0 < s0.internal_state["duty_cycle"] < 1)
+        self.assertTrue(0 < s0.relief_kw < 3.5)
         s1 = hvac.step(300, epoch + 300, "blackstart", scheduled_kw=0.0, dr_shed_active=False)
-        self.assertTrue(s1.internal_state["rebound_active"])
-        self.assertAlmostEqual(s1.actual_kw, -3.5, places=3)
+        self.assertAlmostEqual(s1.physical_kw, -3.5, places=3)
         self.assertLess(s1.internal_state["t_in_c"], s0.internal_state["t_in_c"])
 
     def test_battery_soc_clamping_min_and_max(self) -> None:

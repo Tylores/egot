@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Physics-based residential DER state models for IEEE 2030.5 ESI co-simulation.
 
-Provides discrete-time physical state models for four residential DER classes:
+Provides discrete-time physical state models for five residential DER classes:
   1. Thermostatically Controlled Loads (``water_heater``, ``hvac``) — 1st-order
      Equivalent Thermal Parameter (ETP) model with hysteresis deadband, dynamic
      thermal-headroom sheddable duration, and emergent post-DR thermal rebound.
@@ -15,6 +15,8 @@ Provides discrete-time physical state models for four residential DER classes:
      load cycle profile (e.g., washer/dryer/dishwasher stages) tracking active
      cycle stage and its one-interval energy requirement.
 
+  5. Plug-in EV with departure constraints and optional V2G.
+
 Sign Convention (consistent with scripts/egot_sim.py & internal/operator)
 =========================================================================
   - Active power ``kW`` > 0 : net generation / injection (or positive DR load relief)
@@ -26,7 +28,8 @@ Sign Convention (consistent with scripts/egot_sim.py & internal/operator)
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 import math
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -59,6 +62,16 @@ class DERStepOutcome:
     baseline_kw: float          # Uncoordinated physical kW without ESI control
     esi_bid_kw: float           # Signed kW bid exposed over IEEE 2030.5 FRQ (0 in baseline)
     internal_state: Dict[str, Any] = field(default_factory=dict)
+
+
+    physical_kw: Optional[float] = None
+    relief_kw: Optional[float] = None
+
+    def __post_init__(self):
+        if self.physical_kw is None:
+            self.physical_kw = self.actual_kw
+        if self.relief_kw is None:
+            self.relief_kw = self.physical_kw - self.baseline_kw
 
 
 class DERPhysicalModel:
@@ -102,39 +115,22 @@ class DERPhysicalModel:
 # ---------------------------------------------------------------------------
 
 
-WATER_KG_PER_GAL = 3.78541
-WATER_CP_KJ_PER_KG_K = 4.186
-
-
 def fahrenheit_to_celsius(temp_f: float) -> float:
     """Convert temperature in degrees Fahrenheit to degrees Celsius."""
     return (float(temp_f) - 32.0) * (5.0 / 9.0)
 
 
 class ETPThermalModel(DERPhysicalModel):
-    """1st-order Equivalent Thermal Parameter (ETP) TCL model.
-
-    Discrete-time state update (Chassin et al. / Lu 2012):
-        T_in(t + dt) = T_in(t) + (dt_h / C) * ((T_amb(t) - T_in(t)) / R + Q_mode(t))
-
-    where:
-      - ``T_in``, ``T_amb`` are in degC
-      - ``dt_h = dt_s / 3600`` is the step duration in hours
-      - ``R`` is equivalent thermal resistance in degC / kW_th
-      - ``C`` is equivalent thermal capacitance in kWh_th / degC
-        (equivalently ``C_kJ = 3600 * C`` when ``dt`` is in seconds)
-      - ``Q_mode(t)`` is thermal power in kW_th:
-          * Heating (``water_heater``): ``+COP * P_elec(t) - Q_draw(t)``
-          * Cooling (``hvac``): ``-COP * P_elec(t)``
-      - When coupled to a ``dhw-event-gen`` schedule, ``Q_draw(t)`` is computed
-        from physical hot-water draw volume ``V_hot(t)`` (gal) and mains water
-        temperature ``T_mains(t)``:
-            Q_draw(t) = rho * c_p * V_hot(t) * max(0, T_tank(t) - T_mains(t)) / dt_s
-        with ``rho = 3.78541 kg/gal`` and ``c_p = 4.186 kJ/(kg*K)``.
-    """
+    """Exact first-order thermal model with an independent uncontrolled thermostat."""
 
     def __init__(self, der_type: str, params: Dict[str, Any]) -> None:
         self.der_type = der_type
+        self.zone = ZoneInfo(params.get("timezone", "UTC"))
+        self.tank_volume_gal = float(params.get("tank_volume_gal", 50))
+        self.min_on_s = 60 * float(params.get("min_on_minutes", 0))
+        self.min_off_s = 60 * float(params.get("min_off_minutes", 0))
+        self._age = math.inf
+        self.events = None
         is_wh = der_type == "water_heater"
         default_mode = "heating" if is_wh else "cooling"
         self.mode = str(params.get("thermal_mode", default_mode)).lower()
@@ -144,8 +140,8 @@ class ETPThermalModel(DERPhysicalModel):
         if is_wh:
             self.rated_kw = float(params.get("rated_kw", 4.5))
             self.cop = float(params.get("cop", 0.98))
-            self.r_degc_per_kw = float(params.get("r_degc_per_kw", 12.0))
-            self.c_kwh_per_degc = float(params.get("c_kwh_per_degc", 0.22))
+            self.r_degc_per_kw = float(params.get("r_degc_per_kw", 380.0))
+            self.c_kwh_per_degc = float(params.get("c_kwh_per_degc", 0.22 * self.tank_volume_gal / 50))
             if (
                 "tank_temp_f" in params
                 and params["tank_temp_f"] is not None
@@ -177,10 +173,24 @@ class ETPThermalModel(DERPhysicalModel):
 
         self.t_in_c = float(params.get("t_init_c", default_t_init))
         self._explicit_thermostat_on = "thermostat_on" in params
-        self._explicit_r_degc = "r_degc_per_kw" in params
-        self.thermostat_on = bool(
-            params.get("thermostat_on", True if is_wh else (self.t_in_c >= self.t_max_c - 0.3))
-        )
+        self.delivery_c = fahrenheit_to_celsius(params.get("tank_temp_f", 125.6))
+        if (
+            not all(
+                math.isfinite(v) and v > 0
+                for v in (
+                    self.r_degc_per_kw,
+                    self.c_kwh_per_degc,
+                    self.tank_volume_gal,
+                    self.rated_kw,
+                    self.cop,
+                )
+            )
+            or not self.t_min_c < self.t_max_c
+            or not all(math.isfinite(v) and v >= 0 for v in (self.min_on_s, self.min_off_s))
+        ):
+            raise ValueError("Invalid thermal parameters")
+        self.thermostat_on = bool(params.get("thermostat_on", self._natural_on_state(self.t_in_c, False)))
+        self._shadow = (self.t_in_c, self.thermostat_on, self._age)
         self.was_shed = False
         self.rebound_active = False
 
@@ -209,18 +219,18 @@ class ETPThermalModel(DERPhysicalModel):
         self.has_dhw_schedule = n > 0
         self._pending_step_idx = None
         self._step_cursor = 0
-        if self.has_dhw_schedule and self.der_type == "water_heater" and not self._explicit_r_degc:
-            # With explicit dhw-event-gen draws supplying Q_draw(t), use physical insulated
-            # 50-gal tank jacket standby resistance (~90 W ambient standby loss).
-            self.r_degc_per_kw = 380.0
         if self.has_dhw_schedule and reset_standby and not self._explicit_thermostat_on:
             # Start in physical thermostat standby unless already at/below T_min.
             self.thermostat_on = self.t_in_c <= self.t_min_c
+
+        self._shadow = (self.t_in_c, self.thermostat_on, self._age)
 
     def _draw_sample_at(self, step_idx: int) -> Tuple[float, float]:
         if not self.has_dhw_schedule or not self._dhw_hot_gal:
             return 0.0, 58.0
         idx = max(0, min(int(step_idx), len(self._dhw_hot_gal) - 1))
+        if self.events is not None and self.events.bundle.shadow_hot:
+            return self.events.bundle.shadow_hot[idx], self._dhw_mains_f[idx]
         return self._dhw_hot_gal[idx], self._dhw_mains_f[idx]
 
     def compute_draw_kw_th(
@@ -229,31 +239,19 @@ class ETPThermalModel(DERPhysicalModel):
         mains_temp_f: float,
         dt_s: int,
     ) -> float:
-        """Compute physical draw heat removal rate ``Q_draw(t)`` in ``kW_th`` (= ``kJ/s``).
-
-        Q_draw(t) = rho * c_p * V_hot(t) * max(0, T_tank(t) - T_mains(t)) / dt_s
-        """
-        v_gal = max(0.0, float(hot_volume_gal))
-        if v_gal <= 0.0:
-            return 0.0
-        t_mains_c = fahrenheit_to_celsius(mains_temp_f)
-        delta_t_k = max(0.0, self.t_in_c - t_mains_c)
-        energy_kj = WATER_KG_PER_GAL * WATER_CP_KJ_PER_KG_K * v_gal * delta_t_k
-        return energy_kj / max(1.0, float(dt_s))
-
-    def _active_draw_kw_th(self, step_idx: int, dt_s: int) -> Tuple[float, float, float]:
-        """Return ``(q_draw_kw_th, hot_volume_gal, mains_temp_f)`` for ``step_idx``."""
-        if self.has_dhw_schedule:
-            v_gal, mains_f = self._draw_sample_at(step_idx)
-            return self.compute_draw_kw_th(v_gal, mains_f, dt_s), v_gal, mains_f
-        return self.water_draw_kw_th, 0.0, 0.0
+        """Mean draw-only thermal power for a continuously mixed tank."""
+        if dt_s <= 0:
+            raise ValueError("Expected a positive timestep")
+        fraction = -math.expm1(-max(0, hot_volume_gal) / self.tank_volume_gal)
+        delta = max(0, self.t_in_c - fahrenheit_to_celsius(mains_temp_f))
+        return self.c_kwh_per_degc * delta * fraction * 3600 / dt_s
 
     def ambient_temp_c(self, epoch_s: int) -> float:
         if self.der_type == "water_heater":
             return self.t_amb_base_c
-        # Diurnal outdoor temperature wave peaking at ~15:00 UTC/local solar time
-        dt_utc = datetime.fromtimestamp(epoch_s, tz=timezone.utc)
-        hour = dt_utc.hour + dt_utc.minute / 60.0
+        # Diurnal outdoor temperature wave peaking at ~15:00 feeder time
+        local = datetime.fromtimestamp(epoch_s, tz=self.zone)
+        hour = local.hour + local.minute / 60.0 + local.second / 3600
         return round(self.t_amb_base_c + 2.5 * math.sin(math.pi * (hour - 9.0) / 12.0), 3)
 
     def _natural_on_state(self, t_c: float, current_on: bool) -> bool:
@@ -270,259 +268,144 @@ class ETPThermalModel(DERPhysicalModel):
             return False
         return current_on
 
-    def remaining_shed_headroom_s(
-        self,
-        epoch_s: int,
-        q_draw_override_kw_th: Optional[float] = None,
-    ) -> int:
-        """Compute seconds the TCL can remain OFF before violating [T_min, T_max]."""
-        t_amb = self.ambient_temp_c(epoch_s)
-        if self.is_heating:
-            margin_c = self.t_in_c - self.t_min_c
-            if margin_c <= 0.0:
-                return 0
-            q_draw = (
-                self.water_draw_kw_th
-                if q_draw_override_kw_th is None
-                else max(0.0, float(q_draw_override_kw_th))
-            )
-            # Net heat loss rate while OFF (kW_th > 0 when losing heat)
-            loss_kw_th = max(0.05, (self.t_in_c - t_amb) / self.r_degc_per_kw + q_draw)
-            dt_hours = (margin_c * self.c_kwh_per_degc) / loss_kw_th
-            return max(0, int(round(dt_hours * 3600.0)))
-
-        margin_c = self.t_max_c - self.t_in_c
-        if margin_c <= 0.0:
+    def _headroom(self, epoch_s, on, fixed_draw):
+        """Time to the deadband edge at constant ambient and equivalent draw."""
+        target = self.t_max_c if on == self.is_heating else self.t_min_c
+        if self._natural_on_state(self.t_in_c, on) != on:
             return 0
-        gain_kw_th = max(0.05, (t_amb - self.t_in_c) / self.r_degc_per_kw)
-        dt_hours = (margin_c * self.c_kwh_per_degc) / gain_kw_th
-        return max(0, int(round(dt_hours * 3600.0)))
+        heat = self.rated_kw * self.cop * (1 if self.is_heating else -1) if on else 0
+        if fixed_draw is None:
+            fixed_draw = 0 if self.has_dhw_schedule else self.water_draw_kw_th
+        eq = self.ambient_temp_c(epoch_s) + self.r_degc_per_kw * (heat - fixed_draw)
+        if not min(self.t_in_c, eq) < target < max(self.t_in_c, eq):
+            return 0xFFFFFFFF
+        h = self.r_degc_per_kw * self.c_kwh_per_degc * math.log((self.t_in_c - eq) / (target - eq))
+        return int(h * 3600)
 
-    def remaining_on_headroom_s(
-        self,
-        epoch_s: int,
-        q_draw_override_kw_th: Optional[float] = None,
-    ) -> int:
-        """Compute seconds the TCL can run ON before reaching the opposite deadband limit."""
-        t_amb = self.ambient_temp_c(epoch_s)
-        q_mag = self.cop * self.rated_kw
-        if self.is_heating:
-            margin_c = self.t_max_c - self.t_in_c
-            if margin_c <= 0.0:
-                return 0
-            q_draw = (
-                self.water_draw_kw_th
-                if q_draw_override_kw_th is None
-                else max(0.0, float(q_draw_override_kw_th))
-            )
-            net_gain = max(0.1, q_mag - (self.t_in_c - t_amb) / self.r_degc_per_kw - q_draw)
-            return max(0, int(round((margin_c * self.c_kwh_per_degc / net_gain) * 3600.0)))
+    def remaining_shed_headroom_s(self, epoch_s, q_draw_override_kw_th=None):
+        return self._headroom(epoch_s, False, q_draw_override_kw_th)
 
-        margin_c = self.t_in_c - self.t_min_c
-        if margin_c <= 0.0:
-            return 0
-        net_cool = max(0.1, q_mag - (t_amb - self.t_in_c) / self.r_degc_per_kw)
-        return max(0, int(round((margin_c * self.c_kwh_per_degc / net_cool) * 3600.0)))
+    def remaining_on_headroom_s(self, epoch_s, q_draw_override_kw_th=None):
+        return self._headroom(epoch_s, True, q_draw_override_kw_th)
 
-    def compute_flexibility(
-        self,
-        step_idx: int,
-        epoch_s: int,
-        dt_s: int,
-        scenario: str,
-    ) -> DERFlexibility:
-        self._pending_step_idx = int(step_idx)
-        q_draw_kw_th, _, _ = self._active_draw_kw_th(step_idx, dt_s)
-        draw_ovr = q_draw_kw_th if self.has_dhw_schedule else None
+    def _advance(self, state, epoch_s, seconds, volume, mains_f, force=None):
+        """Integrate constant inputs, splitting at switches and lockout expiries."""
+        if seconds <= 0:
+            raise ValueError("Expected a positive timestep")
+        temp, on, age = state
+        c = self.c_kwh_per_degc
+        ambient = self.ambient_temp_c(epoch_s)
+        mains = fahrenheit_to_celsius(mains_f)
+        draw_g = c * volume / self.tank_volume_gal * 3600 / seconds
+        g = 1 / self.r_degc_per_kw + draw_g
+        fixed = 0 if self.has_dhw_schedule else self.water_draw_kw_th
+        source = ambient / self.r_degc_per_kw + draw_g * mains - fixed
+        remaining = seconds
+        runtime = delivered = unmet = 0.0
+        # A command may end early at the comfort boundary. Thereafter the
+        # thermostat runs normally, including any remaining compressor lockout.
+        while remaining > 1e-8:
+            natural = self._natural_on_state(temp, on)
+            if force is not None and self._natural_on_state(temp, force) != force:
+                force = None
+            wanted = natural if force is None else force
+            lock = self.min_on_s if on else self.min_off_s
+            if age >= lock - 1e-8 and on != wanted:
+                on = wanted
+                age = 0.0
+                lock = self.min_on_s if on else self.min_off_s
+            heat = self.cop * self.rated_kw * (1 if self.is_heating else -1) if on else 0
+            eq = (source + heat) / g
+            threshold = self.t_max_c if on == self.is_heating else self.t_min_c
+            span = remaining
+            if age < lock - 1e-8:
+                span = min(span, lock - age)
+            crossing = math.inf
+            if (temp < threshold < eq) or (eq < threshold < temp):
+                crossing = 3600 * c / g * math.log((temp - eq) / (threshold - eq))
+                if crossing > 0:
+                    span = min(span, crossing)
+            h = span / 3600
+            factor = -math.expm1(-g * h / c)
+            integral = (eq - mains) * h + (temp - eq) * c / g * factor
+            energy = max(0.0, draw_g * integral)
+            delivered += energy
+            unmet += max(0.0, draw_g * h * (self.delivery_c - mains) - energy)
+            temp = threshold if span == crossing else temp + (eq - temp) * factor
+            if self.der_type == "water_heater":
+                temp = max(mains, temp)
+            runtime += span if on else 0
+            age += span
+            remaining -= span
+        return (temp, on, age), self.rated_kw * (runtime / seconds), delivered, unmet
 
-        natural_on = self._natural_on_state(self.t_in_c, self.thermostat_on)
-        baseline_kw = -self.rated_kw if natural_on else 0.0
+    def _inputs(self, idx):
+        gallons, mains = self._draw_sample_at(idx)
+        if self.events is not None:
+            gallons = self.events.hot_gallons(idx)
+        return gallons, mains
 
-        shed_headroom_s = self.remaining_shed_headroom_s(epoch_s, q_draw_override_kw_th=draw_ovr)
-        on_headroom_s = self.remaining_on_headroom_s(epoch_s, q_draw_override_kw_th=draw_ovr)
-
-        # A constant reservation must be sustainable for the entire interval.
-        shed_kw = self.rated_kw if shed_headroom_s >= dt_s else 0.0
-        avail_dur = shed_headroom_s if shed_kw else 0
-
+    def compute_flexibility(self, step_idx, epoch_s, dt_s, scenario):
+        self._pending_step_idx = step_idx
+        args = (epoch_s, dt_s, *self._inputs(step_idx))
+        _, baseline, _, _ = self._advance(self._shadow, epoch_s, dt_s, *self._draw_sample_at(step_idx))
+        state = self.t_in_c, self.thermostat_on, self._age
+        _, off, _, _ = self._advance(state, *args, force=False)
+        _, full, _, _ = self._advance(state, *args, force=True)
+        # A reservation is a constant, immediately available block.
+        shed = self.rated_kw if baseline >= self.rated_kw - 1e-8 and off < 1e-8 else 0.0
         if scenario == "baseline":
-            return DERFlexibility(
-                bid_kw=0.0,
-                energy_wh=0,
-                duration_s=dt_s,
-                sheddable_kw=0.0,
-                availability_duration_s=0,
-                baseline_kw=baseline_kw,
-            )
-
-        if scenario in ("blackstart", "reserve"):
-            bid_kw = round(shed_kw, 3)
+            shed = bid = 0.0
+        elif scenario in ("blackstart", "reserve"):
+            bid = shed
         else:
-            bid_kw = -round(self.rated_kw, 3) if on_headroom_s >= dt_s else 0.0
+            bid = -self.rated_kw if full >= self.rated_kw - 1e-8 else 0.0
+        return DERFlexibility(bid, reservation_wh(bid, dt_s), dt_s, shed, dt_s if shed else 0, -baseline)
 
-        energy_wh = reservation_wh(bid_kw, dt_s)
-        return DERFlexibility(
-            bid_kw=bid_kw,
-            energy_wh=energy_wh,
-            duration_s=dt_s,
-            sheddable_kw=round(shed_kw, 3),
-            availability_duration_s=avail_dur,
-            baseline_kw=round(baseline_kw, 3),
-        )
-
-    def step(
-        self,
-        dt_s: int,
-        epoch_s: int,
-        scenario: str,
-        scheduled_kw: Optional[float],
-        dr_shed_active: bool,
-        q_kvar: float = 0.0,
-        esi_bid_kw: float = 0.0,
-    ) -> DERStepOutcome:
-        if self._pending_step_idx is not None:
-            active_step = self._pending_step_idx
-            self._pending_step_idx = None
-            self._step_cursor = active_step + 1
-        else:
-            active_step = self._step_cursor
-            self._step_cursor += 1
-
-        q_draw_kw_th, hot_vol_gal, mains_f = self._active_draw_kw_th(active_step, dt_s)
-        draw_ovr = q_draw_kw_th if self.has_dhw_schedule else None
-
-        t_amb = self.ambient_temp_c(epoch_s)
-        dt_h = dt_s / 3600.0
-        natural_on = self._natural_on_state(self.t_in_c, self.thermostat_on)
-        baseline_kw = -self.rated_kw if natural_on else 0.0
-
-        # Safety comfort override limits (emergency comfort floor/ceiling beyond deadband)
-        safety_band = 1.5
-        must_run_safety = (
-            (self.is_heating and self.t_in_c <= self.t_min_c - safety_band)
-            or (not self.is_heating and self.t_in_c >= self.t_max_c + safety_band)
-        )
-        must_off_safety = (
-            (self.is_heating and self.t_in_c >= self.t_max_c + 0.5)
-            or (not self.is_heating and self.t_in_c <= self.t_min_c - 0.5)
-        )
-
-        rebound_triggered = False
-        if scenario == "baseline":
-            duty = 1.0 if natural_on else 0.0
-            self.thermostat_on = natural_on
-            self.was_shed = False
-        elif dr_shed_active and not must_run_safety:
-            # Active DR load shed forces heating/cooling element OFF.
-            duty = 0.0
-            self.thermostat_on = False
-            self.was_shed = True
-        else:
-            # Check post-DR thermal rebound: if previously shed and T_in has reached
-            # or crossed the deadband edge, thermostat latches ON at 100% rated power!
-            at_comfort_edge = (
-                (self.is_heating and self.t_in_c <= self.t_min_c + 0.15)
-                or (not self.is_heating and self.t_in_c >= self.t_max_c - 0.15)
-            )
-            if self.was_shed and at_comfort_edge:
-                rebound_triggered = True
-                duty = 1.0
-                self.thermostat_on = True
-                self.was_shed = False
-            elif scheduled_kw is not None and scheduled_kw < -1e-6 and not must_off_safety:
-                # Scheduled load absorption (e.g. EIM / Day-Ahead pre-heating or pre-cooling)
-                duty = min(1.0, abs(scheduled_kw) / max(1e-6, self.rated_kw))
-                self.thermostat_on = duty > 0.05
-                self.was_shed = False
-            elif scheduled_kw is not None and scheduled_kw > 1e-6 and not must_run_safety:
-                # Positive scheduled_kw on a TCL represents curtailment / load-shed relief
-                shed_frac = min(1.0, scheduled_kw / max(1e-6, self.rated_kw))
-                duty = max(0.0, (1.0 if natural_on else 0.0) * (1.0 - shed_frac))
-                self.thermostat_on = duty > 0.05
-                if shed_frac > 0.5:
-                    self.was_shed = True
-            else:
-                duty = 1.0 if natural_on else 0.0
-                self.thermostat_on = natural_on
-                self.was_shed = False
-
-        if must_off_safety:
-            duty = 0.0
-            self.thermostat_on = False
-        elif must_run_safety:
-            duty = 1.0
-            self.thermostat_on = True
-            rebound_triggered = rebound_triggered or self.was_shed
-            self.was_shed = False
-
-        self.rebound_active = rebound_triggered
-        elec_load_kw = duty * self.rated_kw  # >= 0 consumed from grid
-
-        if self.is_heating:
-            q_mode_kw_th = self.cop * elec_load_kw - q_draw_kw_th
-        else:
-            q_mode_kw_th = -self.cop * elec_load_kw
-
-        # Exact 1st-order ETP discrete update
-        d_temp = (dt_h / self.c_kwh_per_degc) * (
-            (t_amb - self.t_in_c) / self.r_degc_per_kw + q_mode_kw_th
-        )
-        t_prev = self.t_in_c
-        self.t_in_c = round(self.t_in_c + d_temp, 4)
-
-        # Map behind-the-meter TCL electrical consumption to OpenDSS Generator kW:
-        # - Option B Disaggregated Base Load (self.disaggregated == True): the uncoordinated
-        #   DER consumption P_der_uncoord(t) is already subtracted from OpenDSS Load.<house>,
-        #   so Generator.<der>.kW receives full physical signed output (-elec_load_kw <= 0)
-        #   in BOTH baseline and Grid Service runs.
-        # - Non-disaggregated standalone mode (self.disaggregated == False):
-        #   * baseline: 0.0 DER dispatch actuation
-        #   * active DR / curtailment: positive load-shed relief (+kW)
-        #   * post-DR rebound / negative scheduled_kw: negative load absorption (-kW)
-        if self.disaggregated:
-            actual_kw = -round(elec_load_kw, 4) if elec_load_kw > 0.0 else 0.0
-        elif scenario == "baseline":
-            actual_kw = 0.0
-        elif dr_shed_active or (scheduled_kw is not None and scheduled_kw > 1e-6):
-            target_relief = (
-                scheduled_kw
-                if (scheduled_kw is not None and scheduled_kw > 1e-6)
-                else self.rated_kw
-            )
-            delivered_relief = max(0.0, min(target_relief, self.rated_kw - elec_load_kw))
-            actual_kw = round(delivered_relief, 4)
-        elif rebound_triggered:
-            actual_kw = -round(elec_load_kw, 4)
-        elif scheduled_kw is not None and scheduled_kw < -1e-6:
-            actual_kw = -round(elec_load_kw, 4)
-        else:
-            actual_kw = 0.0
-
-        state_dict: Dict[str, Any] = {
-            "t_in_prev_c": round(t_prev, 3),
+    def step(self, dt_s, epoch_s, scenario, scheduled_kw, dr_shed_active, q_kvar=0.0, esi_bid_kw=0.0):
+        idx = self._pending_step_idx if self._pending_step_idx is not None else self._step_cursor
+        self._pending_step_idx = None
+        self._step_cursor = idx + 1
+        gallons, mains = self._inputs(idx)
+        prev = self.t_in_c
+        state = prev, self.thermostat_on, self._age
+        shed = dr_shed_active or (scheduled_kw or 0) > 0
+        force = False if shed else True if (scheduled_kw or 0) < 0 else None
+        if self.was_shed and not shed:
+            force = True  # Resume interrupted call, subject to the upper limit and lockout.
+        self._shadow, baseline, _, _ = self._advance(self._shadow, epoch_s, dt_s, *self._draw_sample_at(idx))
+        result, load, delivered, unmet = self._advance(state, epoch_s, dt_s, gallons, mains, force)
+        self.t_in_c, self.thermostat_on, self._age = result
+        self.rebound_active = self.was_shed and not shed and load > 0
+        self.was_shed = shed and load < baseline and not self.thermostat_on
+        relief = baseline - load
+        info = {
+            "t_in_prev_c": prev,
             "t_in_c": self.t_in_c,
-            "t_amb_c": t_amb,
+            "t_amb_c": self.ambient_temp_c(epoch_s),
             "t_min_c": self.t_min_c,
             "t_max_c": self.t_max_c,
-            "duty_cycle": round(duty, 4),
-            "elec_load_kw": round(elec_load_kw, 4),
-            "q_draw_kw_th": round(q_draw_kw_th, 4),
             "thermostat_on": self.thermostat_on,
+            "duty_cycle": load / self.rated_kw,
+            "elec_load_kw": load,
+            "q_draw_kw_th": delivered * 3600 / dt_s if self.has_dhw_schedule else self.water_draw_kw_th,
+            "hot_volume_gal": gallons,
+            "mains_temp_f": mains,
             "rebound_active": self.rebound_active,
+            "delivered_thermal_kwh": delivered,
+            "unmet_thermal_kwh": unmet,
             "shed_headroom_s": self.remaining_shed_headroom_s(
-                epoch_s, q_draw_override_kw_th=draw_ovr
+                epoch_s, delivered * 3600 / dt_s if self.has_dhw_schedule else None
             ),
         }
-        if self.has_dhw_schedule:
-            state_dict["hot_volume_gal"] = round(hot_vol_gal, 4)
-            state_dict["mains_temp_f"] = round(mains_f, 2)
-
         return DERStepOutcome(
-            actual_kw=actual_kw,
-            actual_kvar=round(q_kvar, 4),
-            baseline_kw=round(baseline_kw, 4),
-            esi_bid_kw=round(esi_bid_kw, 4),
-            internal_state=state_dict,
+            -load if self.disaggregated else relief,
+            q_kvar,
+            -baseline,
+            esi_bid_kw,
+            info,
+            physical_kw=-load,
+            relief_kw=relief,
         )
 
 
@@ -676,8 +559,121 @@ class BatteryStorageModel(DERPhysicalModel):
 
 
 # ---------------------------------------------------------------------------
-# 3. Solar PV Inverter (Irradiance Bell Profile & Apparent Power Circle)
+# Plug-in electric vehicles
 # ---------------------------------------------------------------------------
+
+
+class EVModel(DERPhysicalModel):
+    """L2 charger. Bounds are grid-side interval averages including unplugged time."""
+
+    der_type = "ev"
+
+    def __init__(self, params):
+        self.zone = ZoneInfo(params.get("timezone", "UTC"))
+        self.rated_kw = float(params.get("rated_kw", 7.2))
+        self.capacity_kwh = float(params.get("capacity_kwh", 60))
+        self.soc_min = float(params.get("soc_min", 0.1))
+        self.soc_max = float(params.get("soc_max", 0.95))
+        self.soc = self._shadow_soc = float(params.get("soc_init", 0.4))
+        self.eta_c = float(params.get("eta_c", 0.92))
+        self.eta_d = float(params.get("eta_d", 0.92))
+        self.v2g_enabled = params.get("v2g_enabled", False) is True
+        self.plugin = float(params.get("plug_in_hour", params.get("plugin_hour", 18)))
+        self.departure = float(params.get("departure_hour", 7))
+        self.target = float(
+            params.get(
+                "departure_energy_kwh",
+                float(params.get("departure_soc", min(0.8, self.soc_max))) * self.capacity_kwh,
+            )
+        )
+        self.intervals = params.get("connection_intervals")
+        if self.intervals is not None:
+            self.intervals = sorted((int(a), int(b)) for a, b in self.intervals)
+            if any(a >= b or (i and self.intervals[i - 1][1] > a) for i, (a, b) in enumerate(self.intervals)):
+                raise ValueError("Invalid EV connection intervals")
+        if not (
+            0 < self.rated_kw < math.inf
+            and 0 < self.capacity_kwh < math.inf
+            and 0 <= self.soc_min <= self.soc <= self.soc_max <= 1
+            and 0 < self.eta_c <= 1
+            and 0 < self.eta_d <= 1
+            and 0 <= self.target <= self.capacity_kwh * self.soc_max
+            and 0 <= self.plugin < 24
+            and 0 <= self.departure <= 24
+        ):
+            raise ValueError("Invalid EV parameters")
+
+    def _windows(self, epoch, dt):
+        if self.intervals is not None:
+            return self.intervals
+        midnight = datetime.fromtimestamp(epoch, self.zone).replace(hour=0, minute=0, second=0, microsecond=0)
+        end = self.departure + (24 if self.departure <= self.plugin else 0)
+        return [
+            (
+                (midnight + timedelta(days=d, hours=self.plugin)).timestamp(),
+                (midnight + timedelta(days=d, hours=end)).timestamp(),
+            )
+            for d in range(-1, dt // 86400 + 2)
+        ]
+
+    def _limits(self, epoch, dt, soc):
+        if dt <= 0:
+            raise ValueError("Expected a positive EV timestep")
+        h = dt / 3600
+        energy = soc * self.capacity_kwh
+        for start, end in self._windows(epoch, dt):
+            connected = min(end, epoch + dt) - max(start, epoch)
+            if connected <= 0:
+                continue
+            limit = self.rated_kw * connected / dt
+            max_charge = min(limit, (self.soc_max * self.capacity_kwh - energy) / (h * self.eta_c))
+            natural = min(max_charge, max(0, self.target - energy) / (h * self.eta_c))
+            recoverable = max(0, end - epoch - dt) / 3600 * self.rated_kw * self.eta_c
+            floor = max(self.soc_min * self.capacity_kwh, self.target - recoverable)
+            upper = -min(max_charge, max(0, floor - energy) / (h * self.eta_c))
+            if self.v2g_enabled and energy > floor:
+                upper = min(limit, (energy - floor) * self.eta_d / h)
+            return -max_charge, upper, -natural, end
+        return 0.0, 0.0, 0.0, None
+
+    def bounds(self, epoch, dt):
+        return self._limits(epoch, dt, self.soc)[:2]
+
+    def compute_flexibility(self, step_idx, epoch_s, dt_s, scenario):
+        _, upper, natural, _ = self._limits(epoch_s, dt_s, self.soc)
+        baseline = self._limits(epoch_s, dt_s, self._shadow_soc)[2]
+        shed = max(0, min(0, upper) - baseline) if scenario != "baseline" else 0
+        bid = 0 if scenario == "baseline" else natural
+        if scenario in ("blackstart", "reserve"):
+            bid = shed
+        return DERFlexibility(bid, reservation_wh(bid, dt_s), dt_s, shed, dt_s if shed else 0, baseline)
+
+    def step(self, dt_s, epoch_s, scenario, scheduled_kw, dr_shed_active, q_kvar=0, esi_bid_kw=0):
+        lower, upper, natural, end = self._limits(epoch_s, dt_s, self.soc)
+        baseline = self._limits(epoch_s, dt_s, self._shadow_soc)[2]
+        target = natural if scenario == "baseline" or scheduled_kw is None else scheduled_kw
+        if scenario in ("blackstart", "reserve") and not dr_shed_active:
+            target = natural
+        power = max(lower, min(upper, 0 if dr_shed_active else target))
+        scale = dt_s / (3600 * self.capacity_kwh)
+        self._shadow_soc = min(self.soc_max, self._shadow_soc - baseline * scale * self.eta_c)
+        self.soc -= power * scale * (self.eta_c if power < 0 else 1 / self.eta_d)
+        self.soc = min(self.soc_max, max(self.soc_min, self.soc))
+        departing = end is not None and end <= epoch_s + dt_s
+        return DERStepOutcome(
+            power,
+            0,
+            baseline,
+            esi_bid_kw,
+            {
+                "connected": end is not None,
+                "soc": self.soc,
+                "departure_epoch": end,
+                "departure_shortfall_kwh": max(0, self.target - self.soc * self.capacity_kwh)
+                if departing
+                else 0,
+            },
+        )
 
 
 class SolarPVModel(DERPhysicalModel):
@@ -694,6 +690,7 @@ class SolarPVModel(DERPhysicalModel):
                 max(math.hypot(self.rated_kw, self.rated_kvar), 1.1 * self.rated_kw),
             )
         )
+        self.zone = ZoneInfo(params.get("timezone", "UTC"))
         self.sunrise_hour = float(params.get("sunrise_hour", 6.0))
         self.sunset_hour = float(params.get("sunset_hour", 18.5))
         self.cloud_factor = float(params.get("cloud_factor", 1.0))
@@ -701,8 +698,8 @@ class SolarPVModel(DERPhysicalModel):
 
     def available_power_kw(self, epoch_s: int) -> Tuple[float, float]:
         """Return ``(p_avail_kw, irradiance_wm2)`` at simulated timestamp ``epoch_s``."""
-        dt_utc = datetime.fromtimestamp(epoch_s, tz=timezone.utc)
-        hour = dt_utc.hour + dt_utc.minute / 60.0 + dt_utc.second / 3600.0
+        local = datetime.fromtimestamp(epoch_s, tz=self.zone)
+        hour = local.hour + local.minute / 60.0 + local.second / 3600.0
         if hour <= self.sunrise_hour or hour >= self.sunset_hour:
             return 0.0, 0.0
         x = math.pi * (hour - self.sunrise_hour) / (self.sunset_hour - self.sunrise_hour)
@@ -808,48 +805,28 @@ def default_appliance_cycle_kw(
 ) -> List[float]:
     """Build a realistic multi-stage power vector ``cycle_kw`` (kW >= 0) for ``cw``, ``dw``, or ``dryer``."""
     role = (appliance_role or "").strip().lower()
-    step_min = max(1.0, float(step_seconds) / 60.0)
-
+    if step_seconds <= 0:
+        raise ValueError("step_seconds must be positive")
     if role == "cw":
-        peak = max(0.3, float(rated_kw if rated_kw is not None else 0.8))
-        # ~30-min clothes washer cycle: fill/agitate, wash, drain/rinse, high-speed spin
-        template_5m = [0.22, 0.92, 0.82, 0.30, 1.00, 0.45]
-        n_steps = max(2, int(round(30.0 / step_min)))
-        return [
-            round(peak * template_5m[min(len(template_5m) - 1, int(i * len(template_5m) / n_steps))], 3)
-            for i in range(n_steps)
-        ]
+        peak = rated_kw if rated_kw is not None else 0.8
+        curve = [0.22, 0.92, 0.82, 0.30, 1.00, 0.45]
+    elif role == "dw":
+        peak = rated_kw if rated_kw is not None else 1.2
+        curve = [0.20, 1.00, 1.00, 0.25, 0.25, 0.90, 0.20, 0.80, 0.80, 0.70, 0.25]
+    elif role == "dryer":
+        peak = rated_kw if rated_kw is not None else 4.5
+        n = max(1, math.ceil(dryer_duration_min / 5))
+        curve = [0.76 if i % 3 == 2 else 1.0 for i in range(n - 1)] + [0.18]
+    else:
+        peak = rated_kw if rated_kw is not None else 2.4
+        curve = [0.20, 1.0, 0.85, 0.30]
 
-    if role == "dw":
-        peak = max(0.4, float(rated_kw if rated_kw is not None else 1.2))
-        # ~55-min dishwasher cycle: pre-wash, heated main wash, pump/rinse, heated dry
-        template_5m = [0.20, 1.00, 1.00, 0.25, 0.25, 0.90, 0.20, 0.80, 0.80, 0.70, 0.25]
-        n_steps = max(3, int(round(55.0 / step_min)))
-        return [
-            round(peak * template_5m[min(len(template_5m) - 1, int(i * len(template_5m) / n_steps))], 3)
-            for i in range(n_steps)
-        ]
-
-    if role == "dryer":
-        peak = max(0.8, float(rated_kw if rated_kw is not None else 4.5))
-        dur_min = max(step_min * 2.0, float(dryer_duration_min or 45.0))
-        n_steps = max(2, int(round(dur_min / step_min)))
-        stages: List[float] = []
-        for idx in range(n_steps):
-            if idx == n_steps - 1:
-                stages.append(round(0.18 * peak, 3))  # Cool-down tumble
-            elif idx % 3 == 2:
-                stages.append(round(0.76 * peak, 3))  # Thermostat modulated heat
-            else:
-                stages.append(round(1.00 * peak, 3))  # Full heating element + drum
-        return stages
-
-    peak = max(0.5, float(rated_kw if rated_kw is not None else 2.4))
+    duration = dryer_duration_min * 60 if role == "dryer" else len(curve) * 300
+    # Piecewise-constant reference stages. Zero-pad the last partial bin.
     return [
-        round(0.20 * peak, 3),
-        round(1.00 * peak, 3),
-        round(0.85 * peak, 3),
-        round(0.30 * peak, 3),
+        sum(peak * p * max(0, min(t + step_seconds, (j+1)*300, duration) - max(t, j*300))
+            for j, p in enumerate(curve)) / step_seconds
+        for t in range(0, math.ceil(duration), step_seconds)
     ]
 
 
@@ -885,6 +862,7 @@ class CycleApplianceModel(DERPhysicalModel):
         self.auto_restart = bool(params.get("auto_restart", False))
         self.completed = self.cycle_index >= len(self.cycle_kw)
 
+        self.events = None
         self._scheduled_starts: Dict[int, int] = {}
         self.has_scheduled_starts = False
         self._triggered_steps: set[int] = set()
@@ -912,6 +890,9 @@ class CycleApplianceModel(DERPhysicalModel):
         self.cycle_index = len(self.cycle_kw)
         self.completed = True
 
+    def queue_start(self, step):
+        self._scheduled_starts[step] = self._scheduled_starts.get(step, 0) + 1
+
     def _check_scheduled_triggers(self, step_idx: int) -> None:
         if not self.has_scheduled_starts:
             return
@@ -928,6 +909,11 @@ class CycleApplianceModel(DERPhysicalModel):
             self._queued_runs -= 1
             self.cycle_index = 0
             self.completed = False
+
+    def _baseline_load(self, idx):
+        if self.events is not None and self.appliance_role in self.events.bundle.shadow_kw:
+            return self.events.bundle.shadow_kw[self.appliance_role][idx]
+        return 0 if self.completed else self.cycle_kw[self.cycle_index]
 
     def remaining_steps(self) -> int:
         if self.completed or self.cycle_index >= len(self.cycle_kw):
@@ -955,6 +941,7 @@ class CycleApplianceModel(DERPhysicalModel):
             self.cycle_index = 0
             self.completed = False
 
+        baseline = self._baseline_load(step_idx)
         if self.completed or self.cycle_index >= len(self.cycle_kw):
             return DERFlexibility(
                 bid_kw=0.0,
@@ -962,7 +949,7 @@ class CycleApplianceModel(DERPhysicalModel):
                 duration_s=dt_s,
                 sheddable_kw=0.0,
                 availability_duration_s=0,
-                baseline_kw=0.0,
+                baseline_kw=-baseline,
             )
 
         stage_load_kw = self.cycle_kw[self.cycle_index]
@@ -973,22 +960,22 @@ class CycleApplianceModel(DERPhysicalModel):
                 duration_s=dt_s,
                 sheddable_kw=0.0,
                 availability_duration_s=0,
-                baseline_kw=-stage_load_kw,
+                baseline_kw=-baseline,
             )
 
         if scenario in ("blackstart", "reserve"):
             # Can defer/pause current cycle stage to provide load-shed relief
-            bid_kw = round(stage_load_kw, 3)
+            bid_kw = min(baseline, stage_load_kw)
         else:
-            bid_kw = -round(stage_load_kw, 3)
+            bid_kw = -stage_load_kw
 
         return DERFlexibility(
             bid_kw=bid_kw,
             energy_wh=reservation_wh(bid_kw, dt_s),
             duration_s=dt_s,
-            sheddable_kw=round(stage_load_kw, 3),
+            sheddable_kw=min(baseline, stage_load_kw),
             availability_duration_s=dt_s,
-            baseline_kw=-round(stage_load_kw, 3),
+            baseline_kw=-baseline,
         )
 
     def _advance_stage(self) -> None:
@@ -1020,12 +1007,15 @@ class CycleApplianceModel(DERPhysicalModel):
             active_step = self._step_cursor
             self._step_cursor += 1
         self._check_scheduled_triggers(active_step)
+        baseline_kw = -self._baseline_load(active_step)
+        embedded = self.events is not None and not self.disaggregated
 
         if self.completed or self.cycle_index >= len(self.cycle_kw):
             return DERStepOutcome(
-                actual_kw=0.0,
+                actual_kw=-baseline_kw if embedded else 0,
+                physical_kw=0,
                 actual_kvar=0.0,
-                baseline_kw=0.0,
+                baseline_kw=baseline_kw,
                 esi_bid_kw=0.0,
                 internal_state={
                     "appliance_role": self.appliance_role or "appliance",
@@ -1040,14 +1030,13 @@ class CycleApplianceModel(DERPhysicalModel):
             )
 
         stage_kw = self.cycle_kw[self.cycle_index]
-        baseline_kw = -stage_kw
         stage_before = self.cycle_index
 
         if scenario == "baseline":
             if self.disaggregated or self.has_scheduled_starts:
                 # Uncoordinated household execution starts immediately at the generated start_step.
                 elec_load_kw = stage_kw
-                actual_kw = -round(stage_kw, 4) if self.disaggregated else 0.0
+                actual_kw = -stage_kw if self.disaggregated else 0.0
                 self._advance_stage()
                 stage_ran = True
             else:
@@ -1063,7 +1052,7 @@ class CycleApplianceModel(DERPhysicalModel):
         elif scheduled_kw is not None and scheduled_kw < -1e-6:
             # Approved FlowReservation slot -> advance cycle by one discrete stage
             elec_load_kw = stage_kw
-            actual_kw = -round(stage_kw, 4)
+            actual_kw = -stage_kw
             self._advance_stage()
             stage_ran = True
         elif scheduled_kw is not None and scheduled_kw > 1e-6:
@@ -1071,10 +1060,10 @@ class CycleApplianceModel(DERPhysicalModel):
             elec_load_kw = 0.0
             actual_kw = 0.0
             stage_ran = False
-        elif self.disaggregated and scenario == "blackstart":
+        elif self.has_scheduled_starts and scenario in ("blackstart", "reserve"):
             # In Blackstart once DR cold-load shed releases, resume deferred household cycle.
             elec_load_kw = stage_kw
-            actual_kw = -round(stage_kw, 4)
+            actual_kw = -stage_kw
             self._advance_stage()
             stage_ran = True
         else:
@@ -1082,10 +1071,13 @@ class CycleApplianceModel(DERPhysicalModel):
             actual_kw = 0.0
             stage_ran = False
 
+        if stage_ran and self.events is not None:
+            self.events.run_stage(self.appliance_role, active_step, stage_before, len(self.cycle_kw))
         return DERStepOutcome(
-            actual_kw=actual_kw,
+            actual_kw=-elec_load_kw - baseline_kw if embedded else actual_kw,
+            physical_kw=-elec_load_kw,
             actual_kvar=round(q_kvar, 4),
-            baseline_kw=round(baseline_kw, 4),
+            baseline_kw=baseline_kw,
             esi_bid_kw=round(esi_bid_kw, 4),
             internal_state={
                 "appliance_role": self.appliance_role or "appliance",
@@ -1105,8 +1097,8 @@ class ApplianceModel(CycleApplianceModel):
     """Discrete deferrable appliance model (``cw``, ``dw``, ``dryer``) coupled to ``dhw-event-gen``."""
 
 
-def create_der_model(der_type: str, params: Dict[str, Any]) -> Optional[DERPhysicalModel]:
-    """Instantiate a physics-based DER model for ``der_type``, or ``None`` if omitted/generic."""
+def create_der_model(der_type: str, params: Dict[str, Any]) -> DERPhysicalModel:
+    """Instantiate a physics-based DER model for ``der_type``."""
     kind = (der_type or "").strip().lower()
     if kind == "water_heater":
         return WaterHeaterModel(params)
@@ -1114,6 +1106,8 @@ def create_der_model(der_type: str, params: Dict[str, Any]) -> Optional[DERPhysi
         return ETPThermalModel(kind, params)
     if kind == "battery":
         return BatteryStorageModel(params)
+    if kind == "ev":
+        return EVModel(params)
     if kind == "pv":
         return SolarPVModel(params)
     if kind in ("appliance", "cw", "dw", "dryer"):
@@ -1121,5 +1115,4 @@ def create_der_model(der_type: str, params: Dict[str, Any]) -> Optional[DERPhysi
         if kind in ("cw", "dw", "dryer") and not merged.get("appliance_role"):
             merged["appliance_role"] = kind
         return ApplianceModel(merged)
-    return None
-
+    raise ValueError(f"Unsupported DER type: {der_type!r}")

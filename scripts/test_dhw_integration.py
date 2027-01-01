@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -61,7 +62,7 @@ class TestDHWPhysicsAndDisaggregation(unittest.TestCase):
         self.assertEqual(len(bundle.hot_volume_gal), 288)
         self.assertGreater(sum(bundle.hot_volume_gal), 20.0)
 
-        # Verify exact physical Q_draw(t) formula: rho * c_p * V_hot * (T_tank - T_mains) / dt_s
+        # Integrated draw-only energy accounts for declining outlet temperature.
         wh = der_models.WaterHeaterModel(
             {
                 "rated_kw": 4.5,
@@ -73,9 +74,8 @@ class TestDHWPhysicsAndDisaggregation(unittest.TestCase):
         )
         t_tank_0 = wh.t_in_c
         expected_q_draw = (
-            3.78541
-            * 4.186
-            * 8.0
+            0.22 * 3600
+            * (1 - math.exp(-8 / 50))
             * (t_tank_0 - der_models.fahrenheit_to_celsius(58.0))
             / 300.0
         )

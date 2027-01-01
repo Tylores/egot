@@ -147,7 +147,7 @@ def test_no_post_replay_and_absolute_clock():
 
 def test_short_thermal_headroom_cannot_cover_interval():
     wh = ETPThermalModel(
-        "water_heater", {"t_init_c": 50.8, "t_min_c": 50, "thermostat_on": True, "water_draw_kw_th": 0.65}
+        "water_heater", {"r_degc_per_kw": 12.0, "t_init_c": 50.8, "t_min_c": 50, "thermostat_on": True, "water_draw_kw_th": 0.65}
     )
     assert 150 < wh.remaining_shed_headroom_s(1) < 300
     bid = wh.compute_flexibility(0, 1, 300, "reserve")
