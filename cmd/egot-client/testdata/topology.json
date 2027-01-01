@@ -1,0 +1,4 @@
+{
+  "capacities": [{"node_id": "sec.1", "capacity_kw": 10.5}],
+  "mappings": [{"device_lfdi": "0123456789ABCDEF0123456789ABCDEF01234567", "node_id": "sec.1"}]
+}
