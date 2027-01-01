@@ -77,7 +77,11 @@ class TestServiceExplorer(unittest.TestCase):
             for key in ("timestamps", "base_kw", "algo_kw", "target_kw", "v_min_pu", "v_med_pu", "v_max_pu", "obj_pct"):
                 self.assertEqual(len(series[key]), steps, f"{algo_id} series.{key} length mismatch")
 
+            self.assertEqual(meta["scored_intervals"], sum(v is not None for v in series["obj_pct"]))
             for val in series["obj_pct"]:
+                if val is None:
+                    self.assertIn(algo_id, {"reserve", "blackstart"})
+                    continue
                 self.assertGreaterEqual(val, 0.0, f"{algo_id} obj_pct < 0")
                 self.assertLessEqual(val, 100.0, f"{algo_id} obj_pct > 100")
 
@@ -97,7 +101,10 @@ class TestServiceExplorer(unittest.TestCase):
                 for svc in bd["services"]:
                     self.assertGreaterEqual(svc["achieved_pct"], 0.0)
                     self.assertLessEqual(svc["achieved_pct"], 100.0)
-                    self.assertAlmostEqual(svc["achieved_pct"] + svc["loss_pct"], 100.0, places=1)
+                    if svc["ideal_pct"]:
+                        self.assertAlmostEqual(svc["retention_pct"] + svc["loss_pct"], 100.0, places=1)
+                    else:
+                        self.assertIsNone(svc["retention_pct"])
                 self.assertGreaterEqual(bd["mean_retention_pct"], 0.0)
                 self.assertLessEqual(bd["mean_retention_pct"], 100.0)
                 self.assertGreaterEqual(bd["services_above_85"], 0)
@@ -136,6 +143,7 @@ class TestServiceExplorer(unittest.TestCase):
                 sys.executable,
                 os.path.join(SCRIPT_DIR, "explore_service.py"),
                 "--run",
+                "--synthetic",
                 "--algorithm",
                 "volt_var",
                 "--params-json",
