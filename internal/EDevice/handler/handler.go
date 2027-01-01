@@ -1,11 +1,8 @@
 package handler
 
 import (
-	"bytes"
 	"encoding/gob"
-	"encoding/xml"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 
@@ -27,17 +24,6 @@ func NewHandler(repo *store.Store) *Handler {
 	return &Handler{repo: repo}
 }
 
-// buildStoreKey builds a store key from SFDI and optional MRID
-func (h *Handler) buildStoreKey(sfdi sep.SFDIType, mrid ...string) string {
-	key := fmt.Sprintf("%d", sfdi)
-	if len(mrid) > 0 && mrid[0] != "" {
-		key = fmt.Sprintf("%d:%s", sfdi, mrid[0])
-	}
-	return key
-}
-
-// EndDeviceList resource handlers
-
 func (h *Handler) GETEndDeviceList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 
@@ -54,26 +40,12 @@ func (h *Handler) GETEndDeviceList(w http.ResponseWriter, req *http.Request) {
 			SubscribableResource: &sep.SubscribableResource{
 				Resource: &sep.Resource{HrefAttr: "/edev"},
 			},
-			AllAttr:     uint32(len(devices)),
-			ResultsAttr: uint32(len(devices)),
 		},
 		PollRateAttr: sep.PollRate,
 		EndDevice:    devices,
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
-}
-
-func (h *Handler) HEADEndDeviceList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTEndDeviceList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	sep.WriteList(w, req, list, &list.EndDevice)
 }
 
 func (h *Handler) POSTEndDeviceList(w http.ResponseWriter, req *http.Request) {
@@ -81,14 +53,10 @@ func (h *Handler) POSTEndDeviceList(w http.ResponseWriter, req *http.Request) {
 	lfdi, sfdi := device.LFDI, device.SFDI
 
 	var ed sep.EndDevice
-	body, err := io.ReadAll(req.Body)
-	if err == nil && len(bytes.TrimSpace(body)) > 0 {
-		if decErr := xml.Unmarshal(body, &ed); decErr != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
+	if err := sep.DecodeXML(req.Body, &ed); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
+		return
 	}
-
 	sfdiID := fmt.Sprintf("%d", sfdi)
 	edevHref := "/edev/" + sfdiID
 	if ed.ExternalDevice == nil {
@@ -104,13 +72,15 @@ func (h *Handler) POSTEndDeviceList(w http.ResponseWriter, req *http.Request) {
 		ed.ExternalDevice.AbstractDevice.SubscribableResource.Resource = &sep.Resource{}
 	}
 	ed.ExternalDevice.AbstractDevice.SubscribableResource.Resource.HrefAttr = edevHref
-	ed.ExternalDevice.AbstractDevice.LFDI = lfdi
+	ed.ExternalDevice.AbstractDevice.LFDI = sep.HexBinary160(lfdi)
 	ed.ExternalDevice.AbstractDevice.SFDI = &sfdi
 	if ed.ExternalDevice.ChangedTime == nil {
 		now := sep.GetTime()
 		ed.ExternalDevice.ChangedTime = &now
 	}
-	ed.ExternalDevice.Enabled = true
+	if ed.Enabled == nil {
+		ed.Enabled = sep.Bool(true)
+	}
 	ed.ExternalDevice.RegistrationLink = &sep.RegistrationLink{Link: &sep.Link{HrefAttr: edevHref + "/rg"}}
 	ed.ExternalDevice.AbstractDevice.LoadShedAvailabilityListLink = &sep.LoadShedAvailabilityListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: edevHref + "/lsl"}}}
 	ed.ExternalDevice.AbstractDevice.DERListLink = &sep.DERListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/der"}}}
@@ -119,26 +89,18 @@ func (h *Handler) POSTEndDeviceList(w http.ResponseWriter, req *http.Request) {
 
 	key := fmt.Sprintf("edev:%s", sfdiID)
 	if err := h.repo.SetWithOwner(key, &ed, sfdiID); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
 	w.Header().Set("Location", edevHref)
 	w.WriteHeader(http.StatusCreated)
 }
 
-func (h *Handler) DELETEEndDeviceList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// EndDevice resource handlers
-
 func (h *Handler) GETEndDevice(w http.ResponseWriter, req *http.Request) {
 	id := req.PathValue("id1")
-	if _, err := strconv.Atoi(id); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if _, err := strconv.ParseUint(id, 10, 64); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
@@ -148,64 +110,17 @@ func (h *Handler) GETEndDevice(w http.ResponseWriter, req *http.Request) {
 				now := sep.GetTime()
 				ed.ExternalDevice.ChangedTime = &now
 			}
-			w.Header().Set("Content-Type", sep.ContentType)
-			w.WriteHeader(http.StatusOK)
 			_ = sep.WriteXML(w, ed)
 			return
 		}
 	}
 
-	w.WriteHeader(http.StatusNotFound)
+	sep.WriteError(w, http.StatusNotFound, 0)
 }
-
-func (h *Handler) HEADEndDevice(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTEndDevice(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTEndDevice(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEEndDevice(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.EndDevice{})
-}
-
-// Registration resource handlers
 
 func (h *Handler) GETRegistration(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
 	pinVal := sep.PINType(111115)
 	now := sep.GetTime()
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
 	sep.WriteXML(w, &sep.Registration{
 		Resource:           &sep.Resource{HrefAttr: "/edev/" + req.PathValue("id1") + "/rg"},
 		DateTimeRegistered: &now,
@@ -213,2162 +128,202 @@ func (h *Handler) GETRegistration(w http.ResponseWriter, req *http.Request) {
 	})
 }
 
-func (h *Handler) HEADRegistration(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTRegistration(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
 func (h *Handler) POSTRegistration(w http.ResponseWriter, req *http.Request) {
 	id := req.PathValue("id1")
-	if _, err := strconv.Atoi(id); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if _, err := strconv.ParseUint(id, 10, 64); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
 	var reg sep.Registration
-	body, err := io.ReadAll(req.Body)
-	if err == nil && len(bytes.TrimSpace(body)) > 0 {
-		if decErr := xml.Unmarshal(body, &reg); decErr != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		if reg.PIN != nil && *reg.PIN != 111115 {
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
+	if err := sep.DecodeXML(req.Body, &reg); err != nil || reg.PIN == nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
+		return
 	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
+	if *reg.PIN != 111115 {
+		sep.WriteError(w, http.StatusForbidden, 0)
+		return
+	}
 	w.Header().Set("Location", "/edev/"+id+"/rg")
 	w.WriteHeader(http.StatusCreated)
 }
 
-func (h *Handler) DELETERegistration(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.Registration{})
-}
-
-// DeviceStatus resource handlers
-
-func (h *Handler) GETDeviceStatus(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DeviceStatus{})
-}
-
-func (h *Handler) HEADDeviceStatus(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDeviceStatus(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTDeviceStatus(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEDeviceStatus(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DeviceStatus{})
-}
-
-// ProxiedDeviceList resource handlers
-
-func (h *Handler) GETProxiedDeviceList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.ProxiedDeviceList{})
-}
-
-func (h *Handler) HEADProxiedDeviceList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTProxiedDeviceList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
 func (h *Handler) POSTProxiedDeviceList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.ProxiedDevice{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/edev/{id1}/prxy/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETEProxiedDeviceList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// ProxiedDevice resource handlers
-
-func (h *Handler) GETProxiedDevice(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.ProxiedDevice{})
-}
-
-func (h *Handler) HEADProxiedDevice(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTProxiedDevice(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTProxiedDevice(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEProxiedDevice(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.ProxiedDevice{})
-}
-
-// AggregationPriority resource handlers
-
-func (h *Handler) GETAggregationPriority(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.AggregationPriority{})
-}
-
-func (h *Handler) HEADAggregationPriority(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTAggregationPriority(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTAggregationPriority(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEAggregationPriority(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.AggregationPriority{})
-}
-
-// AggregatedDeviceList resource handlers
-
-func (h *Handler) GETAggregatedDeviceList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.AggregatedDeviceList{})
-}
-
-func (h *Handler) HEADAggregatedDeviceList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTAggregatedDeviceList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTAggregatedDeviceList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.AggregatedDevice{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/edev/{id1}/adev/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETEAggregatedDeviceList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// AggregatedDevice resource handlers
-
-func (h *Handler) GETAggregatedDevice(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.AggregatedDevice{})
-}
-
-func (h *Handler) HEADAggregatedDevice(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTAggregatedDevice(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTAggregatedDevice(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEAggregatedDevice(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.AggregatedDevice{})
-}
-
-// FunctionSetAssignmentsList resource handlers
-
-func (h *Handler) GETFunctionSetAssignmentsList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.FunctionSetAssignmentsList{})
-}
-
-func (h *Handler) HEADFunctionSetAssignmentsList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTFunctionSetAssignmentsList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTFunctionSetAssignmentsList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.FunctionSetAssignments{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/edev/{id1}/fsa/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETEFunctionSetAssignmentsList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// FunctionSetAssignments resource handlers
-
-func (h *Handler) GETFunctionSetAssignments(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.FunctionSetAssignments{})
-}
-
-func (h *Handler) HEADFunctionSetAssignments(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTFunctionSetAssignments(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTFunctionSetAssignments(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEFunctionSetAssignments(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.FunctionSetAssignments{})
-}
-
-// SubscriptionList resource handlers
-
-func (h *Handler) GETSubscriptionList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.SubscriptionList{})
-}
-
-func (h *Handler) HEADSubscriptionList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTSubscriptionList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTSubscriptionList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.Subscription{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/edev/{id1}/sub/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETESubscriptionList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// Subscription resource handlers
-
-func (h *Handler) GETSubscription(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.Subscription{})
-}
-
-func (h *Handler) HEADSubscription(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTSubscription(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTSubscription(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETESubscription(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.Subscription{})
-}
-
-// DeviceInformation resource handlers
-
-func (h *Handler) GETDeviceInformation(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DeviceInformation{})
-}
-
-func (h *Handler) HEADDeviceInformation(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDeviceInformation(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTDeviceInformation(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEDeviceInformation(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DeviceInformation{})
-}
-
-// SupportedLocaleList resource handlers
-
-func (h *Handler) GETSupportedLocaleList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.SupportedLocaleList{})
-}
-
-func (h *Handler) HEADSupportedLocaleList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTSupportedLocaleList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTSupportedLocaleList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.SupportedLocale{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/edev/{id1}/di/loc/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETESupportedLocaleList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// SupportedLocale resource handlers
-
-func (h *Handler) GETSupportedLocale(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.SupportedLocale{})
-}
-
-func (h *Handler) HEADSupportedLocale(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTSupportedLocale(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTSupportedLocale(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETESupportedLocale(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.SupportedLocale{})
-}
-
-// PowerStatus resource handlers
-
-func (h *Handler) GETPowerStatus(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.PowerStatus{})
-}
-
-func (h *Handler) HEADPowerStatus(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTPowerStatus(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTPowerStatus(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEPowerStatus(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// IPInterfaceList resource handlers
-
-func (h *Handler) GETIPInterfaceList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.IPInterfaceList{})
-}
-
-func (h *Handler) HEADIPInterfaceList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTIPInterfaceList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTIPInterfaceList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.IPInterface{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/edev/{id1}/ns/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETEIPInterfaceList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// IPInterface resource handlers
-
-func (h *Handler) GETIPInterface(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.IPInterface{})
-}
-
-func (h *Handler) HEADIPInterface(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTIPInterface(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTIPInterface(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEIPInterface(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.IPInterface{})
-}
-
-// IPAddrList resource handlers
-
-func (h *Handler) GETIPAddrList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.IPAddrList{})
-}
-
-func (h *Handler) HEADIPAddrList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTIPAddrList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTIPAddrList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.IPAddr{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/edev/{id1}/ns/{id2}/addr/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETEIPAddrList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// IPAddr resource handlers
-
-func (h *Handler) GETIPAddr(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.IPAddr{})
-}
-
-func (h *Handler) HEADIPAddr(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTIPAddr(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTIPAddr(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEIPAddr(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.IPAddr{})
-}
-
-// RPLInstanceList resource handlers
-
-func (h *Handler) GETRPLInstanceList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.RPLInstanceList{})
-}
-
-func (h *Handler) HEADRPLInstanceList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTRPLInstanceList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTRPLInstanceList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.RPLInstance{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/edev/{id1}/ns/{id2}/addr/{id3}/rpl/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETERPLInstanceList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// RPLInstance resource handlers
-
-func (h *Handler) GETRPLInstance(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.RPLInstance{})
-}
-
-func (h *Handler) HEADRPLInstance(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTRPLInstance(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTRPLInstance(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETERPLInstance(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.RPLInstance{})
-}
-
-// RPLSourceRoutesList resource handlers
-
-func (h *Handler) GETRPLSourceRoutesList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.RPLSourceRoutesList{})
-}
-
-func (h *Handler) HEADRPLSourceRoutesList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTRPLSourceRoutesList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTRPLSourceRoutesList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.RPLSourceRoutes{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/edev/{id1}/ns/{id2}/addr/{id3}/rpl/{id4}/srt/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETERPLSourceRoutesList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// RPLSourceRoutes resource handlers
-
-func (h *Handler) GETRPLSourceRoutes(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id5")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.RPLSourceRoutes{})
-}
-
-func (h *Handler) HEADRPLSourceRoutes(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id5")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTRPLSourceRoutes(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id5")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTRPLSourceRoutes(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETERPLSourceRoutes(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id5")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.RPLSourceRoutes{})
-}
-
-// LLInterfaceList resource handlers
-
-func (h *Handler) GETLLInterfaceList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.LLInterfaceList{})
-}
-
-func (h *Handler) HEADLLInterfaceList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTLLInterfaceList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTLLInterfaceList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.LLInterface{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/edev/{id1}/ns/{id2}/ll/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETELLInterfaceList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// LLInterface resource handlers
-
-func (h *Handler) GETLLInterface(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.LLInterface{})
-}
-
-func (h *Handler) HEADLLInterface(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTLLInterface(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTLLInterface(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETELLInterface(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.LLInterface{})
-}
-
-// NeighborList resource handlers
-
-func (h *Handler) GETNeighborList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.NeighborList{})
-}
-
-func (h *Handler) HEADNeighborList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTNeighborList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTNeighborList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.Neighbor{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/edev/{id1}/ns/{id2}/ll/{id3}/nbh/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETENeighborList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// Neighbor resource handlers
-
-func (h *Handler) GETNeighbor(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.Neighbor{})
-}
-
-func (h *Handler) HEADNeighbor(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTNeighbor(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTNeighbor(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETENeighbor(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.Neighbor{})
-}
-
-// LogEventList resource handlers
-
-func (h *Handler) GETLogEventList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.LogEventList{})
-}
-
-func (h *Handler) HEADLogEventList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTLogEventList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTLogEventList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.LogEvent{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/edev/{id1}/lel/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETELogEventList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// LogEvent resource handlers
-
-func (h *Handler) GETLogEvent(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.LogEvent{})
-}
-
-func (h *Handler) HEADLogEvent(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTLogEvent(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTLogEvent(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETELogEvent(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.LogEvent{})
-}
-
-// Configuration resource handlers
-
-func (h *Handler) GETConfiguration(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.Configuration{})
-}
-
-func (h *Handler) HEADConfiguration(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTConfiguration(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTConfiguration(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEConfiguration(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// PriceResponseCfgList resource handlers
-
-func (h *Handler) GETPriceResponseCfgList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.PriceResponseCfgList{})
-}
-
-func (h *Handler) HEADPriceResponseCfgList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTPriceResponseCfgList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTPriceResponseCfgList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.PriceResponseCfg{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/edev/{id1}/cfg/prcfg/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
 }
-
-func (h *Handler) DELETEPriceResponseCfgList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// PriceResponseCfg resource handlers
-
-func (h *Handler) GETPriceResponseCfg(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.PriceResponseCfg{})
-}
-
-func (h *Handler) HEADPriceResponseCfg(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTPriceResponseCfg(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTPriceResponseCfg(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEPriceResponseCfg(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.PriceResponseCfg{})
-}
-
-// FileStatus resource handlers
-
-func (h *Handler) GETFileStatus(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.FileStatus{})
-}
-
-func (h *Handler) HEADFileStatus(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTFileStatus(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTFileStatus(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEFileStatus(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// LoadShedAvailabilityList resource handlers
 
 func (h *Handler) GETLoadShedAvailabilityList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 
-	results := h.repo.GetByOwner(fmt.Sprintf("%d", sfdi))
+	results := h.repo.GetByOwnerAndPrefix(fmt.Sprint(sfdi), "lsa:")
 	list := &sep.LoadShedAvailabilityList{
-		List: &sep.List{
-			AllAttr:     uint32(len(results)),
-			ResultsAttr: uint32(len(results)),
-		},
+		List: &sep.List{},
 	}
 
 	for _, res := range results {
-		if lsa, ok := res.(*sep.LoadShedAvailability); ok {
+		if lsa, ok := res.Value.(*sep.LoadShedAvailability); ok {
 			list.LoadShedAvailability = append(list.LoadShedAvailability, lsa)
 		}
 	}
 
-	// If list is empty, provide a default for demonstration as per roadmap if no records found
-	if len(list.LoadShedAvailability) == 0 {
-		list.LoadShedAvailability = append(list.LoadShedAvailability, &sep.LoadShedAvailability{
-			SheddablePower:       &sep.ActivePower{Value: 5000},
-			AvailabilityDuration: 3600,
-		})
-		list.AllAttr = 1
-		list.ResultsAttr = 1
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, list)
-}
-
-func (h *Handler) HEADLoadShedAvailabilityList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTLoadShedAvailabilityList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	sep.WriteList(w, req, list, &list.LoadShedAvailability)
 }
 
 func (h *Handler) POSTLoadShedAvailabilityList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
 	var lsa sep.LoadShedAvailability
-	if err := xml.NewDecoder(req.Body).Decode(&lsa); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &lsa); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
-	// Use sfdi as the key for now, or generate an ID if multiple are needed.
-	// For GMLC Task 1.3, we typically want the latest availability.
-	mrid := "lsa-" + strconv.FormatInt(int64(sfdi), 10)
-	key := h.buildStoreKey(sfdi, mrid)
+	// Each device publishes its latest availability under a stable resource ID.
+	mrid := sep.NormalizeMRID(fmt.Sprintf("lsa-%d", sfdi))
+	key := fmt.Sprintf("lsa:%d:%s", sfdi, mrid)
 	if err := h.repo.SetWithOwner(key, &lsa, fmt.Sprintf("%d", sfdi)); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
 	w.Header().Set("Location", "/edev/"+req.PathValue("id1")+"/lsl/"+mrid)
 	w.WriteHeader(http.StatusCreated)
 }
 
-func (h *Handler) DELETELoadShedAvailabilityList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// LoadShedAvailability resource handlers
-
 func (h *Handler) GETLoadShedAvailability(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-
-	mrid := req.PathValue("id2")
-	key := h.buildStoreKey(sfdi, mrid)
-
+	key := fmt.Sprintf("lsa:%d:%s", identity.From(req).SFDI, req.PathValue("id2"))
 	val, ok := h.repo.Get(key)
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
+		sep.WriteError(w, http.StatusNotFound, 0)
 		return
 	}
-
-	lsa, ok := val.(*sep.LoadShedAvailability)
+	item, ok := val.(*sep.LoadShedAvailability)
 	if !ok {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, lsa)
-}
-
-func (h *Handler) HEADLoadShedAvailability(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTLoadShedAvailability(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTLoadShedAvailability(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	_ = sep.WriteXML(w, item)
 }
 
 func (h *Handler) DELETELoadShedAvailability(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	key := fmt.Sprintf("lsa:%d:%s", identity.From(req).SFDI, req.PathValue("id2"))
+	if !h.repo.HasKey(key) {
+		sep.WriteError(w, http.StatusNotFound, 0)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.LoadShedAvailability{})
+	h.repo.Delete(key)
+	w.WriteHeader(http.StatusNoContent)
 }

@@ -2,11 +2,8 @@ package handler
 
 import (
 	"encoding/gob"
-	"encoding/xml"
 	"fmt"
 	"net/http"
-	"strconv"
-	"time"
 
 	"github.com/Tylores/egot/internal/egotserver/identity"
 	"github.com/Tylores/egot/internal/store"
@@ -27,17 +24,6 @@ func NewHandler(repo *store.Store) *Handler {
 	return &Handler{repo: repo}
 }
 
-// buildStoreKey builds a store key from SFDI and optional MRID
-func (h *Handler) buildStoreKey(sfdi sep.SFDIType, mrid ...string) string {
-	key := fmt.Sprintf("%d", sfdi)
-	if len(mrid) > 0 && mrid[0] != "" {
-		key = fmt.Sprintf("%d:%s", sfdi, mrid[0])
-	}
-	return key
-}
-
-// DERProgramList resource handlers
-
 func (h *Handler) GETDERProgramList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 
@@ -50,7 +36,7 @@ func (h *Handler) GETDERProgramList(w http.ResponseWriter, req *http.Request) {
 	}
 	if len(programs) == 0 {
 		primacy := sep.PrimacyType(1)
-		mrid := "derp-1"
+		mrid := sep.NormalizeMRID("derp-1")
 		programs = append(programs, &sep.DERProgram{
 			SubscribableIdentifiedObject: &sep.SubscribableIdentifiedObject{
 				SubscribableResource: &sep.SubscribableResource{
@@ -59,11 +45,10 @@ func (h *Handler) GETDERProgramList(w http.ResponseWriter, req *http.Request) {
 				MRID:        &sep.MRIDType{HexBinary128: &mrid},
 				Description: "Default EGoT DER Program",
 			},
-			Primacy:                  &primacy,
-			ActiveDERControlListLink: &sep.ActiveDERControlListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/derp/1/actderc"}}},
-			DefaultDERControlLink:    &sep.DefaultDERControlLink{Link: &sep.Link{HrefAttr: "/derp/1/dderc"}},
-			DERControlListLink:       &sep.DERControlListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/derp/1/derc"}}},
-			DERCurveListLink:         &sep.DERCurveListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/derp/1/dc"}}},
+			Primacy:               &primacy,
+			DefaultDERControlLink: &sep.DefaultDERControlLink{Link: &sep.Link{HrefAttr: "/derp/1/dderc"}},
+			DERControlListLink:    &sep.DERControlListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/derp/1/derc"}}},
+			DERCurveListLink:      &sep.DERCurveListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/derp/1/dc"}}},
 		})
 	}
 
@@ -72,86 +57,22 @@ func (h *Handler) GETDERProgramList(w http.ResponseWriter, req *http.Request) {
 			SubscribableResource: &sep.SubscribableResource{
 				Resource: &sep.Resource{HrefAttr: "/derp"},
 			},
-			AllAttr:     uint32(len(programs)),
-			ResultsAttr: uint32(len(programs)),
 		},
 		PollRateAttr: sep.PollRate,
 		DERProgram:   programs,
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
-}
-
-func (h *Handler) HEADDERProgramList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDERProgramList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	sep.WriteList(w, req, list, &list.DERProgram)
 }
 
 func (h *Handler) POSTDERProgramList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/derp/"+fmt.Sprintf("%d", sfdi))
+	if err := sep.DecodeXML(req.Body, &sep.DERProgram{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
+		return
+	}
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
 }
-
-func (h *Handler) DELETEDERProgramList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// DERProgram resource handlers
-
-func (h *Handler) GETDERProgram(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DERProgram{})
-}
-
-func (h *Handler) HEADDERProgram(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDERProgram(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTDERProgram(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEDERProgram(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DERProgram{})
-}
-
-// ActiveDERControlList resource handlers
 
 func (h *Handler) listDERControlsForOwner(sfdi sep.SFDIType) []*sep.DERControl {
 	entries := h.repo.GetByOwnerAndPrefix(fmt.Sprintf("%d", sfdi), "derc:")
@@ -168,7 +89,7 @@ func (h *Handler) GETActiveDERControlList(w http.ResponseWriter, req *http.Reque
 	sfdi := identity.From(req).SFDI
 	progID := req.PathValue("id1")
 	if progID == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
@@ -178,49 +99,18 @@ func (h *Handler) GETActiveDERControlList(w http.ResponseWriter, req *http.Reque
 			SubscribableResource: &sep.SubscribableResource{
 				Resource: &sep.Resource{HrefAttr: "/derp/" + progID + "/actderc"},
 			},
-			AllAttr:     uint32(len(controls)),
-			ResultsAttr: uint32(len(controls)),
 		},
 		DERControl: controls,
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
+	sep.WriteList(w, req, list, &list.DERControl)
 }
-
-func (h *Handler) HEADActiveDERControlList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTActiveDERControlList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTActiveDERControlList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEActiveDERControlList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// DERControlList resource handlers
 
 func (h *Handler) GETDERControlList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 	progID := req.PathValue("id1")
 	if progID == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
@@ -230,181 +120,67 @@ func (h *Handler) GETDERControlList(w http.ResponseWriter, req *http.Request) {
 			SubscribableResource: &sep.SubscribableResource{
 				Resource: &sep.Resource{HrefAttr: "/derp/" + progID + "/derc"},
 			},
-			AllAttr:     uint32(len(controls)),
-			ResultsAttr: uint32(len(controls)),
 		},
 		DERControl: controls,
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
-}
-
-func (h *Handler) HEADDERControlList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDERControlList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	sep.WriteList(w, req, list, &list.DERControl)
 }
 
 func (h *Handler) POSTDERControlList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 	progID := req.PathValue("id1")
 	if progID == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
 	var ctrl sep.DERControl
-	if err := xml.NewDecoder(req.Body).Decode(&ctrl); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &ctrl); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
 	owner := fmt.Sprintf("%d", sfdi)
-	id := "derc-" + strconv.Itoa(len(h.listDERControlsForOwner(sfdi))+1)
-	if ctrl.RandomizableEvent != nil && ctrl.RandomizableEvent.Event != nil &&
-		ctrl.RandomizableEvent.Event.RespondableSubscribableIdentifiedObject != nil &&
-		ctrl.RandomizableEvent.Event.RespondableSubscribableIdentifiedObject.MRID != nil &&
-		ctrl.RandomizableEvent.Event.RespondableSubscribableIdentifiedObject.MRID.HexBinary128 != nil &&
-		*ctrl.RandomizableEvent.Event.RespondableSubscribableIdentifiedObject.MRID.HexBinary128 != "" {
-		id = *ctrl.RandomizableEvent.Event.RespondableSubscribableIdentifiedObject.MRID.HexBinary128
+	if ctrl.DERControlBase == nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
+		return
 	}
-
+	id := sep.EnsureEventID(&ctrl.RandomizableEvent)
 	key := fmt.Sprintf("derc:%d:%s", sfdi, id)
 	if err := h.repo.SetWithOwner(key, &ctrl, owner); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
 	w.Header().Set("Location", "/derp/"+progID+"/derc/"+id)
 	w.WriteHeader(http.StatusCreated)
 }
 
-func (h *Handler) DELETEDERControlList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// DERControl resource handlers
-
 func (h *Handler) GETDERControl(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if req.PathValue("id1") == "" || req.PathValue("id2") == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	key := fmt.Sprintf("derc:%d:%s", sfdi, req.PathValue("id2"))
+	key := fmt.Sprintf("derc:%d:%s", identity.From(req).SFDI, req.PathValue("id2"))
 	val, ok := h.repo.Get(key)
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
+		sep.WriteError(w, http.StatusNotFound, 0)
 		return
 	}
-	ctrl, ok := val.(*sep.DERControl)
+	item, ok := val.(*sep.DERControl)
 	if !ok {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, ctrl)
-}
-
-func (h *Handler) HEADDERControl(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDERControl(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTDERControl(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	_ = sep.WriteXML(w, item)
 }
 
 func (h *Handler) DELETEDERControl(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	key := fmt.Sprintf("derc:%d:%s", identity.From(req).SFDI, req.PathValue("id2"))
+	if !h.repo.HasKey(key) {
+		sep.WriteError(w, http.StatusNotFound, 0)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DERControl{})
+	h.repo.Delete(key)
+	w.WriteHeader(http.StatusNoContent)
 }
-
-// DefaultDERControl resource handlers
-
-func (h *Handler) GETDefaultDERControl(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DefaultDERControl{})
-}
-
-func (h *Handler) HEADDefaultDERControl(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDefaultDERControl(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTDefaultDERControl(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEDefaultDERControl(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// DERCurveList resource handlers
 
 func (h *Handler) GETDERCurveList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
@@ -426,63 +202,32 @@ func (h *Handler) GETDERCurveList(w http.ResponseWriter, req *http.Request) {
 
 	list := &sep.DERCurveList{
 		List: &sep.List{
-			Resource:    &sep.Resource{HrefAttr: "/derp/" + req.PathValue("id1") + "/dc"},
-			AllAttr:     uint32(len(curves)),
-			ResultsAttr: uint32(len(curves)),
+			Resource: &sep.Resource{HrefAttr: "/derp/" + req.PathValue("id1") + "/dc"},
 		},
 		DERCurve: curves,
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
-}
-
-func (h *Handler) HEADDERCurveList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDERCurveList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	sep.WriteList(w, req, list, &list.DERCurve)
 }
 
 func (h *Handler) POSTDERCurveList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 
 	var curve sep.DERCurve
-	if err := xml.NewDecoder(req.Body).Decode(&curve); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &curve); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
-	if curve.CurveType == nil {
-		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprintf(w, "CurveType is required")
+	if curve.CurveType == nil || *curve.CurveType > 14 || len(curve.CurveData) < 1 || len(curve.CurveData) > 10 || curve.YRefType == nil || curve.CreationTime == nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-
-	cType := *curve.CurveType
-	// 0: Frequency-Watt, 11: Volt-Var
-	if cType == 0 || cType == 11 {
-		if len(curve.CurveData) < 2 {
-			w.WriteHeader(http.StatusBadRequest)
-			fmt.Fprintf(w, "CurveData must contain at least 2 points for interpolation")
-			return
-		}
-	}
-
 	if curve.IdentifiedObject == nil {
 		curve.IdentifiedObject = &sep.IdentifiedObject{}
 	}
 
-	mrid := "curve-" + strconv.FormatInt(int64(sfdi), 10) + "-" + strconv.FormatInt(time.Now().Unix(), 10)
+	mrid := sep.NewID()
 	if curve.MRID != nil && curve.MRID.HexBinary128 != nil {
 		mrid = string(*curve.MRID.HexBinary128)
 	} else {
@@ -490,87 +235,40 @@ func (h *Handler) POSTDERCurveList(w http.ResponseWriter, req *http.Request) {
 		curve.MRID = &sep.MRIDType{HexBinary128: &m}
 	}
 
-	key := h.buildStoreKey(sfdi, mrid)
+	key := fmt.Sprintf("curve:%d:%s", sfdi, mrid)
 	if err := h.repo.SetWithOwner(key, &curve, fmt.Sprintf("%d", sfdi)); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
 	w.Header().Set("Location", "/derp/"+req.PathValue("id1")+"/dc/"+mrid)
 	w.WriteHeader(http.StatusCreated)
 }
 
-func (h *Handler) DELETEDERCurveList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// DERCurve resource handlers
-
 func (h *Handler) GETDERCurve(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-
-	mrid := req.PathValue("id2")
-	key := h.buildStoreKey(sfdi, mrid)
-
+	key := fmt.Sprintf("curve:%d:%s", identity.From(req).SFDI, req.PathValue("id2"))
 	val, ok := h.repo.Get(key)
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
+		sep.WriteError(w, http.StatusNotFound, 0)
 		return
 	}
-
-	curve, ok := val.(*sep.DERCurve)
+	item, ok := val.(*sep.DERCurve)
 	if !ok {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, curve)
-}
-
-func (h *Handler) HEADDERCurve(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDERCurve(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTDERCurve(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	_ = sep.WriteXML(w, item)
 }
 
 func (h *Handler) DELETEDERCurve(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	key := fmt.Sprintf("curve:%d:%s", identity.From(req).SFDI, req.PathValue("id2"))
+	if !h.repo.HasKey(key) {
+		sep.WriteError(w, http.StatusNotFound, 0)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DERCurve{})
+	h.repo.Delete(key)
+	w.WriteHeader(http.StatusNoContent)
 }
-
-// DERList resource handlers
 
 func (h *Handler) GETDERList(w http.ResponseWriter, req *http.Request) {
 	der := &sep.DER{
@@ -579,9 +277,6 @@ func (h *Handler) GETDERList(w http.ResponseWriter, req *http.Request) {
 		},
 		AssociatedDERProgramListLink: &sep.AssociatedDERProgramListLink{
 			ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: "/derp"}},
-		},
-		CurrentDERProgramLink: &sep.CurrentDERProgramLink{
-			Link: &sep.Link{HrefAttr: "/derp/1"},
 		},
 		DERCapabilityLink: &sep.DERCapabilityLink{
 			Link: &sep.Link{HrefAttr: "/der/1/dercap"},
@@ -595,545 +290,38 @@ func (h *Handler) GETDERList(w http.ResponseWriter, req *http.Request) {
 	}
 	list := &sep.DERList{
 		List: &sep.List{
-			Resource:    &sep.Resource{HrefAttr: "/der"},
-			AllAttr:     1,
-			ResultsAttr: 1,
+			Resource: &sep.Resource{HrefAttr: "/der"},
 		},
 		PollRateAttr: sep.PollRate,
 		DER:          []*sep.DER{der},
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
-}
-
-func (h *Handler) HEADDERList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDERList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	sep.WriteList(w, req, list, &list.DER)
 }
 
 func (h *Handler) POSTDERList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("Location", "/der/"+fmt.Sprintf("%d", sfdi))
+	if err := sep.DecodeXML(req.Body, &sep.DER{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
+		return
+	}
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETEDERList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// DER resource handlers
-
-func (h *Handler) GETDER(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DER{})
-}
-
-func (h *Handler) HEADDER(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDER(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTDER(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEDER(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DER{})
-}
-
-// AssociatedUsagePoint resource handlers
-
-func (h *Handler) GETAssociatedUsagePoint(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.UsagePoint{})
-}
-
-func (h *Handler) HEADAssociatedUsagePoint(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTAssociatedUsagePoint(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTAssociatedUsagePoint(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEAssociatedUsagePoint(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.UsagePoint{})
-}
-
-// AssociatedDERProgramList resource handlers
-
-func (h *Handler) GETAssociatedDERProgramList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DERProgramList{})
-}
-
-func (h *Handler) HEADAssociatedDERProgramList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTAssociatedDERProgramList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTAssociatedDERProgramList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.DERProgram{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("Location", "/der/{id1}/derp/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETEAssociatedDERProgramList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// CurrentDERControls resource handlers
-
-func (h *Handler) GETCurrentDERControls(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.CurrentDERControls{})
-}
-
-func (h *Handler) HEADCurrentDERControls(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTCurrentDERControls(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTCurrentDERControls(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETECurrentDERControls(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// CurrentDERProgram resource handlers
-
-func (h *Handler) GETCurrentDERProgram(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DERProgram{})
-}
-
-func (h *Handler) HEADCurrentDERProgram(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTCurrentDERProgram(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTCurrentDERProgram(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETECurrentDERProgram(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DERProgram{})
-}
-
-// DERSettings resource handlers
-
-func (h *Handler) GETDERSettings(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DERSettings{})
-}
-
-func (h *Handler) HEADDERSettings(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDERSettings(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTDERSettings(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEDERSettings(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// DERStatus resource handlers
-
-func (h *Handler) GETDERStatus(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DERStatus{})
-}
-
-func (h *Handler) HEADDERStatus(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDERStatus(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTDERStatus(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEDERStatus(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// DERAvailability resource handlers
-
-func (h *Handler) GETDERAvailability(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DERAvailability{})
-}
-
-func (h *Handler) HEADDERAvailability(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDERAvailability(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTDERAvailability(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEDERAvailability(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// DERCapability resource handlers
-
-func (h *Handler) GETDERCapability(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DERCapability{})
-}
-
-func (h *Handler) HEADDERCapability(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDERCapability(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTDERCapability(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEDERCapability(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// DERComponentList resource handlers
-
-func (h *Handler) GETDERComponentList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DERComponentList{})
-}
-
-func (h *Handler) HEADDERComponentList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDERComponentList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTDERComponentList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.DERComponent{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("Location", "/der/{id1}/dercom/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETEDERComponentList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// DERComponent resource handlers
-
-func (h *Handler) GETDERComponent(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DERComponent{})
-}
-
-func (h *Handler) HEADDERComponent(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTDERComponent(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTDERComponent(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEDERComponent(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.DERComponent{})
 }

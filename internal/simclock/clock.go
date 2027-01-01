@@ -4,6 +4,7 @@
 package simclock
 
 import (
+	"math"
 	"sync"
 	"time"
 )
@@ -23,15 +24,20 @@ func New() *Clock {
 // Now returns the current time: wall-clock UTC time when not simulated,
 // or the pinned simulated time when Set/Advance has been called.
 func (c *Clock) Now() time.Time {
+	now, _ := c.Snapshot()
+	return now
+}
+
+func (c *Clock) Snapshot() (time.Time, bool) {
 	if c == nil {
-		return time.Now().UTC()
+		return time.Now().UTC(), false
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if !c.simulated {
-		return time.Now().UTC()
+		return time.Now().UTC(), false
 	}
-	return c.current
+	return c.current, true
 }
 
 // Unix returns the current Unix epoch timestamp in seconds.
@@ -51,6 +57,9 @@ func (c *Clock) IsSimulated() bool {
 
 // Set pins the clock to t (normalized to UTC) and enables simulated mode.
 func (c *Clock) Set(t time.Time) time.Time {
+	if c == nil || t.Unix() < 0 {
+		return c.Now()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.simulated = true
@@ -67,18 +76,49 @@ func (c *Clock) SetUnix(epochSeconds int64) time.Time {
 // If the clock is currently in wall-clock mode, it captures time.Now().UTC()
 // as the base before adding d and switches to simulated mode.
 func (c *Clock) Advance(d time.Duration) time.Time {
+	if c == nil {
+		return c.Now()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.simulated {
-		c.current = time.Now().UTC()
-		c.simulated = true
+	base := c.nowLocked()
+	next := base.Add(d)
+	if next.Unix() < 0 {
+		return base
 	}
-	c.current = c.current.Add(d)
+	c.current, c.simulated = next, true
+	return next
+}
+
+func (c *Clock) nowLocked() time.Time {
+	if !c.simulated {
+		return time.Now().UTC()
+	}
 	return c.current
+}
+
+// AdvanceSeconds avoids conversion to time.Duration for long simulations.
+func (c *Clock) AdvanceSeconds(seconds int64) bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	base := c.nowLocked()
+	epoch := base.Unix()
+	if seconds < -epoch || seconds > math.MaxInt64-epoch {
+		return false
+	}
+	c.current = time.Unix(epoch+seconds, int64(base.Nanosecond())).UTC()
+	c.simulated = true
+	return true
 }
 
 // Reset clears the simulated override and returns the clock to real wall-clock time.
 func (c *Clock) Reset() time.Time {
+	if c == nil {
+		return c.Now()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.simulated = false

@@ -39,6 +39,7 @@ Scope Notes
 from __future__ import annotations
 
 import argparse
+import hashlib
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 from dataclasses import dataclass, field
@@ -947,10 +948,18 @@ def fnv1a_32(text: str) -> int:
     return h
 
 
+def normalize_mrid(raw: str) -> str:
+    """Use the same HexBinary128 representation as sep.NormalizeMRID."""
+    value = raw.strip().upper()
+    if 2 <= len(value) <= 32 and len(value) % 2 == 0 and all(c in "0123456789ABCDEF" for c in value):
+        return value
+    return hashlib.sha256(raw.strip().encode()).hexdigest()[:32].upper()
+
+
 def build_mup_xml(mup_id: str, der: DERConfig, post_rate: int = 3600) -> str:
     return (
         "<MirrorUsagePoint>"
-        f"<mRID>{mup_id}</mRID>"
+        f"<mRID>{normalize_mrid(mup_id)}</mRID>"
         f"<description>{der.der_id} ({der.bus})</description>"
         f"<deviceLFDI>{der.lfdi}</deviceLFDI>"
         f"<postRate>{int(post_rate)}</postRate>"
@@ -985,7 +994,7 @@ def build_frq_xml(
         energy_wh = int(round(power_kw * 1000.0 * (duration_s / 3600.0)))
     return (
         "<FlowReservationRequest>"
-        f"<mRID>{mrid}</mRID>"
+        f"<mRID>{normalize_mrid(mrid)}</mRID>"
         f"<creationTime>{int(start_epoch)}</creationTime>"
         f"<durationRequested>{int(duration_s)}</durationRequested>"
         "<energyRequested>"
@@ -1127,9 +1136,9 @@ def build_mup_reading_set_xml(
         rt_dir = f"<flowDirection>{fdir}</flowDirection>" if fdir != FLOW_DIRECTION_NA else ""
         parts.append(
             "<MirrorMeterReading>"
-            f"<mRID>{mmr_mrid}</mRID>"
+            f"<mRID>{normalize_mrid(mmr_mrid)}</mRID>"
             "<MirrorReadingSet>"
-            f"<mRID>{rs_mrid}</mRID>"
+            f"<mRID>{normalize_mrid(rs_mrid)}</mRID>"
             f"<timePeriod><duration>{rs_dur}</duration><start>{min_start}</start></timePeriod>"
             f"{readings_xml}"
             "</MirrorReadingSet>"
@@ -1149,7 +1158,7 @@ def build_response_xml(lfdi: str, subject_mrid: str, status: int = 3) -> str:
         "<Response>"
         f"<endDeviceLFDI>{lfdi}</endDeviceLFDI>"
         f"<status>{int(status)}</status>"
-        f"<subject>{subject_mrid}</subject>"
+        f"<subject>{normalize_mrid(subject_mrid)}</subject>"
         "</Response>"
     )
 
@@ -1985,7 +1994,7 @@ class LiveCoSimulator:
                 config=der_cfg,
                 session=sess,
                 edev_href=f"/edev/{der_cfg.sfdi_numeric}",
-                mup_id=f"mup-{der_id}",
+                mup_id=normalize_mrid(f"mup-{der_id}"),
                 volt_var_points=vv_pts,
                 has_custom_vv_curve=bool(der_cfg.volt_var_curve),
                 model=phys_model,
@@ -2361,7 +2370,7 @@ class LiveCoSimulator:
                         shed_dur = max(frq_dur, st.last_flex.availability_duration_s) if shed_kw > 0 else 0
                     skip_frq = abs(bid_kw) < 1e-9
                     if not skip_frq and self.scenario in ("day-ahead", "eim", "volt-var", "reserve"):
-                        st.last_frq_mrid = f"frq-{der_id}-{step_epoch}"
+                        st.last_frq_mrid = normalize_mrid(f"frq-{der_id}-{step_epoch}")
                         any_posted = True
                     else:
                         st.last_frq_mrid = None
@@ -2512,7 +2521,7 @@ class LiveCoSimulator:
                         if abs(bid_kw) < 1e-9:
                             st.last_frq_mrid = None
                             return None, 0
-                        mrid = f"frq-{st.config.der_id}-s{step_idx}"
+                        mrid = normalize_mrid(f"frq-{st.config.der_id}-s{step_idx}")
                         st.last_frq_mrid = mrid
                         r = st.session.post_xml(
                             f"{st.edev_href}/frq",

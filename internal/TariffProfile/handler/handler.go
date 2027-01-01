@@ -4,9 +4,7 @@ import (
 	"encoding/gob"
 	"fmt"
 	"net/http"
-	"strconv"
 
-	"github.com/Tylores/egot/internal/egotserver/identity"
 	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
 )
@@ -50,13 +48,11 @@ func DefaultTariffProfile() *sep.TariffProfile {
 // DefaultConsumptionTariffInterval returns the default rate tier (150 * 10^-3 USD = $0.150/kWh).
 func DefaultConsumptionTariffInterval() *sep.ConsumptionTariffInterval {
 	return &sep.ConsumptionTariffInterval{
-		Resource:   &sep.Resource{HrefAttr: "/tp/1/rc/1/tti/1/cti/1"},
-		Price:      150,
+		Resource:         &sep.Resource{HrefAttr: "/tp/1/rc/1/tti/1/cti/1"},
+		ConsumptionBlock: new(sep.ConsumptionBlockType), Price: 150,
 		StartValue: 0,
 	}
 }
-
-// TariffProfileList resource handlers
 
 func (h *Handler) GETTariffProfileList(w http.ResponseWriter, req *http.Request) {
 	entries := h.repo.GetByPrefix("tp:")
@@ -75,43 +71,22 @@ func (h *Handler) GETTariffProfileList(w http.ResponseWriter, req *http.Request)
 			SubscribableResource: &sep.SubscribableResource{
 				Resource: &sep.Resource{HrefAttr: "/tp"},
 			},
-			AllAttr:     uint32(len(profiles)),
-			ResultsAttr: uint32(len(profiles)),
 		},
 		PollRateAttr:  sep.PollRate,
 		TariffProfile: profiles,
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
-}
-
-func (h *Handler) HEADTariffProfileList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTTariffProfileList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	sep.WriteList(w, req, list, &list.TariffProfile)
 }
 
 func (h *Handler) POSTTariffProfileList(w http.ResponseWriter, req *http.Request) {
-	w.WriteHeader(http.StatusForbidden)
+	sep.WriteError(w, http.StatusForbidden, 0)
 }
-
-func (h *Handler) DELETETariffProfileList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// TariffProfile resource handlers
 
 func (h *Handler) GETTariffProfile(w http.ResponseWriter, req *http.Request) {
 	id := req.PathValue("id1")
 	if id == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
@@ -123,325 +98,18 @@ func (h *Handler) GETTariffProfile(w http.ResponseWriter, req *http.Request) {
 		if id == "1" {
 			tp = DefaultTariffProfile()
 		} else {
-			w.WriteHeader(http.StatusNotFound)
+			sep.WriteError(w, http.StatusNotFound, 0)
 			return
 		}
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
 	_ = sep.WriteXML(w, tp)
 }
-
-func (h *Handler) HEADTariffProfile(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTTariffProfile(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTTariffProfile(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETETariffProfile(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.TariffProfile{})
-}
-
-// RateComponentList resource handlers
-
-func (h *Handler) GETRateComponentList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.RateComponentList{})
-}
-
-func (h *Handler) HEADRateComponentList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTRateComponentList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTRateComponentList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/tp/{id1}/rc/"+fmt.Sprintf("%d", sfdi))
-	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETERateComponentList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// RateComponent resource handlers
-
-func (h *Handler) GETRateComponent(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.RateComponent{})
-}
-
-func (h *Handler) HEADRateComponent(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTRateComponent(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTRateComponent(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETERateComponent(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.RateComponent{})
-}
-
-// ActiveTimeTariffIntervalList resource handlers
-
-func (h *Handler) GETActiveTimeTariffIntervalList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.TimeTariffIntervalList{})
-}
-
-func (h *Handler) HEADActiveTimeTariffIntervalList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTActiveTimeTariffIntervalList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTActiveTimeTariffIntervalList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEActiveTimeTariffIntervalList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// TimeTariffIntervalList resource handlers
-
-func (h *Handler) GETTimeTariffIntervalList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.TimeTariffIntervalList{})
-}
-
-func (h *Handler) HEADTimeTariffIntervalList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTTimeTariffIntervalList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTTimeTariffIntervalList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/tp/{id1}/rc/{id2}/tti/"+fmt.Sprintf("%d", sfdi))
-	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETETimeTariffIntervalList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// TimeTariffInterval resource handlers
-
-func (h *Handler) GETTimeTariffInterval(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.TimeTariffInterval{})
-}
-
-func (h *Handler) HEADTimeTariffInterval(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTTimeTariffInterval(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTTimeTariffInterval(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETETimeTariffInterval(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.TimeTariffInterval{})
-}
-
-// ConsumptionTariffIntervalList resource handlers
 
 func (h *Handler) GETConsumptionTariffIntervalList(w http.ResponseWriter, req *http.Request) {
 	id1, id2, id3 := req.PathValue("id1"), req.PathValue("id2"), req.PathValue("id3")
 	if id1 == "" || id2 == "" || id3 == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
@@ -450,6 +118,9 @@ func (h *Handler) GETConsumptionTariffIntervalList(w http.ResponseWriter, req *h
 	var ctis []*sep.ConsumptionTariffInterval
 	for _, entry := range entries {
 		if cti, ok := entry.Value.(*sep.ConsumptionTariffInterval); ok {
+			if cti.ConsumptionBlock == nil {
+				cti.ConsumptionBlock = new(sep.ConsumptionBlockType)
+			}
 			ctis = append(ctis, cti)
 		}
 	}
@@ -459,126 +130,14 @@ func (h *Handler) GETConsumptionTariffIntervalList(w http.ResponseWriter, req *h
 
 	list := &sep.ConsumptionTariffIntervalList{
 		List: &sep.List{
-			Resource:    &sep.Resource{HrefAttr: fmt.Sprintf("/tp/%s/rc/%s/tti/%s/cti", id1, id2, id3)},
-			AllAttr:     uint32(len(ctis)),
-			ResultsAttr: uint32(len(ctis)),
+			Resource: &sep.Resource{HrefAttr: fmt.Sprintf("/tp/%s/rc/%s/tti/%s/cti", id1, id2, id3)},
 		},
 		ConsumptionTariffInterval: ctis,
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
-}
-
-func (h *Handler) HEADConsumptionTariffIntervalList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTConsumptionTariffIntervalList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	sep.WriteList(w, req, list, &list.ConsumptionTariffInterval)
 }
 
 func (h *Handler) POSTConsumptionTariffIntervalList(w http.ResponseWriter, req *http.Request) {
-	w.WriteHeader(http.StatusForbidden)
-}
-
-func (h *Handler) DELETEConsumptionTariffIntervalList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// ConsumptionTariffInterval resource handlers
-
-func (h *Handler) GETConsumptionTariffInterval(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.ConsumptionTariffInterval{})
-}
-
-func (h *Handler) HEADConsumptionTariffInterval(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTConsumptionTariffInterval(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTConsumptionTariffInterval(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEConsumptionTariffInterval(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id4")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.ConsumptionTariffInterval{})
+	sep.WriteError(w, http.StatusForbidden, 0)
 }

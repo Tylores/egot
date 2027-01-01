@@ -305,11 +305,11 @@ func (c *Client) RegisterEndDevice(ctx context.Context, postRate uint32) (string
 	edev := &sep.EndDevice{
 		ExternalDevice: &sep.ExternalDevice{
 			AbstractDevice: &sep.AbstractDevice{
-				LFDI: c.LFDI,
+				LFDI: sep.HexBinary160(c.LFDI),
 				SFDI: &sfdiVal,
 			},
 			ChangedTime: &now,
-			Enabled:     true,
+			Enabled:     sep.Bool(true),
 			PostRate:    postRate,
 		},
 	}
@@ -441,7 +441,7 @@ func (c *Client) RegisterMUP(ctx context.Context, mupID string, postRate uint32)
 			ServiceCategoryKind: sep.ServiceKind(0),
 			Status:              1,
 		},
-		DeviceLFDI: c.LFDI,
+		DeviceLFDI: sep.HexBinary160(c.LFDI),
 		PostRate:   postRate,
 	}
 

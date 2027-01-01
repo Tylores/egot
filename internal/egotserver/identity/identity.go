@@ -26,22 +26,22 @@ func From(r *http.Request) Device {
 func Authenticate(reg *registry.Registry, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.VerifiedChains[0]) == 0 {
-			w.WriteHeader(http.StatusUnauthorized)
+			sep.WriteError(w, http.StatusUnauthorized, 0)
 			return
 		}
 		leaf := r.TLS.VerifiedChains[0][0]
 		if leaf == nil || len(leaf.Raw) == 0 {
-			w.WriteHeader(http.StatusUnauthorized)
+			sep.WriteError(w, http.StatusUnauthorized, 0)
 			return
 		}
 		lfdi := sep.ComputeLFDI(leaf.Raw)
 		if !reg.IsAuthorized(lfdi) {
-			w.WriteHeader(http.StatusForbidden)
+			sep.WriteError(w, http.StatusForbidden, 0)
 			return
 		}
 		sfdi, err := sep.ToSFDI(lfdi)
 		if err != nil {
-			w.WriteHeader(http.StatusUnauthorized)
+			sep.WriteError(w, http.StatusUnauthorized, 0)
 			return
 		}
 		ctx := context.WithValue(r.Context(), contextKey{}, Device{LFDI: lfdi, SFDI: sfdi})

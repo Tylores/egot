@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -23,19 +25,20 @@ const (
 // MUPReadingRow represents a single flattened IEEE 2030.5 reading stored in the
 // mup_readings table.
 type MUPReadingRow struct {
-	OwnerID        string
-	MUPID          string
-	MMRMID         string
-	ReadingSetMRID string
-	StartTime      int64
-	Duration       uint32
-	Value          int64
-	Uom            uint8
-	FlowDirection  uint8
-	Multiplier     int8
-	LocalID        string
-	Description    string
-	HasReadingType bool
+	OwnerID         string
+	MUPID           string
+	MMRMID          string
+	ReadingSetMRID  string
+	StartTime       int64
+	Duration        uint32
+	Value           int64
+	Uom             uint8
+	FlowDirection   uint8
+	Multiplier      int8
+	LocalID         string
+	Description     string
+	HasReadingType  bool
+	ReadingTypeJSON string
 }
 
 type mupOperation int
@@ -187,16 +190,16 @@ func (s *Store) mupWriterLoop() {
 
 const upsertReading = `INSERT INTO mup_readings
 	(owner_id, mup_id, mmr_mrid, reading_set_mrid, start_time, duration, value,
-	 uom, flow_direction, multiplier, local_id, description, has_reading_type)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	 uom, flow_direction, multiplier, local_id, description, has_reading_type, reading_type)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(owner_id, mup_id, mmr_mrid, start_time, duration, uom, flow_direction)
 	DO UPDATE SET value = excluded.value, reading_set_mrid = excluded.reading_set_mrid,
 		multiplier = excluded.multiplier, local_id = excluded.local_id,
-		description = excluded.description, has_reading_type = excluded.has_reading_type`
+		description = excluded.description, has_reading_type = excluded.has_reading_type, reading_type = excluded.reading_type`
 
 func (r MUPReadingRow) args() []any {
 	return []any{r.OwnerID, r.MUPID, r.MMRMID, r.ReadingSetMRID, r.StartTime, r.Duration, r.Value,
-		r.Uom, r.FlowDirection, r.Multiplier, r.LocalID, r.Description, r.HasReadingType}
+		r.Uom, r.FlowDirection, r.Multiplier, r.LocalID, r.Description, r.HasReadingType, r.ReadingTypeJSON}
 }
 
 func (s *Store) insertMUPBatch(rows []MUPReadingRow) error {
@@ -277,7 +280,7 @@ func (s *Store) GetMUPReadings(ownerID, mupID string) ([]MUPReadingRow, error) {
 		return nil, err
 	}
 	rows, err := s.readDB.Query(`SELECT owner_id, mup_id, mmr_mrid, reading_set_mrid,
-		start_time, duration, value, uom, flow_direction, multiplier, local_id, description, has_reading_type
+		start_time, duration, value, uom, flow_direction, multiplier, local_id, description, has_reading_type, reading_type
 		FROM mup_readings
 		WHERE owner_id = ? AND mup_id = ?
 		ORDER BY start_time ASC, id ASC`, ownerID, mupID)
@@ -297,7 +300,7 @@ func (s *Store) GetMUPReadingsByOwner(ownerID string) (map[string][]MUPReadingRo
 		return nil, err
 	}
 	rows, err := s.readDB.Query(`SELECT owner_id, mup_id, mmr_mrid, reading_set_mrid,
-		start_time, duration, value, uom, flow_direction, multiplier, local_id, description, has_reading_type
+		start_time, duration, value, uom, flow_direction, multiplier, local_id, description, has_reading_type, reading_type
 		FROM mup_readings
 		WHERE owner_id = ?
 		ORDER BY mup_id ASC, start_time ASC, id ASC`, ownerID)
@@ -327,7 +330,7 @@ func (s *Store) GetAllMUPReadingsByOwner() (map[string]map[string][]MUPReadingRo
 		return nil, err
 	}
 	rows, err := s.readDB.Query(`SELECT owner_id, mup_id, mmr_mrid, reading_set_mrid,
-		start_time, duration, value, uom, flow_direction, multiplier, local_id, description, has_reading_type
+		start_time, duration, value, uom, flow_direction, multiplier, local_id, description, has_reading_type, reading_type
 		FROM mup_readings
 		ORDER BY owner_id ASC, mup_id ASC, start_time ASC, id ASC`)
 	if err != nil {
@@ -382,7 +385,7 @@ func scanMUPReadingRows(rows *sql.Rows) ([]MUPReadingRow, error) {
 			&r.Multiplier,
 			&r.LocalID,
 			&r.Description,
-			&hasRT,
+			&hasRT, &r.ReadingTypeJSON,
 		); err != nil {
 			return nil, err
 		}
@@ -411,7 +414,10 @@ func ExtractMUPReadingRows(ownerID, mupID string, incoming []*sep.MirrorMeterRea
 		var flowDir uint8
 		var mult int8
 		hasRT := false
+		var metadata string
 		if mmr.ReadingType != nil {
+			data, _ := json.Marshal(mmr.ReadingType)
+			metadata = string(data)
 			hasRT = true
 			if mmr.ReadingType.Uom != nil {
 				uom = uint8(*mmr.ReadingType.Uom)
@@ -440,19 +446,20 @@ func ExtractMUPReadingRows(ownerID, mupID string, incoming []*sep.MirrorMeterRea
 				duration = mmr.Reading.TimePeriod.Duration
 			}
 			out = append(out, MUPReadingRow{
-				OwnerID:        ownerID,
-				MUPID:          mupID,
-				MMRMID:         mmrMRID,
-				ReadingSetMRID: "",
-				StartTime:      startTime,
-				Duration:       duration,
-				Value:          mmr.Reading.Value,
-				Uom:            uom,
-				FlowDirection:  flowDir,
-				Multiplier:     mult,
-				LocalID:        mmr.Reading.LocalID,
-				Description:    desc,
-				HasReadingType: hasRT,
+				OwnerID:         ownerID,
+				MUPID:           mupID,
+				MMRMID:          mmrMRID,
+				ReadingSetMRID:  "",
+				StartTime:       startTime,
+				Duration:        duration,
+				Value:           mmr.Reading.Value,
+				Uom:             uom,
+				FlowDirection:   flowDir,
+				Multiplier:      mult,
+				LocalID:         string(mmr.Reading.LocalID),
+				Description:     desc,
+				HasReadingType:  hasRT,
+				ReadingTypeJSON: metadata,
 			})
 		}
 
@@ -497,19 +504,20 @@ func ExtractMUPReadingRows(ownerID, mupID string, incoming []*sep.MirrorMeterRea
 					}
 				}
 				out = append(out, MUPReadingRow{
-					OwnerID:        ownerID,
-					MUPID:          mupID,
-					MMRMID:         mmrMRID,
-					ReadingSetMRID: rsMRID,
-					StartTime:      startTime,
-					Duration:       duration,
-					Value:          r.Value,
-					Uom:            uom,
-					FlowDirection:  flowDir,
-					Multiplier:     mult,
-					LocalID:        r.LocalID,
-					Description:    desc,
-					HasReadingType: hasRT,
+					OwnerID:         ownerID,
+					MUPID:           mupID,
+					MMRMID:          mmrMRID,
+					ReadingSetMRID:  rsMRID,
+					StartTime:       startTime,
+					Duration:        duration,
+					Value:           r.Value,
+					Uom:             uom,
+					FlowDirection:   flowDir,
+					Multiplier:      mult,
+					LocalID:         string(r.LocalID),
+					Description:     desc,
+					HasReadingType:  hasRT,
+					ReadingTypeJSON: metadata,
 				})
 			}
 		}
@@ -523,6 +531,7 @@ type mmrChannelKey struct {
 	flowDirection  uint8
 	multiplier     int8
 	hasReadingType bool
+	metadata       string
 }
 
 // ReconstructMirrorMeterReadings rebuilds strict IEEE 2030.5-2023 compliant
@@ -549,6 +558,7 @@ func ReconstructMirrorMeterReadings(rows []MUPReadingRow) []*sep.MirrorMeterRead
 			flowDirection:  r.FlowDirection,
 			multiplier:     r.Multiplier,
 			hasReadingType: r.HasReadingType,
+			metadata:       r.ReadingTypeJSON,
 		}
 		idx, ok := channelIdx[k]
 		if !ok {
@@ -576,15 +586,16 @@ func ReconstructMirrorMeterReadings(rows []MUPReadingRow) []*sep.MirrorMeterRead
 
 		if ch.key.hasReadingType || ch.key.uom != 0 || ch.key.flowDirection != 0 || ch.key.multiplier != 0 {
 			rt := &sep.ReadingType{}
-			if ch.key.flowDirection != 0 {
+			if ch.key.metadata != "" {
+				if err := json.Unmarshal([]byte(ch.key.metadata), rt); err != nil {
+					slog.Error("decode reading type", "error", err)
+				}
+			} else {
+				// Legacy rows have no presence bits for individual numeric fields.
 				fd := sep.FlowDirectionType(ch.key.flowDirection)
-				rt.FlowDirection = &fd
-			}
-			mult := sep.PowerOfTenMultiplierType(ch.key.multiplier)
-			rt.PowerOfTenMultiplier = &mult
-			if ch.key.uom != 0 {
+				mult := sep.PowerOfTenMultiplierType(ch.key.multiplier)
 				u := sep.UomType(ch.key.uom)
-				rt.Uom = &u
+				rt.FlowDirection, rt.PowerOfTenMultiplier, rt.Uom = &fd, &mult, &u
 			}
 			mmr.ReadingType = rt
 		}
@@ -661,6 +672,6 @@ func buildSEPReading(r MUPReadingRow) *sep.Reading {
 			},
 			Value: r.Value,
 		},
-		LocalID: r.LocalID,
+		LocalID: sep.HexBinary16(r.LocalID),
 	}
 }

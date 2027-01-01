@@ -110,10 +110,7 @@ func (s *GreedyScheduler) scheduleHourly(gridReq GridServiceRequest) ([]Schedule
 	usedMRIDs := make(map[string]bool)
 
 	for _, derReq := range requests {
-		if derReq == nil {
-			continue
-		}
-		if derReq.MRID == nil || derReq.MRID.HexBinary128 == nil {
+		if derReq == nil || derReq.IdentifiedObject == nil || derReq.MRID == nil || derReq.MRID.HexBinary128 == nil {
 			continue
 		}
 		mrid := string(*derReq.MRID.HexBinary128)
@@ -157,7 +154,7 @@ func (s *GreedyScheduler) scheduleHourly(gridReq GridServiceRequest) ([]Schedule
 				RandomizableEvent: &sep.RandomizableEvent{
 					Event: &sep.Event{
 						RespondableSubscribableIdentifiedObject: &sep.RespondableSubscribableIdentifiedObject{
-							MRID: &sep.MRIDType{HexBinary128: derReq.MRID.HexBinary128},
+							MRID: sep.NewMRID(mrid),
 						},
 						EventStatus: &sep.EventStatus{
 							CurrentStatus: 0, // Scheduled
@@ -215,10 +212,7 @@ func (s *GreedyScheduler) ScheduleWithWindow(gridReq GridServiceRequest, window 
 	usedMRIDs := make(map[string]bool)
 
 	for _, derReq := range requests {
-		if derReq == nil {
-			continue
-		}
-		if derReq.MRID == nil || derReq.MRID.HexBinary128 == nil {
+		if derReq == nil || derReq.IdentifiedObject == nil || derReq.MRID == nil || derReq.MRID.HexBinary128 == nil {
 			continue
 		}
 		mrid := string(*derReq.MRID.HexBinary128)
@@ -265,7 +259,7 @@ func (s *GreedyScheduler) ScheduleWithWindow(gridReq GridServiceRequest, window 
 					RandomizableEvent: &sep.RandomizableEvent{
 						Event: &sep.Event{
 							RespondableSubscribableIdentifiedObject: &sep.RespondableSubscribableIdentifiedObject{
-								MRID: &sep.MRIDType{HexBinary128: derReq.MRID.HexBinary128},
+								MRID: sep.NewMRID(mrid),
 							},
 							EventStatus: &sep.EventStatus{
 								CurrentStatus: 0, // Scheduled

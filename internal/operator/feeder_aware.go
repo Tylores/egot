@@ -2,8 +2,10 @@ package operator
 
 import (
 	"fmt"
+	"log/slog"
 	"math"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"github.com/Tylores/egot/sep"
@@ -76,7 +78,7 @@ func (d *FeederAwareDispatcher) Schedule(gridReq GridServiceRequest) ([]Schedule
 	usedMRIDs := make(map[string]bool)
 
 	for _, derReq := range requests {
-		if derReq == nil || derReq.MRID == nil || derReq.MRID.HexBinary128 == nil {
+		if derReq == nil || derReq.IdentifiedObject == nil || derReq.MRID == nil || derReq.MRID.HexBinary128 == nil {
 			continue
 		}
 		mrid := string(*derReq.MRID.HexBinary128)
@@ -143,7 +145,7 @@ func (d *FeederAwareDispatcher) Schedule(gridReq GridServiceRequest) ([]Schedule
 					RandomizableEvent: &sep.RandomizableEvent{
 						Event: &sep.Event{
 							RespondableSubscribableIdentifiedObject: &sep.RespondableSubscribableIdentifiedObject{
-								MRID: &sep.MRIDType{HexBinary128: derReq.MRID.HexBinary128},
+								MRID: sep.NewMRID(mrid),
 							},
 							EventStatus: &sep.EventStatus{
 								CurrentStatus: 0,
@@ -163,7 +165,7 @@ func (d *FeederAwareDispatcher) Schedule(gridReq GridServiceRequest) ([]Schedule
 			})
 			usedMRIDs[mrid] = true
 		} else if causesOverload {
-			fmt.Printf("FeederAwareDispatcher: Overload avoidance triggered for DER %s at node %s\n", mrid, nodeID)
+			logCapacityLimit(nodeID, "dispatch")
 		}
 	}
 
@@ -209,7 +211,7 @@ func (d *FeederAwareDispatcher) ScheduleDR(gridReq GridServiceRequest) ([]Schedu
 
 	// Sort available devices by SheddablePower (largest first)
 	sort.Slice(availList, func(i, j int) bool {
-		return availList[i].lsa.SheddablePower.Value > availList[j].lsa.SheddablePower.Value
+		return activePowerKW(availList[i].lsa.SheddablePower) > activePowerKW(availList[j].lsa.SheddablePower)
 	})
 
 	var scheduled []ScheduledDREvent
@@ -235,23 +237,19 @@ func (d *FeederAwareDispatcher) ScheduleDR(gridReq GridServiceRequest) ([]Schedu
 		if nodeID != "" {
 			if limit, ok := nodeShedLimits[nodeID]; ok {
 				if nodeShedding[nodeID]+deviceShedKW > limit+powerBalanceEpsilon {
-					fmt.Printf("FeederAwareDispatcher: Load shed limit reached for node %s\n", nodeID)
+					logCapacityLimit(nodeID, "load shed")
 					continue
 				}
 			}
 		}
 
-		prefix := dev.lfdi
-		if len(prefix) > 8 {
-			prefix = prefix[:8]
-		}
-		mrid := sep.NormalizeMRID("dr-event-" + prefix)
+		mrid := sep.NewID()
 		devCat := sep.DeviceCategoryType("00000008")
 		edc := &sep.EndDeviceControl{
 			RandomizableEvent: &sep.RandomizableEvent{
 				Event: &sep.Event{
 					RespondableSubscribableIdentifiedObject: &sep.RespondableSubscribableIdentifiedObject{
-						MRID: &sep.MRIDType{HexBinary128: &mrid},
+						MRID: sep.NewMRID(mrid),
 					},
 					CreationTime: &nowUnix,
 					EventStatus: &sep.EventStatus{
@@ -283,4 +281,14 @@ func (d *FeederAwareDispatcher) ScheduleDR(gridReq GridServiceRequest) ([]Schedu
 	}
 
 	return scheduled, nil
+}
+
+var lastLimitLog atomic.Int64
+
+func logCapacityLimit(nodeID, operation string) {
+	now := time.Now().Unix()
+	prev := lastLimitLog.Load()
+	if now > prev && lastLimitLog.CompareAndSwap(prev, now) {
+		slog.Debug("feeder capacity limit reached", "node", nodeID, "operation", operation)
+	}
 }

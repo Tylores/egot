@@ -1,7 +1,6 @@
 package routes
 
 import (
-	"fmt"
 	"os"
 	"strings"
 )
@@ -27,32 +26,32 @@ var activePaths = map[string]struct{}{
 	"/tm":   {},
 
 	// EDevice
-	"/edev":                                               {},
-	"/edev/{id1}":                                         {},
-	"/edev/{id1}/adev":                                    {},
-	"/edev/{id1}/adev/{id2}":                              {},
-	"/edev/{id1}/aggp":                                    {},
-	"/edev/{id1}/cfg":                                     {},
-	"/edev/{id1}/cfg/prcfg":                               {},
-	"/edev/{id1}/cfg/prcfg/{id2}":                         {},
-	"/edev/{id1}/di":                                      {},
-	"/edev/{id1}/di/loc":                                  {},
-	"/edev/{id1}/di/loc/{id2}":                            {},
-	"/edev/{id1}/dstat":                                   {},
-	"/edev/{id1}/fs":                                      {},
-	"/edev/{id1}/fsa":                                     {},
-	"/edev/{id1}/fsa/{id2}":                               {},
-	"/edev/{id1}/lel":                                     {},
-	"/edev/{id1}/lel/{id2}":                               {},
-	"/edev/{id1}/lsl":                                     {},
-	"/edev/{id1}/lsl/{id2}":                               {},
-	"/edev/{id1}/ns":                                      {},
-	"/edev/{id1}/ns/{id2}":                                {},
-	"/edev/{id1}/ns/{id2}/addr":                           {},
-	"/edev/{id1}/ns/{id2}/addr/{id3}":                     {},
-	"/edev/{id1}/ns/{id2}/addr/{id3}/rpl":                 {},
-	"/edev/{id1}/ns/{id2}/addr/{id3}/rpl/{id4}":           {},
-	"/edev/{id1}/ns/{id2}/addr/{id3}/rpl/{id4}/srt":       {},
+	"/edev":                                         {},
+	"/edev/{id1}":                                   {},
+	"/edev/{id1}/adev":                              {},
+	"/edev/{id1}/adev/{id2}":                        {},
+	"/edev/{id1}/aggp":                              {},
+	"/edev/{id1}/cfg":                               {},
+	"/edev/{id1}/cfg/prcfg":                         {},
+	"/edev/{id1}/cfg/prcfg/{id2}":                   {},
+	"/edev/{id1}/di":                                {},
+	"/edev/{id1}/di/loc":                            {},
+	"/edev/{id1}/di/loc/{id2}":                      {},
+	"/edev/{id1}/dstat":                             {},
+	"/edev/{id1}/fs":                                {},
+	"/edev/{id1}/fsa":                               {},
+	"/edev/{id1}/fsa/{id2}":                         {},
+	"/edev/{id1}/lel":                               {},
+	"/edev/{id1}/lel/{id2}":                         {},
+	"/edev/{id1}/lsl":                               {},
+	"/edev/{id1}/lsl/{id2}":                         {},
+	"/edev/{id1}/ns":                                {},
+	"/edev/{id1}/ns/{id2}":                          {},
+	"/edev/{id1}/ns/{id2}/addr":                     {},
+	"/edev/{id1}/ns/{id2}/addr/{id3}":               {},
+	"/edev/{id1}/ns/{id2}/addr/{id3}/rpl":           {},
+	"/edev/{id1}/ns/{id2}/addr/{id3}/rpl/{id4}":     {},
+	"/edev/{id1}/ns/{id2}/addr/{id3}/rpl/{id4}/srt": {},
 	"/edev/{id1}/ns/{id2}/addr/{id3}/rpl/{id4}/srt/{id5}": {},
 	"/edev/{id1}/ns/{id2}/ll":                             {},
 	"/edev/{id1}/ns/{id2}/ll/{id3}":                       {},
@@ -169,7 +168,10 @@ func LinkFor(path string) string {
 // using a custom host:port address.
 func LinkForAddr(addr, path string) string {
 	if _, ok := activePaths[path]; !ok {
-		panic(fmt.Sprintf("routes: no service mapping for path %q", path))
+		return ""
+	}
+	if strings.HasPrefix(addr, ":") {
+		addr = "localhost" + addr
 	}
 	return "https://" + addr + path
 }

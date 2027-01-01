@@ -2,10 +2,8 @@ package handler
 
 import (
 	"encoding/gob"
-	"encoding/xml"
 	"fmt"
 	"net/http"
-	"strconv"
 
 	"github.com/Tylores/egot/internal/egotserver/identity"
 	"github.com/Tylores/egot/internal/store"
@@ -24,8 +22,6 @@ func NewHandler(repo *store.Store) *Handler {
 	return &Handler{repo: repo}
 }
 
-// NotificationList resource handlers
-
 func (h *Handler) GETNotificationList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 
@@ -39,86 +35,55 @@ func (h *Handler) GETNotificationList(w http.ResponseWriter, req *http.Request) 
 
 	list := &sep.NotificationList{
 		List: &sep.List{
-			Resource:    &sep.Resource{HrefAttr: "/ntfy"},
-			AllAttr:     uint32(len(notifications)),
-			ResultsAttr: uint32(len(notifications)),
+			Resource: &sep.Resource{HrefAttr: "/ntfy"},
 		},
 		Notification: notifications,
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
-}
-
-func (h *Handler) HEADNotificationList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTNotificationList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	sep.WriteList(w, req, list, &list.Notification)
 }
 
 func (h *Handler) POSTNotificationList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 
 	var ntfy sep.Notification
-	_ = xml.NewDecoder(req.Body).Decode(&ntfy)
+	if err := sep.DecodeXML(req.Body, &ntfy); err != nil || ntfy.SubscriptionBase == nil || ntfy.SubscribedResource == "" || ntfy.SubscriptionURI == "" {
+		sep.WriteError(w, http.StatusBadRequest, 0)
+		return
+	}
 	owner := fmt.Sprintf("%d", sfdi)
-	existing := h.repo.GetByOwnerAndPrefix(owner, "ntfy:")
-	id := strconv.Itoa(len(existing) + 1)
+	id := sep.NewID()
 
 	if err := h.repo.SetWithOwner(fmt.Sprintf("ntfy:%d:%s", sfdi, id), &ntfy, owner); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
 	w.Header().Set("Location", "/ntfy/"+id)
 	w.WriteHeader(http.StatusCreated)
 }
 
-func (h *Handler) DELETENotificationList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// Notification resource handlers
-
 func (h *Handler) GETNotification(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	key := fmt.Sprintf("ntfy:%d:%s", identity.From(req).SFDI, req.PathValue("id1"))
+	val, ok := h.repo.Get(key)
+	if !ok {
+		sep.WriteError(w, http.StatusNotFound, 0)
 		return
 	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.Notification{})
-}
-
-func (h *Handler) HEADNotification(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	item, ok := val.(*sep.Notification)
+	if !ok {
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTNotification(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTNotification(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	_ = sep.WriteXML(w, item)
 }
 
 func (h *Handler) DELETENotification(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	key := fmt.Sprintf("ntfy:%d:%s", identity.From(req).SFDI, req.PathValue("id1"))
+	if !h.repo.HasKey(key) {
+		sep.WriteError(w, http.StatusNotFound, 0)
+		return
+	}
+	h.repo.Delete(key)
+	w.WriteHeader(http.StatusNoContent)
 }

@@ -10,16 +10,19 @@ import (
 	"context"
 	"database/sql"
 	"encoding/gob"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/Tylores/egot/sep"
 	_ "modernc.org/sqlite"
 )
 
@@ -149,6 +152,18 @@ func initSchema(db *sql.DB) error {
 		AND name='mup_readings' AND instr(upper(sql),'AUTOINCREMENT')>0)`).Scan(&legacy); err != nil {
 		return err
 	}
+	// Add metadata before rebuilding legacy AUTOINCREMENT tables so the
+	// column order matches both pre-migration layouts.
+	var needsMetadata bool
+	if err := tx.QueryRow(`SELECT count(*) > 0 AND sum(name='reading_type') = 0
+ FROM pragma_table_info('mup_readings')`).Scan(&needsMetadata); err != nil {
+		return err
+	}
+	if needsMetadata {
+		if _, err := tx.Exec("ALTER TABLE mup_readings ADD COLUMN reading_type TEXT NOT NULL DEFAULT ''"); err != nil {
+			return err
+		}
+	}
 	if legacy {
 		if _, err := tx.Exec(`ALTER TABLE mup_readings RENAME TO mup_readings_legacy;
 			DROP INDEX IF EXISTS idx_mup_readings_owner;
@@ -177,7 +192,8 @@ func initSchema(db *sql.DB) error {
 		multiplier INTEGER NOT NULL DEFAULT 0,
 		local_id TEXT NOT NULL DEFAULT '',
 		description TEXT NOT NULL DEFAULT '',
-		has_reading_type INTEGER NOT NULL DEFAULT 0
+		has_reading_type INTEGER NOT NULL DEFAULT 0,
+ reading_type TEXT NOT NULL DEFAULT ''
 	);
 	DROP INDEX IF EXISTS idx_mup_readings_mup_start;
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_mup_readings_unique ON mup_readings
@@ -277,6 +293,30 @@ func (s *Store) HasKey(key string) bool {
 	return err == nil
 }
 
+// Gob flattens pointers and omits zero fields. Preserve the distinction
+// between absent SEP fields and explicit false/zero values with a JSON
+// payload. The empty, gob-registered prototype carries the concrete type.
+// Existing gob records and other store users continue to decode as before.
+type sepRecord struct {
+	Prototype any
+	Data      []byte
+}
+
+func init() { gob.Register(sepRecord{}) }
+
+func decodeValue(data []byte, dest *any) error {
+	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(dest); err != nil {
+		return err
+	}
+	if record, ok := (*dest).(sepRecord); ok {
+		if err := json.Unmarshal(record.Data, record.Prototype); err != nil {
+			return err
+		}
+		*dest = record.Prototype
+	}
+	return nil
+}
+
 // Get returns the value for key and whether it was found.
 func (s *Store) Get(key string) (any, bool) {
 	if s.readDB == nil {
@@ -294,7 +334,7 @@ func (s *Store) Get(key string) (any, bool) {
 	}
 
 	var val any
-	if err := gob.NewDecoder(bytes.NewReader(buf)).Decode(&val); err != nil {
+	if err := decodeValue(buf, &val); err != nil {
 		log.Printf("store: decode %q: %v", key, err)
 		return nil, false
 	}
@@ -313,6 +353,13 @@ func (s *Store) SetWithOwner(key string, val any, ownerID string) error {
 		return fmt.Errorf("store: database not loaded")
 	}
 
+	if t := reflect.TypeOf(val); t != nil && t.Kind() == reflect.Pointer && t.Elem().PkgPath() == reflect.TypeFor[sep.Resource]().PkgPath() {
+		data, err := json.Marshal(val)
+		if err != nil {
+			return fmt.Errorf("store: encode SEP: %w", err)
+		}
+		val = sepRecord{Prototype: reflect.New(t.Elem()).Interface(), Data: data}
+	}
 	var buf bytes.Buffer
 	if err := gob.NewEncoder(&buf).Encode(&val); err != nil {
 		return fmt.Errorf("store: gob encode: %w", err)
@@ -341,7 +388,7 @@ func (s *Store) entries(query string, args ...any) ([]Entry, error) {
 		if err := rows.Scan(&entry.Key, &entry.OwnerID, &data); err != nil {
 			return nil, err
 		}
-		if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&entry.Value); err != nil {
+		if err := decodeValue(data, &entry.Value); err != nil {
 			return nil, fmt.Errorf("store: decode %q: %w", entry.Key, err)
 		}
 		entries = append(entries, entry)

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 
 	"github.com/Tylores/egot/internal/egotserver/identity"
@@ -58,20 +57,18 @@ func attachReadings(header *sep.MirrorUsagePoint, rows []store.MUPReadingRow) *s
 	return &clone
 }
 
-// MirrorUsagePointList resource handlers
-
 func (h *Handler) GETMirrorUsagePointList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 
 	owner := h.ownerID(sfdi)
 	entries, err := h.repo.GetByOwnerAndPrefixWithError(owner, "mup:")
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 	rowsByMUP, err := h.repo.GetMUPReadingsByOwner(owner)
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 
@@ -88,26 +85,12 @@ func (h *Handler) GETMirrorUsagePointList(w http.ResponseWriter, req *http.Reque
 			SubscribableResource: &sep.SubscribableResource{
 				Resource: &sep.Resource{HrefAttr: "/mup"},
 			},
-			AllAttr:     uint32(len(mups)),
-			ResultsAttr: uint32(len(mups)),
 		},
 		PollRateAttr:     sep.PollRate,
 		MirrorUsagePoint: mups,
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
-}
-
-func (h *Handler) HEADMirrorUsagePointList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTMirrorUsagePointList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	sep.WriteList(w, req, list, &list.MirrorUsagePoint)
 }
 
 func (h *Handler) POSTMirrorUsagePointList(w http.ResponseWriter, req *http.Request) {
@@ -115,18 +98,10 @@ func (h *Handler) POSTMirrorUsagePointList(w http.ResponseWriter, req *http.Requ
 	lfdi, sfdi := device.LFDI, device.SFDI
 
 	var mup sep.MirrorUsagePoint
-	body, err := io.ReadAll(req.Body)
-	if err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &mup); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-	if len(bytes.TrimSpace(body)) > 0 {
-		if err := xml.Unmarshal(body, &mup); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-	}
-
 	owner := h.ownerID(sfdi)
 	id := ""
 	if mup.UsagePointBase != nil && mup.UsagePointBase.IdentifiedObject != nil &&
@@ -134,19 +109,14 @@ func (h *Handler) POSTMirrorUsagePointList(w http.ResponseWriter, req *http.Requ
 		*mup.UsagePointBase.IdentifiedObject.MRID.HexBinary128 != "" {
 		id = *mup.UsagePointBase.IdentifiedObject.MRID.HexBinary128
 	} else {
-		existing, err := h.repo.GetByOwnerAndPrefixWithError(owner, "mup:")
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-		id = strconv.Itoa(len(existing) + 1)
+		id = sep.NewID()
 	}
 
-	if mup.DeviceLFDI != "" && !strings.EqualFold(mup.DeviceLFDI, lfdi) {
-		w.WriteHeader(http.StatusForbidden)
+	if mup.DeviceLFDI != "" && !strings.EqualFold(string(mup.DeviceLFDI), lfdi) {
+		sep.WriteError(w, http.StatusForbidden, 0)
 		return
 	}
-	mup.DeviceLFDI = lfdi
+	mup.DeviceLFDI = sep.HexBinary160(lfdi)
 	if mup.UsagePointBase == nil {
 		mup.UsagePointBase = &sep.UsagePointBase{}
 	}
@@ -171,73 +141,47 @@ func (h *Handler) POSTMirrorUsagePointList(w http.ResponseWriter, req *http.Requ
 
 	key := h.buildStoreKey(sfdi, id)
 	if err := h.repo.SetWithOwner(key, &mup, owner); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 	if len(inlineReadings) > 0 {
 		rows := store.ExtractMUPReadingRows(owner, id, inlineReadings)
 		if err := h.repo.AppendMUPReadings(req.Context(), rows); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
+			sep.WriteError(w, http.StatusInternalServerError, 0)
 			return
 		}
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
 	w.Header().Set("Location", "/mup/"+id)
 	w.WriteHeader(http.StatusCreated)
 }
-
-func (h *Handler) DELETEMirrorUsagePointList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// MirrorUsagePoint resource handlers
 
 func (h *Handler) GETMirrorUsagePoint(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 	id := req.PathValue("id1")
 	if id == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
 	val, ok := h.repo.Get(h.buildStoreKey(sfdi, id))
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
+		sep.WriteError(w, http.StatusNotFound, 0)
 		return
 	}
 	mup, ok := val.(*sep.MirrorUsagePoint)
 	if !ok {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 
 	rows, err := h.repo.GetMUPReadings(h.ownerID(sfdi), id)
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
 	_ = sep.WriteXML(w, attachReadings(mup, rows))
-}
-
-func (h *Handler) HEADMirrorUsagePoint(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	id := req.PathValue("id1")
-	if id == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if !h.repo.HasKey(h.buildStoreKey(sfdi, id)) {
-		w.WriteHeader(http.StatusNotFound)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
 }
 
 func (h *Handler) PUTMirrorUsagePoint(w http.ResponseWriter, req *http.Request) {
@@ -245,20 +189,20 @@ func (h *Handler) PUTMirrorUsagePoint(w http.ResponseWriter, req *http.Request) 
 	lfdi, sfdi := device.LFDI, device.SFDI
 	id := req.PathValue("id1")
 	if id == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
 	var mup sep.MirrorUsagePoint
-	if err := xml.NewDecoder(req.Body).Decode(&mup); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &mup); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-	if mup.DeviceLFDI != "" && !strings.EqualFold(mup.DeviceLFDI, lfdi) {
-		w.WriteHeader(http.StatusForbidden)
+	if mup.DeviceLFDI != "" && !strings.EqualFold(string(mup.DeviceLFDI), lfdi) {
+		sep.WriteError(w, http.StatusForbidden, 0)
 		return
 	}
-	mup.DeviceLFDI = lfdi
+	mup.DeviceLFDI = sep.HexBinary160(lfdi)
 	if mup.UsagePointBase == nil {
 		mup.UsagePointBase = &sep.UsagePointBase{}
 	}
@@ -269,6 +213,7 @@ func (h *Handler) PUTMirrorUsagePoint(w http.ResponseWriter, req *http.Request) 
 		mup.UsagePointBase.IdentifiedObject.Resource = &sep.Resource{}
 	}
 	mup.UsagePointBase.IdentifiedObject.Resource.HrefAttr = "/mup/" + id
+	mup.MRID = sep.NewMRID(id)
 	if mup.UsagePointBase.RoleFlags == nil || *mup.UsagePointBase.RoleFlags == "" {
 		rf := sep.RoleFlagsType("00")
 		mup.UsagePointBase.RoleFlags = &rf
@@ -279,19 +224,18 @@ func (h *Handler) PUTMirrorUsagePoint(w http.ResponseWriter, req *http.Request) 
 	mup.MirrorMeterReading = nil
 
 	if err := h.repo.SetWithOwner(h.buildStoreKey(sfdi, id), &mup, owner); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 	if len(inlineReadings) > 0 {
 		rows := store.ExtractMUPReadingRows(owner, id, inlineReadings)
 		if err := h.repo.AppendMUPReadings(req.Context(), rows); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
+			sep.WriteError(w, http.StatusInternalServerError, 0)
 			return
 		}
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // POSTMirrorUsagePoint appends MirrorMeterReading(s) to the MirrorUsagePoint at /mup/{id1}
@@ -306,24 +250,24 @@ func (h *Handler) GETMirrorMeterReadingList(w http.ResponseWriter, req *http.Req
 	sfdi := identity.From(req).SFDI
 	id := req.PathValue("id1")
 	if id == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
 	val, ok := h.repo.Get(h.buildStoreKey(sfdi, id))
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
+		sep.WriteError(w, http.StatusNotFound, 0)
 		return
 	}
 	mup, ok := val.(*sep.MirrorUsagePoint)
 	if !ok {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 
 	rows, err := h.repo.GetMUPReadings(h.ownerID(sfdi), id)
 	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 	mmrs := store.ReconstructMirrorMeterReadings(rows)
@@ -333,16 +277,12 @@ func (h *Handler) GETMirrorMeterReadingList(w http.ResponseWriter, req *http.Req
 
 	list := &sep.MirrorMeterReadingList{
 		List: &sep.List{
-			Resource:    &sep.Resource{HrefAttr: "/mup/" + id + "/mr"},
-			AllAttr:     uint32(len(mmrs)),
-			ResultsAttr: uint32(len(mmrs)),
+			Resource: &sep.Resource{HrefAttr: "/mup/" + id + "/mr"},
 		},
 		MirrorMeterReading: mmrs,
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
+	sep.WriteList(w, req, list, &list.MirrorMeterReading)
 }
 
 // POSTMirrorMeterReadingList appends MirrorMeterReading(s) posted to /mup/{id1}/mr.
@@ -355,13 +295,13 @@ func (h *Handler) appendMeterReadings(w http.ResponseWriter, req *http.Request) 
 	lfdi, sfdi := device.LFDI, device.SFDI
 	id := req.PathValue("id1")
 	if id == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
 	body, err := io.ReadAll(req.Body)
 	if err != nil || len(bytes.TrimSpace(body)) == 0 {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
@@ -372,7 +312,7 @@ func (h *Handler) appendMeterReadings(w http.ResponseWriter, req *http.Request) 
 	for {
 		tok, tokErr := dec.Token()
 		if tokErr != nil {
-			w.WriteHeader(http.StatusBadRequest)
+			sep.WriteError(w, http.StatusBadRequest, 0)
 			return
 		}
 		if se, ok := tok.(xml.StartElement); ok {
@@ -386,32 +326,32 @@ func (h *Handler) appendMeterReadings(w http.ResponseWriter, req *http.Request) 
 	switch rootName {
 	case "MirrorMeterReading":
 		var mmr sep.MirrorMeterReading
-		if err := xml.Unmarshal(body, &mmr); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
+		if err := sep.DecodeXML(bytes.NewReader(body), &mmr); err != nil {
+			sep.WriteError(w, http.StatusBadRequest, 0)
 			return
 		}
 		incoming = append(incoming, &mmr)
 	case "MirrorMeterReadingList":
 		var list sep.MirrorMeterReadingList
-		if err := xml.Unmarshal(body, &list); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
+		if err := sep.DecodeXML(bytes.NewReader(body), &list); err != nil {
+			sep.WriteError(w, http.StatusBadRequest, 0)
 			return
 		}
 		incoming = append(incoming, list.MirrorMeterReading...)
 	case "MirrorUsagePoint":
 		var mupPayload sep.MirrorUsagePoint
-		if err := xml.Unmarshal(body, &mupPayload); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
+		if err := sep.DecodeXML(bytes.NewReader(body), &mupPayload); err != nil {
+			sep.WriteError(w, http.StatusBadRequest, 0)
 			return
 		}
-		if mupPayload.DeviceLFDI != "" && !strings.EqualFold(mupPayload.DeviceLFDI, lfdi) {
-			w.WriteHeader(http.StatusForbidden)
+		if mupPayload.DeviceLFDI != "" && !strings.EqualFold(string(mupPayload.DeviceLFDI), lfdi) {
+			sep.WriteError(w, http.StatusForbidden, 0)
 			return
 		}
 		incoming = append(incoming, mupPayload.MirrorMeterReading...)
 		postRate = mupPayload.PostRate
 	default:
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
@@ -430,22 +370,21 @@ func (h *Handler) appendMeterReadings(w http.ResponseWriter, req *http.Request) 
 				RoleFlags:           &rf,
 				ServiceCategoryKind: sep.ServiceKind(0),
 			},
-			DeviceLFDI: lfdi,
+			DeviceLFDI: sep.HexBinary160(lfdi),
 			PostRate:   postRate,
 		}
 		if err := h.repo.SetWithOwner(key, header, owner); err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
+			sep.WriteError(w, http.StatusInternalServerError, 0)
 			return
 		}
 	}
 
 	rows := store.ExtractMUPReadingRows(owner, id, incoming)
 	if err := h.repo.AppendMUPReadings(req.Context(), rows); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
 	w.Header().Set("Location", fmt.Sprintf("/mup/%s/mr", id))
 	w.WriteHeader(http.StatusCreated)
 }
@@ -454,31 +393,22 @@ func (h *Handler) DELETEMirrorUsagePoint(w http.ResponseWriter, req *http.Reques
 	sfdi := identity.From(req).SFDI
 	id := req.PathValue("id1")
 	if id == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
 	owner := h.ownerID(sfdi)
 	key := h.buildStoreKey(sfdi, id)
-	val, ok := h.repo.Get(key)
+	ok := h.repo.HasKey(key)
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
-		return
-	}
-	rows, err := h.repo.GetMUPReadings(owner, id)
-	if err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusNotFound, 0)
 		return
 	}
 	if err := h.repo.DeleteMUPReadings(owner, id); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 	h.repo.Delete(key)
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	if mup, ok := val.(*sep.MirrorUsagePoint); ok {
-		_ = sep.WriteXML(w, attachReadings(mup, rows))
-	}
+	w.WriteHeader(http.StatusNoContent)
 }

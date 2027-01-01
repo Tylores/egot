@@ -54,7 +54,7 @@ func (s *DRScheduler) ScheduleDR(gridReq GridServiceRequest) ([]ScheduledDREvent
 	s.mu.RUnlock()
 
 	sort.Slice(availList, func(i, j int) bool {
-		return availList[i].lsa.SheddablePower.Value > availList[j].lsa.SheddablePower.Value
+		return activePowerKW(availList[i].lsa.SheddablePower) > activePowerKW(availList[j].lsa.SheddablePower)
 	})
 
 	var scheduled []ScheduledDREvent
@@ -74,22 +74,18 @@ func (s *DRScheduler) ScheduleDR(gridReq GridServiceRequest) ([]ScheduledDREvent
 			continue // Device cannot shed load for the full requested duration
 		}
 
-		deviceShedKW := float64(dev.lsa.SheddablePower.Value) * 1e-3
+		deviceShedKW := activePowerKW(dev.lsa.SheddablePower)
 
 		// We do a simple greedy full-shed for blackstart (no partial shedding via duty cycle for now)
 		// Send EndDeviceControl to tell it to reduce load.
-		prefix := dev.lfdi
-		if len(prefix) > 8 {
-			prefix = prefix[:8]
-		}
-		mrid := sep.NormalizeMRID("dr-event-" + prefix)
+		mrid := sep.NewID()
 		devCat := sep.DeviceCategoryType("00000008")
 
 		edc := &sep.EndDeviceControl{
 			RandomizableEvent: &sep.RandomizableEvent{
 				Event: &sep.Event{
 					RespondableSubscribableIdentifiedObject: &sep.RespondableSubscribableIdentifiedObject{
-						MRID: &sep.MRIDType{HexBinary128: &mrid},
+						MRID: sep.NewMRID(mrid),
 					},
 					CreationTime: &nowUnix,
 					EventStatus: &sep.EventStatus{

@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Tylores/egot/internal/registry"
@@ -122,30 +123,31 @@ type Service struct {
 	repo       *store.Store
 	reg        *registry.Registry
 	settlement *SettlementEngine
-	clock      *simclock.Clock
+	clock      atomic.Pointer[simclock.Clock]
 }
 
 // NewService constructs a live operator Service backed by repo and reg,
 // defaulting to real wall-clock time via simclock.New().
 func NewService(repo *store.Store, reg *registry.Registry) *Service {
-	return &Service{
+	s := &Service{
 		repo:       repo,
 		reg:        reg,
 		settlement: &SettlementEngine{},
-		clock:      simclock.New(),
 	}
+	s.SetClock(simclock.New())
+	return s
 }
 
 // SetClock attaches a shared simulated clock (typically shared with /tm TimeOfUse).
 func (s *Service) SetClock(c *simclock.Clock) {
 	if c != nil {
-		s.clock = c
+		s.clock.Store(c)
 	}
 }
 
 // Clock returns the Service's active clock.
 func (s *Service) Clock() *simclock.Clock {
-	return s.clock
+	return s.clock.Load()
 }
 
 // RegisterRoutes attaches the operator orchestration endpoints onto mux.
@@ -163,6 +165,7 @@ func (s *Service) RegisterRoutes(mux *http.ServeMux) {
 //   - POST /operator/clock accepts {"epoch_seconds": N}, {"advance_seconds": N},
 //     or {"reset": true}.
 func (s *Service) HandleClock(w http.ResponseWriter, r *http.Request) {
+	clock := s.Clock()
 	if r.Method == http.MethodPost {
 		var req ClockRequest
 		if r.Body != nil {
@@ -174,25 +177,32 @@ func (s *Service) HandleClock(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		if (req.EpochSeconds != nil && *req.EpochSeconds < 0) || (req.Unix != nil && *req.Unix < 0) {
+			http.Error(w, "negative timestamp", 400)
+			return
+		}
 		switch {
 		case req.Reset:
-			s.clock.Reset()
+			clock.Reset()
 		case req.EpochSeconds != nil:
-			s.clock.SetUnix(*req.EpochSeconds)
+			clock.SetUnix(*req.EpochSeconds)
 		case req.Unix != nil:
-			s.clock.SetUnix(*req.Unix)
+			clock.SetUnix(*req.Unix)
 		}
 		if req.AdvanceSeconds != 0 {
-			s.clock.Advance(time.Duration(req.AdvanceSeconds) * time.Second)
+			if !clock.AdvanceSeconds(req.AdvanceSeconds) {
+				http.Error(w, "invalid clock advance", 400)
+				return
+			}
 		}
 	}
 
-	now := s.clock.Now()
+	now, simulated := clock.Snapshot()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(ClockResponse{
 		Unix:      now.Unix(),
 		ISO8601:   now.UTC().Format(time.RFC3339),
-		Simulated: s.clock.IsSimulated(),
+		Simulated: simulated,
 	})
 }
 
@@ -225,9 +235,10 @@ func (s *Service) SeedDefaultTariff() error {
 	}
 	if _, ok := s.repo.Get("tp:1:rc:1:tti:1:cti:1"); !ok {
 		cti := &sep.ConsumptionTariffInterval{
-			Resource:   &sep.Resource{HrefAttr: "/tp/1/rc/1/tti/1/cti/1"},
-			Price:      150, // 150 * 10^-3 USD = $0.150/kWh
-			StartValue: 0,
+			ConsumptionBlock: new(sep.ConsumptionBlockType),
+			Resource:         &sep.Resource{HrefAttr: "/tp/1/rc/1/tti/1/cti/1"},
+			Price:            150, // 150 * 10^-3 USD = $0.150/kWh
+			StartValue:       0,
 		}
 		if err := s.repo.SetWithOwner("tp:1:rc:1:tti:1:cti:1", cti, "global"); err != nil {
 			return err
@@ -237,7 +248,7 @@ func (s *Service) SeedDefaultTariff() error {
 		curveMRID := sep.NormalizeMRID("volt-var-1")
 		curveType := sep.DERCurveType(11) // Volt-Var
 		yRefType := sep.DERUnitRefType(4) // %setMaxVar
-		now := sep.TimeType(s.clock.Unix())
+		now := sep.TimeType(s.Clock().Unix())
 		// Standard IEEE 1547 Category B Volt-Var curve (% Vnom -> % Qmax):
 		//   92% V -> +44% Qmax (inject vars to boost voltage)
 		//   98% V ->   0% Qmax (deadband lower edge)
@@ -276,7 +287,7 @@ func (s *Service) ResetOperationalState(sslDir string) error {
 	if err := s.repo.Clear(); err != nil {
 		return fmt.Errorf("clear operational store: %w", err)
 	}
-	s.clock.Reset()
+	s.Clock().Reset()
 	if sslDir != "" && s.reg != nil {
 		if err := s.reg.PopulateFromCertDir(sslDir); err != nil {
 			log.Printf("operator: warning refreshing certs from %s during reset: %v", sslDir, err)
@@ -357,7 +368,7 @@ func (s *Service) HandleSchedule(w http.ResponseWriter, r *http.Request) {
 		req.Duration = time.Duration(req.DurationSeconds) * time.Second
 	}
 	if req.StartTime.IsZero() {
-		req.StartTime = s.clock.Now().Truncate(time.Minute)
+		req.StartTime = s.Clock().Now().Truncate(time.Minute)
 	}
 	if req.Duration <= 0 {
 		if req.Window == "day_ahead" {
@@ -412,7 +423,7 @@ func (s *Service) HandleSchedule(w http.ResponseWriter, r *http.Request) {
 		events, schedErr = scheduler.Schedule(gridReq)
 	}
 
-	now := sep.TimeType(s.clock.Unix())
+	now := sep.TimeType(s.Clock().Unix())
 
 	// Persist corresponding FlowReservationResponse and DERControl records for each scheduled event.
 	for i := range events {
@@ -467,6 +478,9 @@ func (s *Service) HandleSchedule(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			energyAvail = frq.EnergyRequested
+		}
+		if energyAvail == nil {
+			energyAvail = &sep.SignedRealEnergy{}
 		}
 		frp := &sep.FlowReservationResponse{
 			Event: &sep.Event{
@@ -524,7 +538,7 @@ func (s *Service) HandleDR(w http.ResponseWriter, r *http.Request) {
 		req.Duration = time.Duration(req.DurationSeconds) * time.Second
 	}
 	if req.StartTime.IsZero() {
-		req.StartTime = s.clock.Now().Truncate(time.Minute)
+		req.StartTime = s.Clock().Now().Truncate(time.Minute)
 	}
 	if req.Duration <= 0 {
 		req.Duration = 15 * time.Minute
@@ -590,14 +604,14 @@ func (s *Service) HandleDR(w http.ResponseWriter, r *http.Request) {
 		events, drErr = drSched.ScheduleDR(gridReq)
 	}
 
-	now := sep.TimeType(s.clock.Unix())
+	now := sep.TimeType(s.Clock().Unix())
 	for i := range events {
 		ev := &events[i]
 		ownerSFDI := lfdiToOwner[ev.DeviceLFDI]
 		if ownerSFDI == "" {
 			continue
 		}
-		mrid := sep.NormalizeMRID(fmt.Sprintf("dr-%s-%d", ownerSFDI, now))
+		mrid := sep.NewID()
 		if ev.Control != nil && ev.Control.RandomizableEvent != nil && ev.Control.RandomizableEvent.Event != nil &&
 			ev.Control.RandomizableEvent.Event.RespondableSubscribableIdentifiedObject != nil {
 			rsio := ev.Control.RandomizableEvent.Event.RespondableSubscribableIdentifiedObject
@@ -750,7 +764,7 @@ func (s *Service) HandleSettlement(w http.ResponseWriter, r *http.Request) {
 		sort.Strings(targetOwners)
 	}
 
-	now := sep.TimeType(s.clock.Unix())
+	now := sep.TimeType(s.Clock().Unix())
 	records := make([]SettlementRecord, 0, len(targetOwners))
 
 	for _, ownerSFDI := range targetOwners {
@@ -761,7 +775,7 @@ func (s *Service) HandleSettlement(w http.ResponseWriter, r *http.Request) {
 		if lfdi == "" {
 			for _, mup := range mupsByOwner[ownerSFDI] {
 				if mup != nil && mup.DeviceLFDI != "" {
-					lfdi = mup.DeviceLFDI
+					lfdi = string(mup.DeviceLFDI)
 					break
 				}
 			}
@@ -873,11 +887,7 @@ func (s *Service) persistSettlement20305(
 	}
 
 	// 4. HistoricalReading (/bill/<sfdi>/ca/1/ver/<idx>)
-	existingVer, err := s.repo.GetByOwnerAndPrefixWithError(ownerSFDI, fmt.Sprintf("bill:%s:ca:1:ver:", ownerSFDI))
-	if err != nil {
-		return SettlementRecord{}, err
-	}
-	verID := strconv.Itoa(len(existingVer) + 1)
+	verID := sep.NewID()
 	verHref := verListHref + "/" + verID
 	verMRID := sep.NormalizeMRID(fmt.Sprintf("settle-%s-%s", ownerSFDI, verID))
 	verDesc := fmt.Sprintf("kWh=%.2f credit_milli_usd=%d", report.EnergyDelivered, creditMilliUSD)
@@ -906,6 +916,8 @@ func (s *Service) persistSettlement20305(
 	ppyMRID := sep.NormalizeMRID("ppy-" + ownerSFDI)
 	ppyMode := sep.PrepayModeType(1) // Credit / ESI wallet
 	ppy := &sep.Prepayment{
+		PrepayOperationStatusLink:          &sep.PrepayOperationStatusLink{Link: sep.NewLink(ppyHref + "/os")},
+		SupplyInterruptionOverrideListLink: &sep.SupplyInterruptionOverrideListLink{ListLink: sep.NewListLink(sep.NewLink(ppyHref+"/si"), 0)},
 		IdentifiedObject: &sep.IdentifiedObject{
 			Resource:    &sep.Resource{HrefAttr: ppyHref},
 			MRID:        &sep.MRIDType{HexBinary128: &ppyMRID},
@@ -924,7 +936,7 @@ func (s *Service) persistSettlement20305(
 		Resource: &sep.Resource{HrefAttr: abHref},
 		AvailableCredit: &sep.AccountingUnit{
 			MonetaryUnit: &currency,
-			Multiplier:   &mult,
+			Multiplier:   mult,
 			Value:        int(creditMilliUSD),
 		},
 		CreditStatus: &creditStatus,
@@ -946,7 +958,7 @@ func (s *Service) persistSettlement20305(
 		},
 		CreditAmount: &sep.AccountingUnit{
 			MonetaryUnit: &currency,
-			Multiplier:   &mult,
+			Multiplier:   mult,
 			Value:        int(creditMilliUSD),
 		},
 		EffectiveTime: &now,

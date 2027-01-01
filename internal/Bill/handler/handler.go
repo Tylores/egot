@@ -4,7 +4,6 @@ import (
 	"encoding/gob"
 	"fmt"
 	"net/http"
-	"strconv"
 
 	"github.com/Tylores/egot/internal/egotserver/identity"
 	"github.com/Tylores/egot/internal/store"
@@ -26,8 +25,6 @@ func NewHandler(repo *store.Store) *Handler {
 	return &Handler{repo: repo}
 }
 
-// CustomerAccountList resource handlers
-
 func (h *Handler) GETCustomerAccountList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 
@@ -44,47 +41,27 @@ func (h *Handler) GETCustomerAccountList(w http.ResponseWriter, req *http.Reques
 			SubscribableResource: &sep.SubscribableResource{
 				Resource: &sep.Resource{HrefAttr: "/bill"},
 			},
-			AllAttr:     uint32(len(accounts)),
-			ResultsAttr: uint32(len(accounts)),
 		},
 		PollRateAttr:    sep.PollRate,
 		CustomerAccount: accounts,
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
-}
-
-func (h *Handler) HEADCustomerAccountList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTCustomerAccountList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	sep.WriteList(w, req, list, &list.CustomerAccount)
 }
 
 func (h *Handler) POSTCustomerAccountList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("Location", "/bill/"+fmt.Sprintf("%d", sfdi))
+	if err := sep.DecodeXML(req.Body, &sep.CustomerAccount{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
+		return
+	}
+	w.Header().Set("Location", fmt.Sprintf("%s/%d", req.URL.EscapedPath(), identity.From(req).SFDI))
 	w.WriteHeader(http.StatusCreated)
 }
-
-func (h *Handler) DELETECustomerAccountList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// CustomerAccount resource handlers
 
 func (h *Handler) GETCustomerAccount(w http.ResponseWriter, req *http.Request) {
 	id := req.PathValue("id1")
 	if id == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
@@ -94,53 +71,18 @@ func (h *Handler) GETCustomerAccount(w http.ResponseWriter, req *http.Request) {
 	}
 
 	if acct == nil {
-		w.WriteHeader(http.StatusNotFound)
+		sep.WriteError(w, http.StatusNotFound, 0)
 		return
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
 	_ = sep.WriteXML(w, acct)
 }
-
-func (h *Handler) HEADCustomerAccount(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTCustomerAccount(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTCustomerAccount(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETECustomerAccount(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, &sep.CustomerAccount{})
-}
-
-// CustomerAgreementList resource handlers
 
 func (h *Handler) GETCustomerAgreementList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 	id := req.PathValue("id1")
 	if id == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
@@ -157,115 +99,43 @@ func (h *Handler) GETCustomerAgreementList(w http.ResponseWriter, req *http.Requ
 			SubscribableResource: &sep.SubscribableResource{
 				Resource: &sep.Resource{HrefAttr: "/bill/" + id + "/ca"},
 			},
-			AllAttr:     uint32(len(agreements)),
-			ResultsAttr: uint32(len(agreements)),
 		},
 		CustomerAgreement: agreements,
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
-}
-
-func (h *Handler) HEADCustomerAgreementList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTCustomerAgreementList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	sep.WriteList(w, req, list, &list.CustomerAgreement)
 }
 
 func (h *Handler) POSTCustomerAgreementList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.CustomerAgreement{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/bill/{id1}/ca/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
 }
-
-func (h *Handler) DELETECustomerAgreementList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// CustomerAgreement resource handlers
 
 func (h *Handler) GETCustomerAgreement(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 	id1, id2 := req.PathValue("id1"), req.PathValue("id2")
 	if id1 == "" || id2 == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
 	val, ok := h.repo.Get(fmt.Sprintf("bill:%d:ca:%s", sfdi, id2))
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
+		sep.WriteError(w, http.StatusNotFound, 0)
 		return
 	}
 	ca, ok := val.(*sep.CustomerAgreement)
 	if !ok {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
 	_ = sep.WriteXML(w, ca)
 }
-
-func (h *Handler) HEADCustomerAgreement(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTCustomerAgreement(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTCustomerAgreement(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETECustomerAgreement(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.CustomerAgreement{})
-}
-
-// ActiveBillingPeriodList resource handlers
 
 func (h *Handler) listBillingPeriods(sfdi sep.SFDIType, caID string) []*sep.BillingPeriod {
 	entries := h.repo.GetByOwnerAndPrefix(fmt.Sprintf("%d", sfdi), fmt.Sprintf("bill:%d:ca:%s:bp:", sfdi, caID))
@@ -282,7 +152,7 @@ func (h *Handler) GETActiveBillingPeriodList(w http.ResponseWriter, req *http.Re
 	sfdi := identity.From(req).SFDI
 	id1, id2 := req.PathValue("id1"), req.PathValue("id2")
 	if id1 == "" || id2 == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
@@ -292,53 +162,18 @@ func (h *Handler) GETActiveBillingPeriodList(w http.ResponseWriter, req *http.Re
 			SubscribableResource: &sep.SubscribableResource{
 				Resource: &sep.Resource{HrefAttr: fmt.Sprintf("/bill/%s/ca/%s/actbp", id1, id2)},
 			},
-			AllAttr:     uint32(len(periods)),
-			ResultsAttr: uint32(len(periods)),
 		},
 		BillingPeriod: periods,
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
+	sep.WriteList(w, req, list, &list.BillingPeriod)
 }
-
-func (h *Handler) HEADActiveBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTActiveBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTActiveBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEActiveBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// BillingPeriodList resource handlers
 
 func (h *Handler) GETBillingPeriodList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 	id1, id2 := req.PathValue("id1"), req.PathValue("id2")
 	if id1 == "" || id2 == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
@@ -348,413 +183,67 @@ func (h *Handler) GETBillingPeriodList(w http.ResponseWriter, req *http.Request)
 			SubscribableResource: &sep.SubscribableResource{
 				Resource: &sep.Resource{HrefAttr: fmt.Sprintf("/bill/%s/ca/%s/bp", id1, id2)},
 			},
-			AllAttr:     uint32(len(periods)),
-			ResultsAttr: uint32(len(periods)),
 		},
 		BillingPeriod: periods,
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
-}
-
-func (h *Handler) HEADBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	sep.WriteList(w, req, list, &list.BillingPeriod)
 }
 
 func (h *Handler) POSTBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.BillingPeriod{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("Location", "/bill/"+req.PathValue("id1")+"/ca/"+req.PathValue("id2")+"/bp/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
 }
-
-func (h *Handler) DELETEBillingPeriodList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// BillingPeriod resource handlers
 
 func (h *Handler) GETBillingPeriod(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 	id1, id2, id3 := req.PathValue("id1"), req.PathValue("id2"), req.PathValue("id3")
 	if id1 == "" || id2 == "" || id3 == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
 	val, ok := h.repo.Get(fmt.Sprintf("bill:%d:ca:%s:bp:%s", sfdi, id2, id3))
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
+		sep.WriteError(w, http.StatusNotFound, 0)
 		return
 	}
 	bp, ok := val.(*sep.BillingPeriod)
 	if !ok {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
 	_ = sep.WriteXML(w, bp)
 }
 
-func (h *Handler) HEADBillingPeriod(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTBillingPeriod(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTBillingPeriod(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEBillingPeriod(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.BillingPeriod{})
-}
-
-// ProjectionReadingList resource handlers
-
-func (h *Handler) GETProjectionReadingList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.ProjectionReadingList{})
-}
-
-func (h *Handler) HEADProjectionReadingList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTProjectionReadingList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
 func (h *Handler) POSTProjectionReadingList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.ProjectionReading{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/bill/{id1}/ca/{id2}/pro/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
-}
-
-func (h *Handler) DELETEProjectionReadingList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// ProjectionReading resource handlers
-
-func (h *Handler) GETProjectionReading(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.ProjectionReading{})
-}
-
-func (h *Handler) HEADProjectionReading(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTProjectionReading(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTProjectionReading(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEProjectionReading(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.ProjectionReading{})
-}
-
-// TargetReadingList resource handlers
-
-func (h *Handler) GETTargetReadingList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.TargetReadingList{})
-}
-
-func (h *Handler) HEADTargetReadingList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTTargetReadingList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) POSTTargetReadingList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.TargetReading{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("location", "/bill/{id1}/ca/{id2}/tar/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
 }
-
-func (h *Handler) DELETETargetReadingList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// TargetReading resource handlers
-
-func (h *Handler) GETTargetReading(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.TargetReading{})
-}
-
-func (h *Handler) HEADTargetReading(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTTargetReading(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTTargetReading(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETETargetReading(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.TargetReading{})
-}
-
-// HistoricalReadingList resource handlers
 
 func (h *Handler) GETHistoricalReadingList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 	id1, id2 := req.PathValue("id1"), req.PathValue("id2")
 	if id1 == "" || id2 == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
@@ -768,171 +257,41 @@ func (h *Handler) GETHistoricalReadingList(w http.ResponseWriter, req *http.Requ
 
 	list := &sep.HistoricalReadingList{
 		List: &sep.List{
-			Resource:    &sep.Resource{HrefAttr: fmt.Sprintf("/bill/%s/ca/%s/ver", id1, id2)},
-			AllAttr:     uint32(len(readings)),
-			ResultsAttr: uint32(len(readings)),
+			Resource: &sep.Resource{HrefAttr: fmt.Sprintf("/bill/%s/ca/%s/ver", id1, id2)},
 		},
 		HistoricalReading: readings,
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
-}
-
-func (h *Handler) HEADHistoricalReadingList(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTHistoricalReadingList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	sep.WriteList(w, req, list, &list.HistoricalReading)
 }
 
 func (h *Handler) POSTHistoricalReadingList(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &sep.HistoricalReading{}); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.Header().Set("Location", "/bill/"+req.PathValue("id1")+"/ca/"+req.PathValue("id2")+"/ver/"+fmt.Sprintf("%d", sfdi))
+	w.Header().Set("Location", req.URL.EscapedPath()+"/"+sep.NewID())
 	w.WriteHeader(http.StatusCreated)
 }
-
-func (h *Handler) DELETEHistoricalReadingList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// HistoricalReading resource handlers
 
 func (h *Handler) GETHistoricalReading(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 	id1, id2, id3 := req.PathValue("id1"), req.PathValue("id2"), req.PathValue("id3")
 	if id1 == "" || id2 == "" || id3 == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
 	val, ok := h.repo.Get(fmt.Sprintf("bill:%d:ca:%s:ver:%s", sfdi, id2, id3))
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
+		sep.WriteError(w, http.StatusNotFound, 0)
 		return
 	}
 	hr, ok := val.(*sep.HistoricalReading)
 	if !ok {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
 	_ = sep.WriteXML(w, hr)
-}
-
-func (h *Handler) HEADHistoricalReading(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTHistoricalReading(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTHistoricalReading(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEHistoricalReading(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id2")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, err := strconv.Atoi(req.PathValue("id3")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.HistoricalReading{})
-}
-
-// ServiceSupplier resource handlers
-
-func (h *Handler) GETServiceSupplier(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.ServiceSupplier{})
-}
-
-func (h *Handler) HEADServiceSupplier(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTServiceSupplier(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTServiceSupplier(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) DELETEServiceSupplier(w http.ResponseWriter, req *http.Request) {
-	if _, err := strconv.Atoi(req.PathValue("id1")); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	sep.WriteXML(w, &sep.ServiceSupplier{})
 }

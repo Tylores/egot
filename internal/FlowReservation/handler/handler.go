@@ -2,11 +2,10 @@ package handler
 
 import (
 	"encoding/gob"
-	"encoding/xml"
 	"fmt"
 	"math"
 	"net/http"
-	"strconv"
+	"strings"
 
 	"github.com/Tylores/egot/internal/egotserver/identity"
 	"github.com/Tylores/egot/internal/store"
@@ -26,20 +25,9 @@ func NewHandler(repo *store.Store) *Handler {
 	return &Handler{repo: repo}
 }
 
-// buildStoreKey builds a store key from SFDI and optional MRID
-func (h *Handler) buildStoreKey(sfdi sep.SFDIType, mrid ...string) string {
-	key := fmt.Sprintf("%d", sfdi)
-	if len(mrid) > 0 && mrid[0] != "" {
-		key = fmt.Sprintf("%d:%s", sfdi, mrid[0])
-	}
-	return key
-}
-
 func (h *Handler) buildResponseKey(sfdi sep.SFDIType, id string) string {
 	return fmt.Sprintf("frp:%d:%s", sfdi, id)
 }
-
-// FlowReservationRequestList resource handlers
 
 func (h *Handler) GETFlowReservationRequestList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
@@ -53,28 +41,16 @@ func (h *Handler) GETFlowReservationRequestList(w http.ResponseWriter, req *http
 	}
 	list := &sep.FlowReservationRequestList{
 		List: &sep.List{
-			Resource:    &sep.Resource{HrefAttr: "/frq"},
-			AllAttr:     uint32(len(frqs)),
-			ResultsAttr: uint32(len(frqs)),
+			Resource: &sep.Resource{HrefAttr: "/frq"},
 		},
 		PollRateAttr:           sep.PollRate,
 		FlowReservationRequest: frqs,
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
+	sep.WriteList(w, req, list, &list.FlowReservationRequest)
 }
 
-func (h *Handler) HEADFlowReservationRequestList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTFlowReservationRequestList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
+func watts(p *sep.ActivePower) float64 { return float64(p.Value) * math.Pow10(int(p.Multiplier)) }
 
 func isValidDuration(d uint16) bool {
 	if d == 300 || d == 900 {
@@ -84,18 +60,21 @@ func isValidDuration(d uint16) bool {
 }
 
 func (h *Handler) POSTFlowReservationRequestList(w http.ResponseWriter, req *http.Request) {
+	h.saveRequest(w, req, "")
+}
+
+func (h *Handler) saveRequest(w http.ResponseWriter, req *http.Request, id string) {
 	sfdi := identity.From(req).SFDI
 
 	var frq sep.FlowReservationRequest
-	if err := xml.NewDecoder(req.Body).Decode(&frq); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &frq); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
 	// Support 5-min (300s) and 15-min (900s) EIM windows as well as hourly Day-Ahead/Reserve multiples (3600s+).
-	if !isValidDuration(frq.DurationRequested) {
-		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprintf(w, "Invalid DurationRequested: %d. Supported durations are 300s (5m), 900s (15m), or hourly multiples (3600s).", frq.DurationRequested)
+	if !isValidDuration(frq.DurationRequested) || frq.PowerRequested == nil || frq.IntervalRequested == nil || frq.IntervalRequested.Start == nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
@@ -103,15 +82,15 @@ func (h *Handler) POSTFlowReservationRequestList(w http.ResponseWriter, req *htt
 	ownerID := fmt.Sprintf("%d", sfdi)
 	results := h.repo.GetByOwner(ownerID)
 
-	var maxSheddable int16
+	var maxSheddable float64
 	hasLSA := false
 	var activeEvents []*sep.EndDeviceControl
 
 	for _, res := range results {
 		if lsa, ok := res.(*sep.LoadShedAvailability); ok {
 			hasLSA = true
-			if lsa.SheddablePower != nil && lsa.SheddablePower.Value > maxSheddable {
-				maxSheddable = lsa.SheddablePower.Value
+			if lsa.SheddablePower != nil && watts(lsa.SheddablePower) > maxSheddable {
+				maxSheddable = watts(lsa.SheddablePower)
 			}
 		} else if edc, ok := res.(*sep.EndDeviceControl); ok {
 			activeEvents = append(activeEvents, edc)
@@ -119,9 +98,8 @@ func (h *Handler) POSTFlowReservationRequestList(w http.ResponseWriter, req *htt
 	}
 
 	// Check PowerRequested magnitude against SheddablePower when LSA is registered.
-	if hasLSA && maxSheddable > 0 && frq.PowerRequested != nil && math.Abs(float64(frq.PowerRequested.Value)) > float64(maxSheddable) {
-		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprintf(w, "PowerRequested (%d) exceeds SheddablePower (%d)", frq.PowerRequested.Value, maxSheddable)
+	if hasLSA && maxSheddable > 0 && math.Abs(watts(frq.PowerRequested)) > maxSheddable {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
@@ -146,18 +124,29 @@ func (h *Handler) POSTFlowReservationRequestList(w http.ResponseWriter, req *htt
 		}
 
 		if !hasOverlap {
-			w.WriteHeader(http.StatusBadRequest)
-			fmt.Fprint(w, "FlowReservationRequest interval does not overlap with any active Demand Response event")
+			sep.WriteError(w, http.StatusBadRequest, 0)
+
 			return
 		}
 	}
 
-	mrid := sep.NormalizeMRID("frq-" + strconv.FormatUint(uint64(sfdi), 10) + "-" + strconv.Itoa(len(results)+1))
+	mrid := sep.NewID()
 	if frq.IdentifiedObject != nil && frq.MRID != nil && frq.MRID.HexBinary128 != nil && *frq.MRID.HexBinary128 != "" {
 		mrid = sep.NormalizeMRID(string(*frq.MRID.HexBinary128))
 	}
 	if frq.IdentifiedObject == nil {
 		frq.IdentifiedObject = &sep.IdentifiedObject{}
+	}
+	if id != "" {
+		if frq.MRID != nil && !strings.EqualFold(mrid, id) {
+			sep.WriteError(w, http.StatusBadRequest, 0)
+			return
+		}
+		if !h.repo.HasKey(fmt.Sprintf("frq:%d:%s", sfdi, id)) {
+			sep.WriteError(w, http.StatusNotFound, 0)
+			return
+		}
+		mrid = id
 	}
 	m := mrid
 	frq.MRID = &sep.MRIDType{HexBinary128: &m}
@@ -170,6 +159,9 @@ func (h *Handler) POSTFlowReservationRequestList(w http.ResponseWriter, req *htt
 	if frq.CreationTime == nil {
 		frq.CreationTime = &now
 	}
+	if frq.EnergyRequested == nil {
+		frq.EnergyRequested = &sep.SignedRealEnergy{}
+	}
 	if frq.RequestStatus == nil {
 		frq.RequestStatus = &sep.RequestStatus{
 			DateTime:      &now,
@@ -179,97 +171,58 @@ func (h *Handler) POSTFlowReservationRequestList(w http.ResponseWriter, req *htt
 		frq.RequestStatus.DateTime = &now
 	}
 
-	key := h.buildStoreKey(sfdi, mrid)
+	key := fmt.Sprintf("frq:%d:%s", sfdi, mrid)
 	if err := h.repo.SetWithOwner(key, &frq, ownerID); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
+	if id != "" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	w.Header().Set("Location", "/frq/"+mrid)
 	w.WriteHeader(http.StatusCreated)
 }
-
-func (h *Handler) DELETEFlowReservationRequestList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// FlowReservationRequest resource handlers
 
 func (h *Handler) GETFlowReservationRequest(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 
 	mrid := req.PathValue("id1")
-	key := h.buildStoreKey(sfdi, mrid)
+	key := fmt.Sprintf("frq:%d:%s", sfdi, mrid)
 
 	val, ok := h.repo.Get(key)
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
+		sep.WriteError(w, http.StatusNotFound, 0)
 		return
 	}
 
 	frq, ok := val.(*sep.FlowReservationRequest)
 	if !ok {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
 	_ = sep.WriteXML(w, frq)
 }
 
-func (h *Handler) HEADFlowReservationRequest(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-
-	mrid := req.PathValue("id1")
-	key := h.buildStoreKey(sfdi, mrid)
-
-	_, ok := h.repo.Get(key)
-	if !ok {
-		w.WriteHeader(http.StatusNotFound)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
 func (h *Handler) PUTFlowReservationRequest(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	mrid := req.PathValue("id1")
-	var frq sep.FlowReservationRequest
-	if err := xml.NewDecoder(req.Body).Decode(&frq); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	key := h.buildStoreKey(sfdi, mrid)
-	if err := h.repo.SetWithOwner(key, &frq, fmt.Sprintf("%d", sfdi)); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) POSTFlowReservationRequest(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	h.saveRequest(w, req, req.PathValue("id1"))
 }
 
 func (h *Handler) DELETEFlowReservationRequest(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 
 	mrid := req.PathValue("id1")
-	key := h.buildStoreKey(sfdi, mrid)
+	key := fmt.Sprintf("frq:%d:%s", sfdi, mrid)
+	if !h.repo.HasKey(key) {
+		sep.WriteError(w, http.StatusNotFound, 0)
+		return
+	}
 	h.repo.Delete(key)
 
 	w.WriteHeader(http.StatusNoContent)
 }
-
-// FlowReservationResponseList resource handlers
 
 func (h *Handler) GETFlowReservationResponseList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
@@ -287,131 +240,78 @@ func (h *Handler) GETFlowReservationResponseList(w http.ResponseWriter, req *htt
 			SubscribableResource: &sep.SubscribableResource{
 				Resource: &sep.Resource{HrefAttr: "/frp"},
 			},
-			AllAttr:     uint32(len(responses)),
-			ResultsAttr: uint32(len(responses)),
 		},
 		PollRateAttr:            sep.PollRate,
 		FlowReservationResponse: responses,
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	_ = sep.WriteXML(w, list)
-}
-
-func (h *Handler) HEADFlowReservationResponseList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTFlowReservationResponseList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
+	sep.WriteList(w, req, list, &list.FlowReservationResponse)
 }
 
 func (h *Handler) POSTFlowReservationResponseList(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 
 	var frp sep.FlowReservationResponse
-	if err := xml.NewDecoder(req.Body).Decode(&frp); err != nil {
-		w.WriteHeader(http.StatusBadRequest)
+	if err := sep.DecodeXML(req.Body, &frp); err != nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
 	owner := fmt.Sprintf("%d", sfdi)
-	id := "frp-" + strconv.Itoa(len(h.repo.GetByOwnerAndPrefix(owner, "frp:"))+1)
-	if frp.Event != nil && frp.Event.RespondableSubscribableIdentifiedObject != nil &&
-		frp.Event.RespondableSubscribableIdentifiedObject.MRID != nil &&
-		frp.Event.RespondableSubscribableIdentifiedObject.MRID.HexBinary128 != nil &&
-		*frp.Event.RespondableSubscribableIdentifiedObject.MRID.HexBinary128 != "" {
-		id = *frp.Event.RespondableSubscribableIdentifiedObject.MRID.HexBinary128
+	if frp.Event == nil || frp.Subject == nil || frp.PowerAvailable == nil || frp.Interval == nil || frp.Interval.Start == nil {
+		sep.WriteError(w, http.StatusBadRequest, 0)
+		return
 	}
-
+	if frp.EnergyAvailable == nil {
+		frp.EnergyAvailable = &sep.SignedRealEnergy{}
+	}
+	event := &sep.RandomizableEvent{Event: frp.Event}
+	id := sep.EnsureEventID(&event)
 	if err := h.repo.SetWithOwner(h.buildResponseKey(sfdi, id), &frp, owner); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
 	w.Header().Set("Location", "/frp/"+id)
 	w.WriteHeader(http.StatusCreated)
 }
-
-func (h *Handler) DELETEFlowReservationResponseList(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-// FlowReservationResponse resource handlers
 
 func (h *Handler) GETFlowReservationResponse(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 	id := req.PathValue("id1")
 	if id == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 
 	val, ok := h.repo.Get(h.buildResponseKey(sfdi, id))
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
+		sep.WriteError(w, http.StatusNotFound, 0)
 		return
 	}
 	frp, ok := val.(*sep.FlowReservationResponse)
 	if !ok {
-		w.WriteHeader(http.StatusInternalServerError)
+		sep.WriteError(w, http.StatusInternalServerError, 0)
 		return
 	}
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
 	_ = sep.WriteXML(w, frp)
-}
-
-func (h *Handler) HEADFlowReservationResponse(w http.ResponseWriter, req *http.Request) {
-	sfdi := identity.From(req).SFDI
-	id := req.PathValue("id1")
-	if id == "" {
-		w.WriteHeader(http.StatusBadRequest)
-		return
-	}
-	if _, ok := h.repo.Get(h.buildResponseKey(sfdi, id)); !ok {
-		w.WriteHeader(http.StatusNotFound)
-		return
-	}
-
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-}
-
-func (h *Handler) PUTFlowReservationResponse(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
-}
-
-func (h *Handler) POSTFlowReservationResponse(w http.ResponseWriter, req *http.Request) {
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusMethodNotAllowed)
 }
 
 func (h *Handler) DELETEFlowReservationResponse(w http.ResponseWriter, req *http.Request) {
 	sfdi := identity.From(req).SFDI
 	id := req.PathValue("id1")
 	if id == "" {
-		w.WriteHeader(http.StatusBadRequest)
+		sep.WriteError(w, http.StatusBadRequest, 0)
 		return
 	}
 	key := h.buildResponseKey(sfdi, id)
-	val, ok := h.repo.Get(key)
+	ok := h.repo.HasKey(key)
 	if !ok {
-		w.WriteHeader(http.StatusNotFound)
+		sep.WriteError(w, http.StatusNotFound, 0)
 		return
 	}
 	h.repo.Delete(key)
 
-	w.Header().Set("Content-Type", sep.ContentType)
-	w.WriteHeader(http.StatusOK)
-	if frp, ok := val.(*sep.FlowReservationResponse); ok {
-		_ = sep.WriteXML(w, frp)
-	}
+	w.WriteHeader(http.StatusNoContent)
 }

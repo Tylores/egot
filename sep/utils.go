@@ -2,11 +2,14 @@ package sep
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +36,7 @@ func MarshalXML(v any) ([]byte, error) {
 func WriteXML(w http.ResponseWriter, v any) error {
 	data, err := MarshalXML(v)
 	if err != nil {
+		WriteError(w, http.StatusInternalServerError, 0)
 		return err
 	}
 	w.Header().Set("Content-Type", ContentType)
@@ -41,58 +45,34 @@ func WriteXML(w http.ResponseWriter, v any) error {
 }
 
 func injectRootNamespace(data []byte) []byte {
-	i := 0
-	n := len(data)
-	for i < n {
-		// Skip whitespace.
-		for i < n && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
-			i++
-		}
-		if i >= n || data[i] != '<' {
+	// Token offsets skip declarations, comments and internal DTD subsets.
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	for {
+		offset := int(dec.InputOffset())
+		tok, err := dec.RawToken()
+		if err != nil {
 			return data
 		}
-		// Skip XML declarations (<?...?>) or comments (<!--...-->).
-		if i+1 < n && data[i+1] == '?' {
-			end := bytes.Index(data[i+2:], []byte("?>"))
-			if end < 0 {
-				return data
-			}
-			i += 2 + end + 2
+		root, ok := tok.(xml.StartElement)
+		if !ok {
 			continue
 		}
-		if i+3 < n && bytes.Equal(data[i:i+4], []byte("<!--")) {
-			end := bytes.Index(data[i+4:], []byte("-->"))
-			if end < 0 {
+		for _, attr := range root.Attr {
+			if attr.Name.Space == "" && attr.Name.Local == "xmlns" {
 				return data
 			}
-			i += 4 + end + 3
-			continue
 		}
-		break
+		nameEnd := offset + 1 + len(root.Name.Local)
+		if root.Name.Space != "" {
+			nameEnd += len(root.Name.Space) + 1
+		}
+		nsAttr := []byte(` xmlns="` + Namespace + `"`)
+		out := make([]byte, 0, len(data)+len(nsAttr))
+		out = append(out, data[:nameEnd]...)
+		out = append(out, nsAttr...)
+		out = append(out, data[nameEnd:]...)
+		return out
 	}
-	if i >= n || data[i] != '<' {
-		return data
-	}
-	tagEndRel := bytes.IndexByte(data[i:], '>')
-	if tagEndRel < 0 {
-		return data
-	}
-	tagEnd := i + tagEndRel
-	// If root already declares xmlns=, leave untouched.
-	if bytes.Contains(data[i:tagEnd], []byte("xmlns=")) {
-		return data
-	}
-	// Find end of root element tag name.
-	nameEnd := i + 1
-	for nameEnd < tagEnd && data[nameEnd] != ' ' && data[nameEnd] != '\t' && data[nameEnd] != '\r' && data[nameEnd] != '\n' && data[nameEnd] != '/' {
-		nameEnd++
-	}
-	nsAttr := []byte(` xmlns="` + Namespace + `"`)
-	out := make([]byte, 0, len(data)+len(nsAttr))
-	out = append(out, data[:nameEnd]...)
-	out = append(out, nsAttr...)
-	out = append(out, data[nameEnd:]...)
-	return out
 }
 
 // NormalizeMRID ensures an mRID string is a valid IEEE 2030.5 HexBinary128
@@ -100,7 +80,7 @@ func injectRootNamespace(data []byte) []byte {
 // even-length hex within 32 chars, it is returned uppercased; otherwise a
 // deterministic 32-char uppercase hex digest (SHA-256 truncated to 128 bits)
 // is derived from raw.
-func NormalizeMRID(raw string) HexBinary128 {
+func NormalizeMRID(raw string) string {
 	s := strings.TrimSpace(raw)
 	if len(s) >= 2 && len(s) <= 32 && len(s)%2 == 0 {
 		valid := true
@@ -130,7 +110,11 @@ func (m MRIDType) MarshalText() ([]byte, error) {
 
 // UnmarshalText parses plain hexBinary text into MRIDType.
 func (m *MRIDType) UnmarshalText(text []byte) error {
-	s := HexBinary128(strings.TrimSpace(string(text)))
+	s := strings.TrimSpace(string(text))
+	if err := validateHex(s, 16); err != nil {
+		return err
+	}
+	s = strings.ToUpper(s)
 	m.HexBinary128 = &s
 	return nil
 }
@@ -273,7 +257,7 @@ func NewExternalDevice(adev *AbstractDevice) *ExternalDevice {
 	t := time.Now().Unix()
 	return &ExternalDevice{
 		ChangedTime:    &t,
-		Enabled:        true,
+		Enabled:        Bool(true),
 		AbstractDevice: adev,
 	}
 }
@@ -302,28 +286,32 @@ func NewRegistration(resource *Resource, dt *TimeType, pin *PINType) *Registrati
 }
 
 func NewTime(resource *Resource) *Time {
-	t := time.Now()
-	_, tz_offset := t.Zone()
-	start, end := t.ZoneBounds()
-	offset := 60 * 60
+	return NewTimeAt(resource, time.Now())
+}
 
-	// need to flip values and offset end by a year if not DST
-	if !t.IsDST() {
-		offset = 0
-		start, end = end, start
-		end = end.AddDate(1, 0, 0)
+// NewTimeAt represents the same instant as UTC, local time and zone offsets.
+// The DST adjustment is separate from the standard UTC offset.
+func NewTimeAt(resource *Resource, t time.Time) *Time {
+	_, offset := t.Zone()
+	standard := offset
+	var start, end int64
+	if t.IsDST() {
+		a, b := t.ZoneBounds()
+		if !a.IsZero() && !b.IsZero() {
+			_, standard = a.Add(-time.Second).Zone()
+			start, end = a.Unix(), b.Unix()
+		}
 	}
-
 	return &Time{
 		PollRateAttr: PollRate,
 		Resource:     resource,
-		CurrentTime:  t.UTC().Unix(),
-		DstStartTime: start.Unix(),
-		DstEndTime:   end.Unix(),
-		DstOffset:    offset,
-		LocalTime:    t.Unix(),
-		TzOffset:     tz_offset,
-		Quality:      3,
+		CurrentTime:  t.Unix(),
+		LocalTime:    t.Unix() + int64(offset),
+		TzOffset:     TimeOffsetType(standard),
+		DstOffset:    TimeOffsetType(offset - standard),
+		DstStartTime: start,
+		DstEndTime:   end,
+		Quality:      7,
 	}
 }
 
@@ -333,4 +321,243 @@ func NewFlowReservationRequestList(list *List) *FlowReservationRequestList {
 		PollRateAttr:           PollRate,
 		FlowReservationRequest: make([]*FlowReservationRequest, 0),
 	}
+}
+
+// WriteError returns an IEEE 2030.5 Error resource with the supplied HTTP status.
+func WriteError(w http.ResponseWriter, status int, reasonCode uint16) {
+	data, err := MarshalXML(&Error{ReasonCode: reasonCode})
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", ContentType)
+	w.WriteHeader(status)
+	_, _ = w.Write(data)
+}
+
+func validateHex(value string, maxBytes int) error {
+	if len(value) == 0 || len(value) > 2*maxBytes {
+		return fmt.Errorf("invalid hexBinary size")
+	}
+	_, err := hex.DecodeString(value)
+	return err
+}
+
+// DecodeXML accepts exactly one SEP resource of the expected type.
+func DecodeXML(r io.Reader, v any) error {
+	dec := xml.NewDecoder(r)
+	seen := false
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF && seen {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if seen || t.Name.Local != reflect.TypeOf(v).Elem().Name() || (t.Name.Space != "" && t.Name.Space != Namespace) {
+				return fmt.Errorf("unexpected XML root %s", t.Name.Local)
+			}
+			if err := dec.DecodeElement(v, &t); err != nil {
+				return err
+			}
+			seen = true
+		case xml.CharData:
+			if !seen {
+				t = bytes.TrimPrefix(t, []byte("\ufeff"))
+			}
+			if len(bytes.TrimSpace(t)) != 0 {
+				return fmt.Errorf("unexpected text")
+			}
+		case xml.Directive:
+			return fmt.Errorf("unexpected directive")
+		}
+	}
+}
+
+// NewID returns a UUIDv4 encoded as a 128-bit SEP identifier.
+func NewID() string {
+	var b [16]byte
+	rand.Read(b[:])
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return strings.ToUpper(hex.EncodeToString(b[:]))
+}
+
+// NewMRID builds a normalized identifier for generated resources.
+func NewMRID(raw string) *MRIDType {
+	m := NormalizeMRID(raw)
+	return &MRIDType{HexBinary128: &m}
+}
+
+// Bool is a convenience for explicitly setting an optional XML boolean.
+func Bool(value bool) *bool { return &value }
+
+func decodeHex[T ~string](v *T, data []byte, size int) error {
+	s := strings.TrimSpace(string(data))
+	if s != "" {
+		if err := validateHex(s, size); err != nil {
+			return err
+		}
+	}
+	*v = T(s)
+	return nil
+}
+
+func (v *HexBinary8) UnmarshalText(data []byte) error   { return decodeHex(v, data, 1) }
+func (v *HexBinary16) UnmarshalText(data []byte) error  { return decodeHex(v, data, 2) }
+func (v *HexBinary32) UnmarshalText(data []byte) error  { return decodeHex(v, data, 4) }
+func (v *HexBinary48) UnmarshalText(data []byte) error  { return decodeHex(v, data, 6) }
+func (v *HexBinary64) UnmarshalText(data []byte) error  { return decodeHex(v, data, 8) }
+func (v *HexBinary128) UnmarshalText(data []byte) error { return decodeHex(v, data, 16) }
+func (v *HexBinary160) UnmarshalText(data []byte) error { return decodeHex(v, data, 20) }
+
+// EnsureEventID initializes the optional embedded event chain before accessing
+// promoted fields. A supplied mRID remains stable on retries.
+func EnsureEventID(event **RandomizableEvent) string {
+	if *event == nil {
+		*event = &RandomizableEvent{}
+	}
+	e := *event
+	if e.Event == nil {
+		e.Event = &Event{}
+	}
+	if e.RespondableSubscribableIdentifiedObject == nil {
+		e.RespondableSubscribableIdentifiedObject = &RespondableSubscribableIdentifiedObject{}
+	}
+	if e.MRID == nil || e.MRID.HexBinary128 == nil {
+		e.MRID = NewMRID(NewID())
+	} else {
+		e.MRID = NewMRID(*e.MRID.HexBinary128)
+	}
+	if e.CreationTime == nil {
+		t := GetTime()
+		e.CreationTime = &t
+	}
+	if e.EventStatus == nil {
+		e.EventStatus = &EventStatus{}
+	}
+	if e.EventStatus.DateTime == nil {
+		e.EventStatus.DateTime = e.CreationTime
+	}
+	if e.Interval == nil {
+		e.Interval = &DateTimeInterval{}
+	}
+	if e.Interval.Start == nil {
+		e.Interval.Start = e.CreationTime
+	}
+	return *e.MRID.HexBinary128
+}
+
+// ApplyListQuery filters timed resources after the supplied epoch before
+// applying the zero-based start and limit. Untimed lists support offsets only.
+func ApplyListQuery[T any](r *http.Request, items []T) ([]T, error) {
+	q := r.URL.Query()
+	params := map[string]uint64{"s": 0, "l": uint64(len(items)), "a": 0}
+	for name := range params {
+		if !q.Has(name) {
+			continue
+		}
+		bits := 32
+		if name == "a" {
+			bits = 63
+		}
+		n, err := strconv.ParseUint(q.Get(name), 10, bits)
+		if err != nil || len(q[name]) != 1 {
+			return nil, fmt.Errorf("invalid list parameter %s", name)
+		}
+		params[name] = n
+	}
+	if q.Has("a") {
+		filtered := make([]T, 0, len(items))
+		for _, item := range items {
+			t := listTime(item)
+			if t == nil || *t > int64(params["a"]) {
+				filtered = append(filtered, item)
+			}
+		}
+		items = filtered
+	}
+	start := min(params["s"], uint64(len(items)))
+	end := min(start+params["l"], uint64(len(items)))
+	return items[start:end], nil
+}
+
+func listTime(v any) *TimeType {
+	var interval *DateTimeInterval
+	switch x := v.(type) {
+	case *DERControl:
+		if x != nil && x.RandomizableEvent != nil && x.Event != nil {
+			interval = x.Interval
+		}
+	case *EndDeviceControl:
+		if x != nil && x.RandomizableEvent != nil && x.Event != nil {
+			interval = x.Interval
+		}
+	case *FlowReservationResponse:
+		if x != nil && x.Event != nil {
+			interval = x.Interval
+		}
+	case *FlowReservationRequest:
+		if x != nil {
+			interval = x.IntervalRequested
+		}
+	case *BillingPeriod:
+		if x != nil {
+			interval = x.Interval
+		}
+	case *DERCurve:
+		if x != nil {
+			return x.CreationTime
+		}
+	case *EndDevice:
+		if x != nil && x.ExternalDevice != nil {
+			return x.ChangedTime
+		}
+	case *Notification:
+		if x != nil {
+			return x.CreatedDateTime
+		}
+	case *CreditRegister:
+		if x != nil {
+			return x.EffectiveTime
+		}
+	case *MirrorMeterReading:
+		if x != nil {
+			if x.LastUpdateTime != nil {
+				return x.LastUpdateTime
+			}
+			if x.Reading != nil && x.Reading.ReadingBase != nil {
+				interval = x.Reading.TimePeriod
+			}
+			if len(x.MirrorReadingSet) > 0 && x.MirrorReadingSet[0] != nil && x.MirrorReadingSet[0].ReadingSetBase != nil {
+				interval = x.MirrorReadingSet[0].TimePeriod
+			}
+		}
+	case *Response:
+		if x != nil {
+			return x.CreatedDateTime
+		}
+	}
+	if interval == nil {
+		return nil
+	}
+	return interval.Start
+}
+
+func (l *List) setCounts(all, results uint32)             { l.AllAttr, l.ResultsAttr = all, results }
+func (l *SubscribableList) setCounts(all, results uint32) { l.AllAttr, l.ResultsAttr = all, results }
+
+// WriteList reports the unpaginated count in all and the page size in results.
+func WriteList[T any](w http.ResponseWriter, r *http.Request, list interface{ setCounts(uint32, uint32) }, items *[]T) {
+	page, err := ApplyListQuery(r, *items)
+	if err != nil {
+		WriteError(w, http.StatusBadRequest, 1)
+		return
+	}
+	list.setCounts(uint32(len(*items)), uint32(len(page)))
+	*items = page
+	_ = WriteXML(w, list)
 }
