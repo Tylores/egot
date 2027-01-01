@@ -2,7 +2,6 @@ package operator
 
 import (
 	"math"
-	"sort"
 	"sync"
 
 	"github.com/Tylores/egot/sep"
@@ -17,6 +16,7 @@ type ScheduledDREvent struct {
 // DRScheduler picks devices to shed load to satisfy a GridServiceRequest during Blackstart or emergencies.
 type DRScheduler struct {
 	mu           sync.RWMutex
+	owners       map[string]string
 	Availability map[string]*sep.LoadShedAvailability // Map of LFDI to their availability
 }
 
@@ -38,76 +38,20 @@ func (s *DRScheduler) UpdateAvailability(lfdi string, lsa *sep.LoadShedAvailabil
 // ScheduleDR generates a list of ScheduledDREvents to shed load to meet the grid request.
 // The gridReq.PowerKW here represents the total amount of load (in kW) that needs to be *shed* (removed from the grid).
 func (s *DRScheduler) ScheduleDR(gridReq GridServiceRequest) ([]ScheduledDREvent, error) {
-	// Sort available devices by SheddablePower (largest first) to minimize the number of control signals sent
-	type deviceAvail struct {
-		lfdi string
-		lsa  *sep.LoadShedAvailability
+	return (&FeederAwareDispatcher{drScheduler: s}).ScheduleDR(gridReq)
+}
+
+// SEP UnitType 2 represents watts and 1 represents kW. Use the most
+// precise representable instruction without wrapping the uint16 field.
+func targetReduction(kw float64) *sep.TargetReduction {
+	unit := sep.UnitType(2)
+	amount := math.Round(kw * 1000)
+	if amount > math.MaxUint16 {
+		unit = 1
+		amount = math.Floor(kw)
 	}
-	var availList []deviceAvail
-
-	s.mu.RLock()
-	for lfdi, lsa := range s.Availability {
-		if lsa != nil && lsa.SheddablePower != nil && lsa.SheddablePower.Value > 0 {
-			availList = append(availList, deviceAvail{lfdi: lfdi, lsa: lsa})
-		}
+	if amount < 1 || amount > math.MaxUint16 {
+		return nil
 	}
-	s.mu.RUnlock()
-
-	sort.Slice(availList, func(i, j int) bool {
-		return activePowerKW(availList[i].lsa.SheddablePower) > activePowerKW(availList[j].lsa.SheddablePower)
-	})
-
-	var scheduled []ScheduledDREvent
-	targetShedKW := math.Abs(gridReq.PowerKW)
-	shedSoFarKW := 0.0
-
-	nowUnix := sep.TimeType(gridReq.StartTime.Unix())
-	durationSec := uint32(gridReq.Duration.Seconds())
-
-	for _, dev := range availList {
-		if shedSoFarKW >= targetShedKW {
-			break // We have shed enough load
-		}
-
-		// Check if the device is available for the required duration
-		if dev.lsa.AvailabilityDuration > 0 && dev.lsa.AvailabilityDuration < durationSec {
-			continue // Device cannot shed load for the full requested duration
-		}
-
-		deviceShedKW := activePowerKW(dev.lsa.SheddablePower)
-
-		// We do a simple greedy full-shed for blackstart (no partial shedding via duty cycle for now)
-		// Send EndDeviceControl to tell it to reduce load.
-		mrid := sep.NewID()
-		devCat := sep.DeviceCategoryType("00000008")
-
-		edc := &sep.EndDeviceControl{
-			RandomizableEvent: &sep.RandomizableEvent{
-				Event: &sep.Event{
-					RespondableSubscribableIdentifiedObject: &sep.RespondableSubscribableIdentifiedObject{
-						MRID: sep.NewMRID(mrid),
-					},
-					CreationTime: &nowUnix,
-					EventStatus: &sep.EventStatus{
-						CurrentStatus: 0, // Scheduled
-						DateTime:      &nowUnix,
-					},
-					Interval: &sep.DateTimeInterval{
-						Start:    &nowUnix,
-						Duration: durationSec,
-					},
-				},
-			},
-			DeviceCategory: &devCat,
-		}
-
-		scheduled = append(scheduled, ScheduledDREvent{
-			DeviceLFDI: dev.lfdi,
-			Control:    edc,
-		})
-
-		shedSoFarKW += deviceShedKW
-	}
-
-	return scheduled, nil
+	return &sep.TargetReduction{Type: &unit, Value: uint16(amount)}
 }

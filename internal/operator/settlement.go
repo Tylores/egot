@@ -2,7 +2,11 @@ package operator
 
 import (
 	"math"
+	"slices"
+	"sort"
+	"strings"
 
+	"github.com/Tylores/egot/internal/store"
 	"github.com/Tylores/egot/sep"
 )
 
@@ -14,12 +18,12 @@ import (
 // (load / absorption), and "Reverse" is power backfed from the premises/DER to
 // the grid (generation / injection):
 //
-//   | IEEE 2030.5 MUP (ReadingType.FlowDirection) | Meaning (Grid->Premises PCC) | Reading.value | internal/operator (+ = inject, - = load) | OpenDSS Generator.kW |
-//   |---------------------------------------------|------------------------------|---------------|------------------------------------------|----------------------|
-//   | 1  (Forward)                                | Delivered to premises (load) | >= 0 (|val|)  | Negative (-|val|)                        | < 0 (load/charging)  |
-//   | 19 (Reverse)                                | Received from DER (inject)   | >= 0 (|val|)  | Positive (+|val|)                        | > 0 (injection)      |
-//   | 4  (Net = |Forward| - |Reverse|)            | Net load (+load, -inject)    | Signed        | Negated (-val)                           | -val                 |
-//   | 0 / omitted (Not Applicable)                | Legacy signed convention     | Signed        | Direct (+val: +inject, -load)            | +val                 |
+//	| IEEE 2030.5 MUP (ReadingType.FlowDirection) | Meaning (Grid->Premises PCC) | Reading.value | internal/operator (+ = inject, - = load) | OpenDSS Generator.kW |
+//	|---------------------------------------------|------------------------------|---------------|------------------------------------------|----------------------|
+//	| 1  (Forward)                                | Delivered to premises (load) | >= 0 (|val|)  | Negative (-|val|)                        | < 0 (load/charging)  |
+//	| 19 (Reverse)                                | Received from DER (inject)   | >= 0 (|val|)  | Positive (+|val|)                        | > 0 (injection)      |
+//	| 4  (Net = |Forward| - |Reverse|)            | Net load (+load, -inject)    | Signed        | Negated (-val)                           | -val                 |
+//	| 0 / omitted (Not Applicable)                | Legacy signed convention     | Signed        | Direct (+val: +inject, -load)            | +val                 |
 //
 // Supported ReadingType.Uom values (IEC 61968-9, sep/sep.go lines 2902–2935):
 //   - 38 (W) or 0 / omitted: Average real power in Watts over Reading.timePeriod.duration
@@ -45,13 +49,15 @@ const (
 // PerformanceReport summarizes how well a DER followed its instructions
 // and the resulting monetary settlement credit.
 type PerformanceReport struct {
-	DeviceLFDI      string  `json:"device_lfdi"`
-	DeviceSFDI      string  `json:"device_sfdi,omitempty"`
-	Accuracy        float64 `json:"accuracy"`         // 0.0 to 1.0
-	EnergyDelivered float64 `json:"energy_delivered"` // kWh (signed: + injection, - load reduction)
-	EnergyScheduled float64 `json:"energy_scheduled"` // kWh (signed: + injection, - load reduction)
-	RateUSDPerKWh   float64 `json:"rate_usd_per_kwh,omitempty"`
-	CreditUSD       float64 `json:"credit_usd,omitempty"`
+	DeviceLFDI        string  `json:"device_lfdi"`
+	DeviceSFDI        string  `json:"device_sfdi,omitempty"`
+	Accuracy          float64 `json:"accuracy"`         // 0.0 to 1.0
+	EnergyDelivered   float64 `json:"energy_delivered"` // kWh (signed: + injection, - load reduction)
+	EnergyScheduled   float64 `json:"energy_scheduled"` // kWh (signed: + injection, - load reduction)
+	GrossDeliveredKWh float64 `json:"gross_delivered_kwh"`
+	GrossScheduledKWh float64 `json:"gross_scheduled_kwh"`
+	RateUSDPerKWh     float64 `json:"rate_usd_per_kwh,omitempty"`
+	CreditUSD         float64 `json:"credit_usd,omitempty"`
 }
 
 // SettlementEngine compares schedules against actual telemetry.
@@ -80,144 +86,266 @@ func applyFlowDirection(raw float64, rt *sep.ReadingType) float64 {
 	}
 }
 
-// readingEnergyKWh converts a MirrorMeterReading sample into signed active energy (kWh)
-// in internal/operator sign convention (+ = injection, - = load).
-// Returns (0, false) for non-active-energy UOMs (such as voltage V or reactive var/varh).
-func readingEnergyKWh(rb *sep.ReadingBase, rt *sep.ReadingType) (float64, bool) {
-	if rb == nil {
-		return 0, false
-	}
-
-	uom := UomNotApplicable
-	if rt != nil && rt.Uom != nil {
-		uom = *rt.Uom
-	}
-	if uom != UomNotApplicable && uom != UomRealPowerW && uom != UomRealEnergyWh {
-		return 0, false
-	}
-
-	scale := 1.0
-	if rt != nil && rt.PowerOfTenMultiplier != nil {
-		scale = math.Pow10(int(*rt.PowerOfTenMultiplier))
-	}
-	scaled := applyFlowDirection(float64(rb.Value)*scale, rt)
-
-	if uom == UomRealEnergyWh {
-		return scaled / 1000.0, true
-	}
-
-	dt := 3600.0 // default to 1 hour (3600 seconds) if missing
-	if rb.TimePeriod != nil && rb.TimePeriod.Duration > 0 {
-		dt = float64(rb.TimePeriod.Duration)
-	}
-	return (scaled * dt) / (3600.0 * 1000.0), true
+type commitment struct {
+	start, end, created int64
+	kw                  float64
+	service             string
 }
 
-// CalculatePerformance compares a list of controls against usage telemetry.
-func (e *SettlementEngine) CalculatePerformance(lfdi string, controls []*sep.DERControl, readings []*sep.MirrorUsagePoint) PerformanceReport {
-	totalDelivered := 0.0
-	totalScheduled := 0.0
+func activePeriod(e *sep.RandomizableEvent) (int64, int64, bool) {
+	if e == nil || e.Event == nil || e.Interval == nil || e.Interval.Start == nil || e.Interval.Duration == 0 || (e.EventStatus != nil && e.EventStatus.CurrentStatus >= 2) {
+		return 0, 0, false
+	}
+	start := *e.Interval.Start
+	end := start + int64(e.Interval.Duration)
+	return start, end, start >= 0 && end > start
+}
 
-	// When a MirrorUsagePoint provides authoritative real-energy (Uom=72 Wh)
-	// readings alongside instantaneous/average power (Uom=38 W), integrate only
-	// the Wh register so active energy is never double-counted.
-	hasWhChannel := false
-	for _, r := range readings {
-		if r == nil {
-			continue
+func controlWindow(v any) (commitment, bool) {
+	var e *sep.RandomizableEvent
+	var c commitment
+	switch x := v.(type) {
+	case *sep.DERControl:
+		if x == nil || x.DERControlBase == nil || x.DERControlBase.OpModTargetW == nil {
+			return c, false
 		}
-		for _, mmr := range r.MirrorMeterReading {
-			if mmr != nil && mmr.ReadingType != nil && mmr.ReadingType.Uom != nil && *mmr.ReadingType.Uom == UomRealEnergyWh {
-				hasWhChannel = true
-				break
+		target := x.DERControlBase.OpModTargetW
+		if target.DisabledAttr != nil && *target.DisabledAttr {
+			return c, false
+		}
+		e = x.RandomizableEvent
+		c.kw = activePowerKW(target.ActivePower)
+		c.service = "der"
+	case *sep.EndDeviceControl:
+		if x == nil || x.TargetReduction == nil || x.TargetReduction.Type == nil {
+			return c, false
+		}
+		e = x.RandomizableEvent
+		c.service = "dr"
+		// The simulator reports shed load as positive grid support.
+		c.kw = float64(x.TargetReduction.Value)
+		switch *x.TargetReduction.Type {
+		case 0:
+			if e == nil || e.Event == nil || e.Interval == nil || e.Interval.Duration == 0 {
+				return c, false
 			}
+			c.kw *= 3600 / float64(e.Interval.Duration)
+		case 1:
+		case 2:
+			c.kw /= 1000
+		default:
+			return c, false
 		}
-		if hasWhChannel {
+	default:
+		return c, false
+	}
+	var ok bool
+	c.start, c.end, ok = activePeriod(e)
+	if !ok || c.kw == 0 {
+		return c, false
+	}
+	if e.CreationTime != nil {
+		c.created = *e.CreationTime
+	}
+	return c, true
+}
+
+// timeline tracks changes in measured power. A Wh measurement represents
+// average power over its own period, so partial overlaps earn only their share.
+type timeline map[int64]float64
+
+func (t timeline) addMeter(samples []store.EnergySample, step uint32, windows []commitment) {
+	hasWh := false
+	for _, s := range samples {
+		if s.Wh {
+			hasWh = true
 			break
 		}
 	}
-
-	for _, r := range readings {
-		if r == nil {
-			continue
+	active := samples[:0]
+	for _, s := range samples {
+		if s.Wh == hasWh {
+			active = append(active, s)
 		}
-		for _, mmr := range r.MirrorMeterReading {
-			if mmr == nil {
-				continue
+	}
+	sort.SliceStable(active, func(i, j int) bool { return active[i].Start < active[j].Start })
+	var previous int64
+	for i, s := range active {
+		if i > 0 && s.Start > active[i-1].Start {
+			previous = s.Start - active[i-1].Start
+		}
+		duration := int64(s.Duration)
+		if duration == 0 {
+			duration = int64(step)
+			if duration == 0 && i+1 < len(active) {
+				duration = active[i+1].Start - s.Start
 			}
-			if hasWhChannel {
-				if mmr.ReadingType == nil || mmr.ReadingType.Uom == nil || *mmr.ReadingType.Uom != UomRealEnergyWh {
-					continue
-				}
+			if duration == 0 {
+				duration = previous
 			}
-			if mmr.Reading != nil && mmr.Reading.ReadingBase != nil {
-				if kwh, ok := readingEnergyKWh(mmr.Reading.ReadingBase, mmr.ReadingType); ok {
-					totalDelivered += kwh
-				}
-			}
-			for _, rs := range mmr.MirrorReadingSet {
-				if rs == nil {
-					continue
-				}
-				for _, rd := range rs.Reading {
-					if rd != nil && rd.ReadingBase != nil {
-						if kwh, ok := readingEnergyKWh(rd.ReadingBase, mmr.ReadingType); ok {
-							totalDelivered += kwh
-						}
+			if duration == 0 {
+				for _, c := range windows {
+					if c.start <= s.Start && s.Start < c.end && (duration == 0 || duration > c.end-s.Start) {
+						duration = c.end - s.Start
 					}
 				}
 			}
 		}
-	}
-
-	for _, c := range controls {
-		if c != nil && c.DERControlBase != nil && c.DERControlBase.OpModTargetW != nil && c.DERControlBase.OpModTargetW.ActivePower != nil {
-			dt := 3600.0 // default to 1 hour if missing
-			if c.RandomizableEvent != nil &&
-				c.RandomizableEvent.Event != nil &&
-				c.RandomizableEvent.Event.Interval != nil &&
-				c.RandomizableEvent.Event.Interval.Duration > 0 {
-				dt = float64(c.RandomizableEvent.Event.Interval.Duration)
-			}
-			scale := math.Pow10(int(c.DERControlBase.OpModTargetW.Multiplier))
-			watts := float64(c.DERControlBase.OpModTargetW.Value) * scale
-			energyKWh := (watts * dt) / (3600.0 * 1000.0)
-			totalScheduled += energyKWh
+		if duration <= 0 || s.Start < 0 || s.Start > math.MaxInt64-duration {
+			continue
 		}
-	}
-
-	accuracy := 1.0
-	if totalScheduled != 0 {
-		accuracy = 1.0 - math.Abs(totalDelivered-totalScheduled)/math.Abs(totalScheduled)
-	} else if totalDelivered != 0 {
-		accuracy = 0.0
-	}
-	if accuracy < 0 {
-		accuracy = 0
-	}
-
-	return PerformanceReport{
-		DeviceLFDI:      lfdi,
-		Accuracy:        accuracy,
-		EnergyDelivered: totalDelivered,
-		EnergyScheduled: totalScheduled,
+		kw := s.Value / 1000
+		if s.Wh {
+			kw *= 3600 / float64(duration)
+		}
+		t[s.Start] += kw
+		t[s.Start+duration] -= kw
 	}
 }
 
-// CalculateSettlement evaluates performance and computes the monetary settlement credit
-// in USD using the provided tariff rate ($/kWh). Both positive injection and negative
-// load-reduction commitments earn positive credit proportional to verified delivery
-// and tracking accuracy.
-func (e *SettlementEngine) CalculateSettlement(lfdi string, controls []*sep.DERControl, readings []*sep.MirrorUsagePoint, rateUSDPerKWh float64) PerformanceReport {
-	report := e.CalculatePerformance(lfdi, controls, readings)
-	report.RateUSDPerKWh = rateUSDPerKWh
-	if rateUSDPerKWh > 0 && report.Accuracy > 0 {
-		// Cap credited energy at the magnitude of the scheduled commitment when scheduled != 0.
-		creditedKWh := math.Abs(report.EnergyDelivered)
-		if report.EnergyScheduled != 0 && creditedKWh > math.Abs(report.EnergyScheduled) {
-			creditedKWh = math.Abs(report.EnergyScheduled)
+func inlineSamples(m *sep.MirrorUsagePoint, start int64) []store.EnergySample {
+	var samples []store.EnergySample
+	for _, meter := range m.MirrorMeterReading {
+		if meter == nil {
+			continue
 		}
-		report.CreditUSD = creditedKWh * report.Accuracy * rateUSDPerKWh
+		rt := meter.ReadingType
+		var uom sep.UomType
+		scale := 1.0
+		if rt != nil {
+			if rt.Uom != nil {
+				uom = *rt.Uom
+			}
+			if rt.PowerOfTenMultiplier != nil {
+				scale = math.Pow10(int(*rt.PowerOfTenMultiplier))
+			}
+		}
+		if uom != 0 && uom != UomRealEnergyWh && uom != UomRealPowerW {
+			continue
+		}
+		add := func(r *sep.Reading, cursor int64, dt uint32) int64 {
+			if r == nil || r.ReadingBase == nil {
+				return cursor
+			}
+			if p := r.TimePeriod; p != nil {
+				if p.Start != nil {
+					cursor = *p.Start
+				}
+				if p.Duration != 0 {
+					dt = p.Duration
+				}
+			}
+			if dt == 0 && rt != nil && rt.IntervalLength != nil {
+				dt = *rt.IntervalLength
+			}
+			samples = append(samples, store.EnergySample{Start: cursor, Duration: dt, Wh: uom == UomRealEnergyWh, Value: applyFlowDirection(float64(r.Value)*scale, rt)})
+			return cursor + int64(dt)
+		}
+		add(meter.Reading, start, 0)
+		cursor := start
+		for _, set := range meter.MirrorReadingSet {
+			if set == nil || len(set.Reading) == 0 {
+				continue
+			}
+			var dt uint32
+			if set.ReadingSetBase != nil && set.TimePeriod != nil {
+				if set.TimePeriod.Start != nil {
+					cursor = *set.TimePeriod.Start
+				}
+				dt = set.TimePeriod.Duration / uint32(len(set.Reading))
+			}
+			if rt != nil && rt.IntervalLength != nil && *rt.IntervalLength > 0 {
+				dt = *rt.IntervalLength
+			}
+			for _, r := range set.Reading {
+				cursor = add(r, cursor, dt)
+			}
+		}
+	}
+	return samples
+}
+
+// Split at every control, price and sample boundary. Adjacent periods share
+// an endpoint but never share energy. A replacement instruction takes
+// precedence over an older one, with DER winning simultaneous DR ties.
+func (e *SettlementEngine) evaluate(lfdi string, windows []commitment, measured timeline, rates pricing) PerformanceReport {
+	report := PerformanceReport{DeviceLFDI: lfdi, RateUSDPerKWh: rates.base, Accuracy: 1}
+	if len(windows) == 0 {
+		return report
+	}
+	sort.SliceStable(windows, func(i, j int) bool { return windows[i].start < windows[j].start })
+	points := make([]int64, 0, len(measured)+2*len(windows))
+	for at := range measured {
+		points = append(points, at)
+	}
+	for _, w := range windows {
+		points = append(points, w.start, w.end)
+	}
+	points = append(points, rates.boundaries...)
+	slices.Sort(points)
+	points = slices.Compact(points)
+	var active []commitment
+	var power, matched float64
+	for i, at := range points[:len(points)-1] {
+		power += measured[at]
+		for len(windows) > 0 && windows[0].start <= at {
+			active = append(active, windows[0])
+			windows = windows[1:]
+		}
+		live := active[:0]
+		var chosen commitment
+		for _, w := range active {
+			if w.end <= at {
+				continue
+			}
+			live = append(live, w)
+			if chosen.end == 0 || w.created > chosen.created || w.created == chosen.created && (w.start > chosen.start || w.start == chosen.start && w.service == "der") {
+				chosen = w
+			}
+		}
+		active = live
+		if len(active) == 0 {
+			continue
+		}
+		hours := float64(points[i+1]-at) / 3600
+		target, actual := chosen.kw*hours, power*hours
+		accuracy := max(0, 1-math.Abs(actual-target)/math.Abs(target))
+		matched += math.Abs(target) * accuracy
+		report.EnergyScheduled += target
+		report.EnergyDelivered += actual
+		report.GrossScheduledKWh += math.Abs(target)
+		report.GrossDeliveredKWh += math.Abs(actual)
+		report.CreditUSD += min(math.Abs(target), math.Abs(actual)) * accuracy * rates.at(chosen.service, at)
+	}
+	if report.GrossScheduledKWh > 0 {
+		report.Accuracy = matched / report.GrossScheduledKWh
 	}
 	return report
+}
+
+func (e *SettlementEngine) CalculatePerformance(lfdi string, controls []*sep.DERControl, readings []*sep.MirrorUsagePoint) PerformanceReport {
+	return e.CalculateSettlement(lfdi, controls, readings, 0)
+}
+
+func (e *SettlementEngine) CalculateSettlement(lfdi string, controls []*sep.DERControl, readings []*sep.MirrorUsagePoint, rate float64) PerformanceReport {
+	var windows []commitment
+	start := int64(math.MaxInt64)
+	for _, ctrl := range controls {
+		if c, ok := controlWindow(ctrl); ok {
+			windows = append(windows, c)
+			start = min(start, c.start)
+		}
+	}
+	measured := make(timeline)
+	if len(windows) > 0 {
+		for _, m := range readings {
+			if m != nil && (lfdi == "" || m.DeviceLFDI == "" || strings.EqualFold(lfdi, string(m.DeviceLFDI))) {
+				measured.addMeter(inlineSamples(m, start), 0, windows)
+			}
+		}
+	}
+	if !validRate(rate) {
+		rate = 0
+	}
+	return e.evaluate(lfdi, windows, measured, pricing{base: rate})
 }

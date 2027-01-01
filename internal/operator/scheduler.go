@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Tylores/egot/sep"
@@ -36,8 +38,11 @@ type GridServiceRequest struct {
 	PowerKW   float64 // Positive for injection, negative for load reduction
 }
 
+type requestKey struct{ owner, mrid string }
+
 // ScheduledEvent represents a DERControl that has been assigned to a DER.
 type ScheduledEvent struct {
+	key        requestKey
 	DeviceLFDI string
 	Control    *sep.DERControl
 }
@@ -45,6 +50,8 @@ type ScheduledEvent struct {
 // GreedyScheduler picks DERs to satisfy a GridServiceRequest.
 type GreedyScheduler struct {
 	Requests []*sep.FlowReservationRequest
+	owners   map[*sep.FlowReservationRequest]string
+	devices  map[string]string
 }
 
 // NewScheduler creates a new GreedyScheduler with the given available requests.
@@ -66,7 +73,7 @@ func (s *GreedyScheduler) ScheduleDayAhead(startOfDay time.Time) ([]ScheduledEve
 		Duration:  24 * time.Hour,
 		PowerKW:   0, // Not a single power target — individual hourly slot balancing
 	}
-	return s.scheduleHourly(gridReq)
+	return s.ScheduleWithWindow(gridReq, DayAheadWindow)
 }
 
 const powerBalanceEpsilon = 1e-9
@@ -81,212 +88,132 @@ func activePowerKW(p *sep.ActivePower) float64 {
 	return float64(p.Value) * scale * 1e-3
 }
 
-// scheduleHourly runs the day-ahead algorithm: for each hourly slot, greedily assign
-// available DER requests to maximize utilization across the 24-hour window.
-func (s *GreedyScheduler) scheduleHourly(gridReq GridServiceRequest) ([]ScheduledEvent, error) {
-	interval := DayAheadWindow.slotDuration()
-	numSlots := int(gridReq.Duration / interval)
+// Limit allocations to at most 288 five-minute slots per node.
+const maxDispatchDuration = 24 * time.Hour
 
-	// slotPowerKW[i] tracks the net power committed for slot i (positive = injection).
-	slotPowerKW := make([]float64, numSlots)
-
-	// Copy the requests slice to avoid concurrent data races when sorting in-place.
-	requests := make([]*sep.FlowReservationRequest, len(s.Requests))
-	copy(requests, s.Requests)
-
-	// Sort requests by absolute power descending to maximise per-assignment impact.
-	sort.Slice(requests, func(i, j int) bool {
-		pi, pj := 0.0, 0.0
-		if requests[i] != nil && requests[i].PowerRequested != nil {
-			pi = math.Abs(activePowerKW(requests[i].PowerRequested))
-		}
-		if requests[j] != nil && requests[j].PowerRequested != nil {
-			pj = math.Abs(activePowerKW(requests[j].PowerRequested))
-		}
-		return pi > pj
-	})
-
-	var scheduled []ScheduledEvent
-	usedMRIDs := make(map[string]bool)
-
-	for _, derReq := range requests {
-		if derReq == nil || derReq.IdentifiedObject == nil || derReq.MRID == nil || derReq.MRID.HexBinary128 == nil {
-			continue
-		}
-		mrid := string(*derReq.MRID.HexBinary128)
-		if usedMRIDs[mrid] {
-			continue
-		}
-
-		if derReq.IntervalRequested == nil || derReq.IntervalRequested.Start == nil {
-			continue
-		}
-		if derReq.PowerRequested == nil {
-			continue
-		}
-
-		derStart := time.Unix(int64(*derReq.IntervalRequested.Start), 0)
-		derEnd := derStart.Add(time.Duration(derReq.IntervalRequested.Duration) * time.Second)
-		derPowerKW := activePowerKW(derReq.PowerRequested)
-
-		// Find which hourly slots this request overlaps with.
-		var overlappingSlots []int
-		for i := 0; i < numSlots; i++ {
-			slotStart := gridReq.StartTime.Add(time.Duration(i) * interval)
-			slotEnd := slotStart.Add(interval)
-			if (derStart.Before(slotEnd) || derStart.Equal(slotStart)) && derEnd.After(slotStart) {
-				overlappingSlots = append(overlappingSlots, i)
-			}
-		}
-
-		if len(overlappingSlots) == 0 {
-			continue // Request falls outside the day-ahead window
-		}
-
-		// Commit this DER to all overlapping slots.
-		for _, i := range overlappingSlots {
-			slotPowerKW[i] += derPowerKW
-		}
-
-		scheduled = append(scheduled, ScheduledEvent{
-			DeviceLFDI: mrid,
-			Control: &sep.DERControl{
-				RandomizableEvent: &sep.RandomizableEvent{
-					Event: &sep.Event{
-						RespondableSubscribableIdentifiedObject: &sep.RespondableSubscribableIdentifiedObject{
-							MRID: sep.NewMRID(mrid),
-						},
-						EventStatus: &sep.EventStatus{
-							CurrentStatus: 0, // Scheduled
-						},
-						Interval: derReq.IntervalRequested,
-					},
-				},
-				DERControlBase: &sep.DERControlBase{
-					OpModTargetW: &sep.ActivePowerControlType{
-						ActivePower: &sep.ActivePower{
-							Multiplier: derReq.PowerRequested.Multiplier,
-							Value:      derReq.PowerRequested.Value,
-						},
-					},
-				},
-			},
-		})
-		usedMRIDs[mrid] = true
+func validateDuration(d time.Duration) error {
+	if d < time.Second || d > maxDispatchDuration || d%time.Second != 0 {
+		return fmt.Errorf("duration must be 1 to 86400 whole seconds")
 	}
-
-	return scheduled, nil
+	return nil
 }
 
-// ScheduleWithWindow generates ScheduledEvents using the specified window resolution.
-func (s *GreedyScheduler) ScheduleWithWindow(gridReq GridServiceRequest, window ScheduleWindow) ([]ScheduledEvent, error) {
-	interval := window.slotDuration()
+func (s *GreedyScheduler) ScheduleWithWindow(req GridServiceRequest, window ScheduleWindow) ([]ScheduledEvent, error) {
+	return (&FeederAwareDispatcher{scheduler: s}).schedule(req, window)
+}
 
-	// Initialize power balance for each slot
-	numSlots := int(gridReq.Duration / interval)
-	if gridReq.Duration%interval != 0 {
-		numSlots++
+func eligibleBid(f *sep.FlowReservationRequest, req GridServiceRequest) bool {
+	if f == nil || f.IdentifiedObject == nil || f.MRID == nil || f.MRID.HexBinary128 == nil || f.PowerRequested == nil || f.IntervalRequested == nil || f.IntervalRequested.Start == nil || f.IntervalRequested.Duration == 0 {
+		return false
 	}
-	slotBalances := make([]float64, numSlots)
-	for i := range slotBalances {
-		slotBalances[i] = gridReq.PowerKW
+	start := time.Unix(*f.IntervalRequested.Start, 0)
+	end := start.Add(time.Duration(f.IntervalRequested.Duration) * time.Second)
+	return start.Before(req.StartTime.Add(req.Duration)) && end.After(req.StartTime)
+}
+
+// schedule uses a single selection loop so feeder constraints and deduplication
+// apply equally to hourly bids and five-minute balancing requests.
+func (d *FeederAwareDispatcher) schedule(req GridServiceRequest, window ScheduleWindow) ([]ScheduledEvent, error) {
+	s := d.scheduler
+	if s == nil {
+		return nil, fmt.Errorf("scheduler is not configured")
 	}
-
-	// Copy the requests slice to avoid concurrent data races when sorting in-place.
-	requests := make([]*sep.FlowReservationRequest, len(s.Requests))
-	copy(requests, s.Requests)
-
-	// Sort requests by absolute power (greedy)
-	sort.Slice(requests, func(i, j int) bool {
-		pi, pj := 0.0, 0.0
-		if requests[i] != nil && requests[i].PowerRequested != nil {
-			pi = math.Abs(activePowerKW(requests[i].PowerRequested))
+	if err := validateDuration(req.Duration); err != nil {
+		return nil, err
+	}
+	slot := window.slotDuration()
+	count := int((req.Duration + slot - 1) / slot)
+	balance := make([]float64, count)
+	for i := range balance {
+		balance[i] = req.PowerKW
+	}
+	loads := make(map[string][]float64)
+	used := make(map[requestKey]bool)
+	bids := make([]*sep.FlowReservationRequest, 0, len(s.Requests))
+	for _, f := range s.Requests {
+		if !eligibleBid(f, req) {
+			continue
 		}
-		if requests[j] != nil && requests[j].PowerRequested != nil {
-			pj = math.Abs(activePowerKW(requests[j].PowerRequested))
-		}
-		return pi > pj
+		bids = append(bids, f)
+	}
+	sort.SliceStable(bids, func(i, j int) bool {
+		return math.Abs(activePowerKW(bids[i].PowerRequested)) > math.Abs(activePowerKW(bids[j].PowerRequested))
 	})
-
-	var scheduled []ScheduledEvent
-	usedMRIDs := make(map[string]bool)
-
-	for _, derReq := range requests {
-		if derReq == nil || derReq.IdentifiedObject == nil || derReq.MRID == nil || derReq.MRID.HexBinary128 == nil {
+	var events []ScheduledEvent
+	for _, f := range bids {
+		key := requestKey{s.owners[f], *f.MRID.HexBinary128}
+		if used[key] {
 			continue
 		}
-		mrid := string(*derReq.MRID.HexBinary128)
-		if usedMRIDs[mrid] {
-			continue
+		start := time.Unix(*f.IntervalRequested.Start, 0)
+		end := start.Add(time.Duration(f.IntervalRequested.Duration) * time.Second)
+		first := int(max(start.Sub(req.StartTime), 0) / slot)
+		last := int((min(end.Sub(req.StartTime), req.Duration) + slot - 1) / slot)
+		device := s.devices[key.owner]
+		node := d.nodeFor(device, key.owner, key.mrid)
+		limit, limited := d.nodeCapacities[node]
+		if limited && loads[node] == nil {
+			loads[node] = make([]float64, count)
 		}
-
-		if derReq.IntervalRequested == nil || derReq.IntervalRequested.Start == nil || derReq.PowerRequested == nil {
-			continue
-		}
-		derStart := time.Unix(int64(*derReq.IntervalRequested.Start), 0)
-		derEnd := derStart.Add(time.Duration(derReq.IntervalRequested.Duration) * time.Second)
-
-		// See if this request covers any slots that still need power
-		coversNeededSlot := false
-		derPowerKW := activePowerKW(derReq.PowerRequested)
-		for i := 0; i < numSlots; i++ {
-			slotStart := gridReq.StartTime.Add(time.Duration(i) * interval)
-			slotEnd := slotStart.Add(interval)
-
-			if (derStart.Before(slotEnd) || derStart.Equal(slotStart)) && derEnd.After(slotStart) {
-				// This request overlaps with the slot
-				if (gridReq.PowerKW > 0 && slotBalances[i] > powerBalanceEpsilon && derPowerKW > 0) ||
-					(gridReq.PowerKW < 0 && slotBalances[i] < -powerBalanceEpsilon && derPowerKW < 0) {
-					coversNeededSlot = true
-					break
-				}
+		kw := activePowerKW(f.PowerRequested)
+		needed := window == DayAheadWindow
+		for i := first; i < last; i++ {
+			if limited && math.Abs(loads[node][i]+kw) > limit+powerBalanceEpsilon {
+				logCapacityLimit(node, "dispatch")
+				needed = false
+				break
+			}
+			if (req.PowerKW > 0 && kw > 0 && balance[i] > powerBalanceEpsilon) || (req.PowerKW < 0 && kw < 0 && balance[i] < -powerBalanceEpsilon) {
+				needed = true
 			}
 		}
-
-		if coversNeededSlot {
-			// Assign this request
-			for i := 0; i < numSlots; i++ {
-				slotStart := gridReq.StartTime.Add(time.Duration(i) * interval)
-				slotEnd := slotStart.Add(interval)
-				if (derStart.Before(slotEnd) || derStart.Equal(slotStart)) && derEnd.After(slotStart) {
-					slotBalances[i] -= derPowerKW
-				}
+		if !needed {
+			continue
+		}
+		for i := first; i < last; i++ {
+			balance[i] -= kw
+			if limited {
+				loads[node][i] += kw
 			}
-
-			scheduled = append(scheduled, ScheduledEvent{
-				DeviceLFDI: mrid, // Using mRID as proxy for LFDI
-				Control: &sep.DERControl{
-					RandomizableEvent: &sep.RandomizableEvent{
-						Event: &sep.Event{
-							RespondableSubscribableIdentifiedObject: &sep.RespondableSubscribableIdentifiedObject{
-								MRID: sep.NewMRID(mrid),
-							},
-							EventStatus: &sep.EventStatus{
-								CurrentStatus: 0, // Scheduled
-							},
-							Interval: derReq.IntervalRequested,
-						},
-					},
-					DERControlBase: &sep.DERControlBase{
-						OpModTargetW: &sep.ActivePowerControlType{
-							ActivePower: &sep.ActivePower{
-								Multiplier: derReq.PowerRequested.Multiplier,
-								Value:      derReq.PowerRequested.Value,
-							},
-						},
-					},
-				},
-			})
-			usedMRIDs[mrid] = true
+		}
+		if device == "" {
+			device = key.owner
+		}
+		if device == "" {
+			device = key.mrid
+		}
+		power := *f.PowerRequested
+		control := &sep.DERControl{
+			RandomizableEvent: &sep.RandomizableEvent{Event: &sep.Event{
+				RespondableSubscribableIdentifiedObject: &sep.RespondableSubscribableIdentifiedObject{MRID: sep.NewMRID(key.mrid)},
+				EventStatus:                             &sep.EventStatus{}, Interval: f.IntervalRequested,
+			}},
+			DERControlBase: &sep.DERControlBase{OpModTargetW: &sep.ActivePowerControlType{ActivePower: &power}},
+		}
+		events = append(events, ScheduledEvent{key: key, DeviceLFDI: device, Control: control})
+		used[key] = true
+	}
+	if window != DayAheadWindow {
+		for i, kw := range balance {
+			if (req.PowerKW > 0 && kw > powerBalanceEpsilon) || (req.PowerKW < 0 && kw < -powerBalanceEpsilon) {
+				return events, fmt.Errorf("slot %d unsatisfied: %.2f kW remaining", i, kw)
+			}
 		}
 	}
+	return events, nil
+}
 
-	// Check if all slots are satisfied
-	for i, bal := range slotBalances {
-		if (gridReq.PowerKW > 0 && bal > powerBalanceEpsilon) || (gridReq.PowerKW < 0 && bal < -powerBalanceEpsilon) {
-			return scheduled, fmt.Errorf("slot %d (start %v) unsatisfied: %.2fkW remaining", i, gridReq.StartTime.Add(time.Duration(i)*interval), bal)
+func (d *FeederAwareDispatcher) nodeFor(lfdi, owner, mrid string) string {
+	if node := d.deviceToNode[strings.ToUpper(lfdi)]; node != "" {
+		return node
+	}
+	if node := d.deviceToNode[owner]; node != "" {
+		return node
+	}
+	if n, err := strconv.ParseUint(owner, 10, 64); err == nil {
+		if node := d.deviceToNode[sep.FormatSFDIValue(n)]; node != "" {
+			return node
 		}
 	}
-
-	return scheduled, nil
+	return d.deviceToNode[strings.ToUpper(mrid)]
 }

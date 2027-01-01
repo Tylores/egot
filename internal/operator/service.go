@@ -1,6 +1,7 @@
 package operator
 
 import (
+	"context"
 	"encoding/gob"
 	"encoding/json"
 	"fmt"
@@ -8,9 +9,8 @@ import (
 	"log"
 	"math"
 	"net/http"
-	"sort"
-	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,6 +28,7 @@ func init() {
 	gob.Register(&sep.LoadShedAvailability{})
 	gob.Register(&sep.EndDeviceControl{})
 	gob.Register(&sep.MirrorUsagePoint{})
+	gob.Register(&sep.TimeTariffInterval{})
 	gob.Register(&sep.TariffProfile{})
 	gob.Register(&sep.ConsumptionTariffInterval{})
 	gob.Register(&sep.CustomerAccount{})
@@ -63,7 +64,7 @@ type ClockResponse struct {
 // ScheduleRequest is the JSON payload accepted by POST /operator/schedule.
 type ScheduleRequest struct {
 	StartTime       time.Time       `json:"start_time"`
-	Duration        time.Duration   `json:"duration"`
+	Duration        time.Duration   `json:"duration,omitempty"`
 	DurationSeconds int64           `json:"duration_seconds,omitempty"`
 	PowerKW         float64         `json:"power_kw"`
 	Window          string          `json:"window,omitempty"` // "eim" (default) or "day_ahead"
@@ -80,7 +81,7 @@ type ScheduleResponse struct {
 // DRRequest is the JSON payload accepted by POST /operator/dr.
 type DRRequest struct {
 	StartTime       time.Time       `json:"start_time"`
-	Duration        time.Duration   `json:"duration"`
+	Duration        time.Duration   `json:"duration,omitempty"`
 	DurationSeconds int64           `json:"duration_seconds,omitempty"`
 	PowerKW         float64         `json:"power_kw"` // Magnitude of load shed in kW (positive or negative)
 	Topology        *FeederTopology `json:"topology,omitempty"`
@@ -95,9 +96,13 @@ type DRResponse struct {
 
 // SettlementRequest is the optional JSON payload accepted by POST /operator/settlement.
 type SettlementRequest struct {
-	DeviceLFDI    string  `json:"device_lfdi,omitempty"`
-	DeviceSFDI    string  `json:"device_sfdi,omitempty"`
-	RateUSDPerKWh float64 `json:"rate_usd_per_kwh,omitempty"`
+	RunID         string             `json:"run_id,omitempty"`
+	StepSeconds   uint32             `json:"step_seconds,omitempty"`
+	ServiceRates  map[string]float64 `json:"service_rates,omitempty"`
+	IntervalRates []IntervalRate     `json:"interval_rates,omitempty"`
+	DeviceLFDI    string             `json:"device_lfdi,omitempty"`
+	DeviceSFDI    string             `json:"device_sfdi,omitempty"`
+	RateUSDPerKWh float64            `json:"rate_usd_per_kwh,omitempty"`
 }
 
 // SettlementRecord describes a settled device and the IEEE 2030.5 resources written.
@@ -112,6 +117,7 @@ type SettlementRecord struct {
 
 // SettlementResponse is returned by POST /operator/settlement.
 type SettlementResponse struct {
+	RunID         string             `json:"run_id,omitempty"`
 	RateUSDPerKWh float64            `json:"rate_usd_per_kwh"`
 	TariffHref    string             `json:"tariff_href"`
 	Records       []SettlementRecord `json:"records"`
@@ -120,6 +126,7 @@ type SettlementResponse struct {
 // Service wires the operator scheduler, DR dispatcher, simulated clock, and
 // settlement engine directly onto the unified SQLite store and device registry.
 type Service struct {
+	mutations  sync.Mutex
 	repo       *store.Store
 	reg        *registry.Registry
 	settlement *SettlementEngine
@@ -284,6 +291,8 @@ func (s *Service) SeedDefaultTariff() error {
 // clock, preserves (and refreshes if sslDir is non-empty) authorized_devices,
 // and re-seeds the default TariffProfile and IEEE 1547 Volt-Var DERCurve.
 func (s *Service) ResetOperationalState(sslDir string) error {
+	s.mutations.Lock()
+	defer s.mutations.Unlock()
 	if err := s.repo.Clear(); err != nil {
 		return fmt.Errorf("clear operational store: %w", err)
 	}
@@ -299,144 +308,119 @@ func (s *Service) ResetOperationalState(sslDir string) error {
 	return nil
 }
 
-// ResolveTariffRateUSDPerKWh reads the active rate from TariffProfile (/tp/1) and
-// its ConsumptionTariffInterval in the unified store, falling back to DefaultTariffRateUSDPerKWh.
-func (s *Service) ResolveTariffRateUSDPerKWh() float64 {
-	multExp := -3
-	if val, ok := s.repo.Get("tp:1"); ok {
-		if tp, ok := val.(*sep.TariffProfile); ok && tp.PricePowerOfTenMultiplier != nil {
-			multExp = int(*tp.PricePowerOfTenMultiplier)
+func (s *Service) device(owner string) string {
+	if s.reg != nil {
+		if id, ok := s.reg.LookupLFDIBySFDI(owner); ok {
+			return strings.ToUpper(id)
 		}
 	}
-	entries := s.repo.GetByPrefix("tp:1:rc:1:tti:1:cti:")
-	for _, entry := range entries {
-		if cti, ok := entry.Value.(*sep.ConsumptionTariffInterval); ok && cti.Price > 0 {
-			return float64(cti.Price) * math.Pow10(multExp)
-		}
-	}
-	return DefaultTariffRateUSDPerKWh
+	return ""
 }
 
-// expandTopologyForMRIDs copies topology and ensures FRQ mRIDs inherit the node mapping
-// of their owning device's LFDI or SFDI (so FeederAwareDispatcher.Schedule enforces limits
-// whether callers map by LFDI, SFDI, or FRQ mRID).
-func (s *Service) expandTopologyForMRIDs(topology FeederTopology, mridToOwner map[string]string) FeederTopology {
-	nodeByID := make(map[string]string, len(topology.Mappings))
-	for _, m := range topology.Mappings {
-		nodeByID[m.DeviceLFDI] = m.NodeID
-	}
+// Distinguish an omitted duration (the window default) from an invalid zero.
+// Validate seconds before converting to time.Duration to avoid overflow.
+type dispatchInput struct {
+	StartTime       time.Time       `json:"start_time"`
+	Duration        *time.Duration  `json:"duration"`
+	DurationSeconds *int64          `json:"duration_seconds"`
+	PowerKW         float64         `json:"power_kw"`
+	Window          string          `json:"window,omitempty"`
+	Topology        *FeederTopology `json:"topology,omitempty"`
+}
 
-	expanded := FeederTopology{
-		Capacities: append([]NodeCapacity(nil), topology.Capacities...),
-		Mappings:   append([]DeviceMapping(nil), topology.Mappings...),
+func (in dispatchInput) duration(fallback time.Duration) (time.Duration, error) {
+	d := fallback
+	if in.DurationSeconds != nil {
+		seconds := *in.DurationSeconds
+		if seconds <= 0 || seconds > int64(maxDispatchDuration/time.Second) {
+			return 0, fmt.Errorf("duration_seconds must be between 1 and 86400")
+		}
+		d = time.Duration(seconds) * time.Second
 	}
-	for mrid, ownerSFDI := range mridToOwner {
-		if _, exists := nodeByID[mrid]; exists {
-			continue
-		}
-		if node, ok := nodeByID[ownerSFDI]; ok {
-			expanded.Mappings = append(expanded.Mappings, DeviceMapping{DeviceLFDI: mrid, NodeID: node})
-			continue
-		}
-		if sfdiVal, err := strconv.ParseUint(ownerSFDI, 10, 64); err == nil {
-			padded := sep.FormatSFDIValue(sfdiVal)
-			if node, ok := nodeByID[padded]; ok {
-				expanded.Mappings = append(expanded.Mappings, DeviceMapping{DeviceLFDI: mrid, NodeID: node})
-				continue
-			}
-		}
-		if lfdi, ok := s.reg.LookupLFDIBySFDI(ownerSFDI); ok {
-			if node, ok := nodeByID[lfdi]; ok {
-				expanded.Mappings = append(expanded.Mappings, DeviceMapping{DeviceLFDI: mrid, NodeID: node})
-			}
-		}
+	if in.Duration != nil && (*in.Duration != 0 || in.DurationSeconds == nil) {
+		d = *in.Duration
 	}
-	return expanded
+	return d, validateDuration(d)
 }
 
 // HandleSchedule runs scheduling over live FlowReservationRequests in the unified store,
 // persists FlowReservationResponses (/frp/{id}) and DERControls (/derp/1/derc/{id}),
 // and returns the scheduled events as JSON.
 func (s *Service) HandleSchedule(w http.ResponseWriter, r *http.Request) {
-	var req ScheduleRequest
+	var req dispatchInput
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, fmt.Sprintf("invalid schedule request: %v", err), http.StatusBadRequest)
 		return
 	}
 
-	if req.Duration == 0 && req.DurationSeconds > 0 {
-		req.Duration = time.Duration(req.DurationSeconds) * time.Second
+	window := EIMWindow
+	fallback := 5 * time.Minute
+	switch req.Window {
+	case "day_ahead":
+		window = DayAheadWindow
+		fallback = 24 * time.Hour
+	case "", "eim":
+	default:
+		http.Error(w, "invalid scheduling window", 400)
+		return
 	}
+	duration, err := req.duration(fallback)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	resp, err := s.schedule(r.Context(), req, window, duration)
+	if err != nil {
+		log.Printf("operator: schedule: %v", err)
+		http.Error(w, "failed to schedule", 500)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Service) schedule(ctx context.Context, req dispatchInput, window ScheduleWindow, duration time.Duration) (ScheduleResponse, error) {
+	s.mutations.Lock()
+	defer s.mutations.Unlock()
 	if req.StartTime.IsZero() {
 		req.StartTime = s.Clock().Now().Truncate(time.Minute)
 	}
-	if req.Duration <= 0 {
-		if req.Window == "day_ahead" {
-			req.Duration = 24 * time.Hour
-		} else {
-			req.Duration = 5 * time.Minute
-		}
+	if window == DayAheadWindow {
+		req.StartTime = req.StartTime.Truncate(time.Hour)
 	}
-
-	// Collect all live FlowReservationRequests from the unified store, remembering each owner SFDI.
-	var requests []*sep.FlowReservationRequest
-	mridToOwner := make(map[string]string)
-	mridToReq := make(map[string]*sep.FlowReservationRequest)
-
-	entries, err := s.repo.GetAllEntriesWithError()
+	gridReq := GridServiceRequest{StartTime: req.StartTime, Duration: duration, PowerKW: req.PowerKW}
+	scheduler := NewScheduler(nil)
+	scheduler.owners = make(map[*sep.FlowReservationRequest]string)
+	scheduler.devices = make(map[string]string)
+	byKey := make(map[requestKey]*sep.FlowReservationRequest)
+	err := s.repo.VisitPrefix(ctx, "frq:", func(entry store.Entry) {
+		f, ok := entry.Value.(*sep.FlowReservationRequest)
+		if !ok || entry.OwnerID == "" || !eligibleBid(f, gridReq) {
+			return
+		}
+		key := requestKey{entry.OwnerID, *f.MRID.HexBinary128}
+		scheduler.owners[f] = key.owner
+		scheduler.Requests = append(scheduler.Requests, f)
+		byKey[key] = f
+	})
 	if err != nil {
-		log.Printf("operator: read operational data: %v", err)
-		http.Error(w, "failed to load operational data", http.StatusInternalServerError)
-		return
+		return ScheduleResponse{}, err
 	}
-	for _, entry := range entries {
-		frq, ok := entry.Value.(*sep.FlowReservationRequest)
-		if !ok || frq == nil {
-			continue
-		}
-		requests = append(requests, frq)
-		if frq.IdentifiedObject != nil && frq.MRID != nil && frq.MRID.HexBinary128 != nil {
-			mrid := *frq.MRID.HexBinary128
-			mridToOwner[mrid] = entry.OwnerID
-			mridToReq[mrid] = frq
-		}
+	for key := range byKey {
+		scheduler.devices[key.owner] = s.device(key.owner)
 	}
-
-	gridReq := GridServiceRequest{
-		StartTime: req.StartTime,
-		Duration:  req.Duration,
-		PowerKW:   req.PowerKW,
+	var topology FeederTopology
+	if req.Topology != nil {
+		topology = *req.Topology
 	}
-
-	scheduler := NewScheduler(requests)
-	var events []ScheduledEvent
-	var schedErr error
-
-	switch {
-	case req.Topology != nil:
-		expanded := s.expandTopologyForMRIDs(*req.Topology, mridToOwner)
-		dispatcher := NewFeederAwareDispatcher(scheduler, nil, expanded)
-		events, schedErr = dispatcher.Schedule(gridReq)
-	case req.Window == "day_ahead":
-		events, schedErr = scheduler.ScheduleDayAhead(req.StartTime)
-	default:
-		events, schedErr = scheduler.Schedule(gridReq)
-	}
-
+	events, schedErr := NewFeederAwareDispatcher(scheduler, nil, topology).schedule(gridReq, window)
+	batch := make([]store.Entry, 0, 2*len(events))
 	now := sep.TimeType(s.Clock().Unix())
 
 	// Persist corresponding FlowReservationResponse and DERControl records for each scheduled event.
 	for i := range events {
 		ev := &events[i]
-		mrid := ev.DeviceLFDI
-		ownerSFDI := mridToOwner[mrid]
-		if ownerSFDI == "" {
-			continue
-		}
-		if lfdi, ok := s.reg.LookupLFDIBySFDI(ownerSFDI); ok {
-			ev.DeviceLFDI = lfdi
-		}
-
+		mrid, ownerSFDI := ev.key.mrid, ev.key.owner
 		// Ensure Href and ResponseRequired attributes are populated on DERControl.
 		if ev.Control != nil && ev.Control.RandomizableEvent != nil && ev.Control.RandomizableEvent.Event != nil &&
 			ev.Control.RandomizableEvent.Event.RespondableSubscribableIdentifiedObject != nil {
@@ -456,14 +440,10 @@ func (s *Service) HandleSchedule(w http.ResponseWriter, r *http.Request) {
 		}
 
 		dercKey := fmt.Sprintf("derc:%s:%s", ownerSFDI, mrid)
-		if err := s.repo.SetWithOwner(dercKey, ev.Control, ownerSFDI); err != nil {
-			log.Printf("operator: failed to persist DERControl %s: %v", dercKey, err)
-			http.Error(w, "failed to persist scheduled DERControl", http.StatusInternalServerError)
-			return
-		}
+		batch = append(batch, store.Entry{Key: dercKey, OwnerID: ownerSFDI, Value: ev.Control})
 
 		// Build and persist matching FlowReservationResponse (/frp/<mrid>).
-		frq := mridToReq[mrid]
+		frq := byKey[ev.key]
 		respMRID := sep.NormalizeMRID("frp-" + mrid)
 		subjMRID := sep.NormalizeMRID(mrid)
 		var interval *sep.DateTimeInterval
@@ -503,13 +483,12 @@ func (s *Service) HandleSchedule(w http.ResponseWriter, r *http.Request) {
 		}
 
 		frpKey := fmt.Sprintf("frp:%s:%s", ownerSFDI, mrid)
-		if err := s.repo.SetWithOwner(frpKey, frp, ownerSFDI); err != nil {
-			log.Printf("operator: failed to persist FlowReservationResponse %s: %v", frpKey, err)
-			http.Error(w, "failed to persist FlowReservationResponse", http.StatusInternalServerError)
-			return
-		}
+		batch = append(batch, store.Entry{Key: frpKey, OwnerID: ownerSFDI, Value: frp})
 	}
 
+	if err := s.repo.WriteBatch(ctx, batch); err != nil {
+		return ScheduleResponse{}, err
+	}
 	resp := ScheduleResponse{
 		ScheduledCount: len(events),
 		Events:         events,
@@ -519,8 +498,7 @@ func (s *Service) HandleSchedule(w http.ResponseWriter, r *http.Request) {
 		log.Printf("operator: scheduling warning: %v", schedErr)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp)
+	return resp, nil
 }
 
 // HandleDR reads live LoadShedAvailability (/edev/{id}/lsl) records from the unified store,
@@ -528,82 +506,68 @@ func (s *Service) HandleSchedule(w http.ResponseWriter, r *http.Request) {
 // persists scheduled EndDeviceControl records for Blackstart cold-load pickup / Reserve dispatch,
 // and returns the scheduled DR events as JSON.
 func (s *Service) HandleDR(w http.ResponseWriter, r *http.Request) {
-	var req DRRequest
+	var req dispatchInput
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, fmt.Sprintf("invalid DR request: %v", err), http.StatusBadRequest)
 		return
 	}
 
-	if req.Duration == 0 && req.DurationSeconds > 0 {
-		req.Duration = time.Duration(req.DurationSeconds) * time.Second
+	duration, err := req.duration(15 * time.Minute)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
 	}
+	resp, err := s.dispatchDR(r.Context(), req, duration)
+	if err != nil {
+		log.Printf("operator: DR: %v", err)
+		http.Error(w, "failed to dispatch DR", 500)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Service) dispatchDR(ctx context.Context, req dispatchInput, duration time.Duration) (DRResponse, error) {
+	s.mutations.Lock()
+	defer s.mutations.Unlock()
 	if req.StartTime.IsZero() {
 		req.StartTime = s.Clock().Now().Truncate(time.Minute)
-	}
-	if req.Duration <= 0 {
-		req.Duration = 15 * time.Minute
 	}
 
 	// Collect live LoadShedAvailability records from the unified store.
 	availability := make(map[string]*sep.LoadShedAvailability)
 	lfdiToOwner := make(map[string]string)
 
-	entries, err := s.repo.GetAllEntriesWithError()
-	if err != nil {
-		log.Printf("operator: read operational data: %v", err)
-		http.Error(w, "failed to load operational data", http.StatusInternalServerError)
-		return
-	}
-	for _, entry := range entries {
+	err := s.repo.VisitPrefix(ctx, "lsa:", func(entry store.Entry) {
 		lsa, ok := entry.Value.(*sep.LoadShedAvailability)
 		if !ok || lsa == nil || entry.OwnerID == "" {
-			continue
+			return
 		}
 		devID := entry.OwnerID
-		if lfdi, ok := s.reg.LookupLFDIBySFDI(entry.OwnerID); ok && lfdi != "" {
+		if lfdi := s.device(entry.OwnerID); lfdi != "" {
 			devID = lfdi
 		}
 		availability[devID] = lsa
 		lfdiToOwner[devID] = entry.OwnerID
+	})
+	if err != nil {
+		return DRResponse{}, err
 	}
 
 	drSched := NewDRScheduler(availability)
 	gridReq := GridServiceRequest{
 		StartTime: req.StartTime,
-		Duration:  req.Duration,
+		Duration:  duration,
 		PowerKW:   req.PowerKW,
 	}
 
-	var events []ScheduledDREvent
-	var drErr error
+	drSched.owners = lfdiToOwner
+	var topology FeederTopology
 	if req.Topology != nil {
-		// Normalize topology mappings so SFDI-keyed entries also resolve by LFDI.
-		expanded := FeederTopology{
-			Capacities: append([]NodeCapacity(nil), req.Topology.Capacities...),
-			Mappings:   append([]DeviceMapping(nil), req.Topology.Mappings...),
-		}
-		nodeByKey := make(map[string]string, len(req.Topology.Mappings))
-		for _, m := range req.Topology.Mappings {
-			nodeByKey[m.DeviceLFDI] = m.NodeID
-		}
-		for lfdi, ownerSFDI := range lfdiToOwner {
-			if _, exists := nodeByKey[lfdi]; exists {
-				continue
-			}
-			if node, ok := nodeByKey[ownerSFDI]; ok {
-				expanded.Mappings = append(expanded.Mappings, DeviceMapping{DeviceLFDI: lfdi, NodeID: node})
-			} else if sfdiVal, err := strconv.ParseUint(ownerSFDI, 10, 64); err == nil {
-				if node, ok := nodeByKey[sep.FormatSFDIValue(sfdiVal)]; ok {
-					expanded.Mappings = append(expanded.Mappings, DeviceMapping{DeviceLFDI: lfdi, NodeID: node})
-				}
-			}
-		}
-		dispatcher := NewFeederAwareDispatcher(nil, drSched, expanded)
-		events, drErr = dispatcher.ScheduleDR(gridReq)
-	} else {
-		events, drErr = drSched.ScheduleDR(gridReq)
+		topology = *req.Topology
 	}
-
+	events, drErr := NewFeederAwareDispatcher(nil, drSched, topology).ScheduleDR(gridReq)
+	batch := make([]store.Entry, 0, len(events))
 	now := sep.TimeType(s.Clock().Unix())
 	for i := range events {
 		ev := &events[i]
@@ -640,13 +604,12 @@ func (s *Service) HandleDR(w http.ResponseWriter, r *http.Request) {
 
 		// Persist EndDeviceControl so GET /dr/1/edc and GET /dr/1/actedc serve it.
 		edcKey := fmt.Sprintf("edc:%s:%s", ownerSFDI, mrid)
-		if err := s.repo.SetWithOwner(edcKey, ev.Control, ownerSFDI); err != nil {
-			log.Printf("operator: failed to persist EndDeviceControl %s: %v", edcKey, err)
-			http.Error(w, "failed to persist scheduled EndDeviceControl", http.StatusInternalServerError)
-			return
-		}
+		batch = append(batch, store.Entry{Key: edcKey, OwnerID: ownerSFDI, Value: ev.Control})
 	}
 
+	if err := s.repo.WriteBatch(ctx, batch); err != nil {
+		return DRResponse{}, err
+	}
 	resp := DRResponse{
 		ScheduledCount: len(events),
 		Events:         events,
@@ -656,164 +619,17 @@ func (s *Service) HandleDR(w http.ResponseWriter, r *http.Request) {
 		log.Printf("operator: DR scheduling warning: %v", drErr)
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(resp)
+	return resp, nil
 }
 
-// HandleSettlement evaluates live DERControls against live MirrorUsagePoint readings in the
-// unified store using the TariffProfile rate, writes Bill (CustomerAccount, CustomerAgreement,
-// BillingPeriod, HistoricalReading) and PPY (Prepayment, AccountBalance, CreditRegister)
-// resources back into the store, and returns the settlement summary as JSON.
-func (s *Service) HandleSettlement(w http.ResponseWriter, r *http.Request) {
-	var req SettlementRequest
-	if r.Body != nil {
-		body, err := io.ReadAll(r.Body)
-		if err == nil && len(body) > 0 {
-			if decErr := json.Unmarshal(body, &req); decErr != nil {
-				http.Error(w, fmt.Sprintf("invalid settlement request: %v", decErr), http.StatusBadRequest)
-				return
-			}
-		}
-	}
-
-	rate := req.RateUSDPerKWh
-	if rate <= 0 {
-		rate = s.ResolveTariffRateUSDPerKWh()
-	}
-
-	// Flush and fetch MUP readings across all owners once for Phase 5 settlement.
-	mupRowsByOwner, err := s.repo.GetAllMUPReadingsByOwner()
-	if err != nil {
-		log.Printf("operator: failed to load mup_readings for settlement: %v", err)
-		http.Error(w, "failed to load mup readings", http.StatusInternalServerError)
-		return
-	}
-
-	// Group live DERControls and MirrorUsagePoints by owner SFDI.
-	controlsByOwner := make(map[string][]*sep.DERControl)
-	mupsByOwner := make(map[string][]*sep.MirrorUsagePoint)
-	ownersSet := make(map[string]struct{})
-	attachedMUPs := make(map[string]map[string]bool)
-
-	entries, err := s.repo.GetAllEntriesWithError()
-	if err != nil {
-		log.Printf("operator: read operational data: %v", err)
-		http.Error(w, "failed to load operational data", http.StatusInternalServerError)
-		return
-	}
-	for _, entry := range entries {
-		if entry.OwnerID == "" || entry.OwnerID == "global" {
-			continue
-		}
-		switch v := entry.Value.(type) {
-		case *sep.DERControl:
-			controlsByOwner[entry.OwnerID] = append(controlsByOwner[entry.OwnerID], v)
-			ownersSet[entry.OwnerID] = struct{}{}
-		case *sep.MirrorUsagePoint:
-			clone := *v
-			parts := strings.SplitN(entry.Key, ":", 3)
-			if len(parts) == 3 {
-				mupID := parts[2]
-				if ownerMUPs := mupRowsByOwner[entry.OwnerID]; ownerMUPs != nil {
-					if rows := ownerMUPs[mupID]; len(rows) > 0 {
-						clone.MirrorMeterReading = store.ReconstructMirrorMeterReadings(rows)
-						if attachedMUPs[entry.OwnerID] == nil {
-							attachedMUPs[entry.OwnerID] = make(map[string]bool)
-						}
-						attachedMUPs[entry.OwnerID][mupID] = true
-					}
-				}
-			}
-			mupsByOwner[entry.OwnerID] = append(mupsByOwner[entry.OwnerID], &clone)
-			ownersSet[entry.OwnerID] = struct{}{}
-		}
-	}
-
-	// Attach any mup_readings whose owner/mupID did not have a kv header entry.
-	for ownerID, mupMap := range mupRowsByOwner {
-		if ownerID == "" || ownerID == "global" {
-			continue
-		}
-		for mupID, rows := range mupMap {
-			if len(rows) == 0 || (attachedMUPs[ownerID] != nil && attachedMUPs[ownerID][mupID]) {
-				continue
-			}
-			mupsByOwner[ownerID] = append(mupsByOwner[ownerID], &sep.MirrorUsagePoint{
-				MirrorMeterReading: store.ReconstructMirrorMeterReadings(rows),
-			})
-			ownersSet[ownerID] = struct{}{}
-		}
-	}
-
-	// Filter to a specific device if requested.
-	targetOwners := make([]string, 0, len(ownersSet))
-	if req.DeviceSFDI != "" {
-		if sfdiVal, err := strconv.ParseUint(req.DeviceSFDI, 10, 64); err == nil {
-			targetOwners = append(targetOwners, strconv.FormatUint(sfdiVal, 10))
-		} else {
-			targetOwners = append(targetOwners, req.DeviceSFDI)
-		}
-	} else if req.DeviceLFDI != "" {
-		if sfdiVal, err := sep.ToSFDI(req.DeviceLFDI); err == nil {
-			targetOwners = append(targetOwners, strconv.FormatUint(sfdiVal, 10))
-		}
-	} else {
-		for owner := range ownersSet {
-			targetOwners = append(targetOwners, owner)
-		}
-		sort.Strings(targetOwners)
-	}
-
-	now := sep.TimeType(s.Clock().Unix())
-	records := make([]SettlementRecord, 0, len(targetOwners))
-
-	for _, ownerSFDI := range targetOwners {
-		lfdi := req.DeviceLFDI
-		if resolved, ok := s.reg.LookupLFDIBySFDI(ownerSFDI); ok {
-			lfdi = resolved
-		}
-		if lfdi == "" {
-			for _, mup := range mupsByOwner[ownerSFDI] {
-				if mup != nil && mup.DeviceLFDI != "" {
-					lfdi = string(mup.DeviceLFDI)
-					break
-				}
-			}
-		}
-
-		report := s.settlement.CalculateSettlement(lfdi, controlsByOwner[ownerSFDI], mupsByOwner[ownerSFDI], rate)
-		if sfdiVal, err := strconv.ParseUint(ownerSFDI, 10, 64); err == nil {
-			report.DeviceSFDI = sep.FormatSFDIValue(sfdiVal)
-		} else {
-			report.DeviceSFDI = ownerSFDI
-		}
-
-		creditMilliUSD := int64(math.Round(report.CreditUSD * 1000.0))
-
-		rec, err := s.persistSettlement20305(ownerSFDI, lfdi, report, creditMilliUSD, now)
-		if err != nil {
-			log.Printf("operator: failed to persist settlement for %s: %v", ownerSFDI, err)
-			http.Error(w, "failed to persist settlement records", http.StatusInternalServerError)
-			return
-		}
-		records = append(records, rec)
-	}
-
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(SettlementResponse{
-		RateUSDPerKWh: rate,
-		TariffHref:    "/tp/1",
-		Records:       records,
-	})
+func settlementID(runID, owner, lfdi string) string {
+	return sep.NormalizeMRID("settlement/" + runID + "/" + owner + "/" + lfdi)
 }
 
-func (s *Service) persistSettlement20305(
-	ownerSFDI string,
-	lfdi string,
-	report PerformanceReport,
-	creditMilliUSD int64,
-	now sep.TimeType,
-) (SettlementRecord, error) {
+func settlementResources(batch *[]store.Entry, runID string, period sep.DateTimeInterval, ownerSFDI string, report PerformanceReport, total int64, writeAccount bool) SettlementRecord {
+	lfdi := report.DeviceLFDI
+	now := *period.Start + int64(period.Duration)
+	creditMilliUSD := int64(math.Round(report.CreditUSD * 1000))
 	acctHref := "/bill/" + ownerSFDI
 	caHref := acctHref + "/ca/1"
 	actBPHref := caHref + "/actbp"
@@ -827,67 +643,89 @@ func (s *Service) persistSettlement20305(
 	mult := sep.PowerOfTenMultiplierType(-3) // 10^-3 USD (millidollars)
 	currency := sep.CurrencyCode(840)        // USD
 
-	// 1. CustomerAccount (/bill/<sfdi>)
-	acctMRID := sep.NormalizeMRID("bill-" + ownerSFDI)
-	acct := &sep.CustomerAccount{
-		IdentifiedObject: &sep.IdentifiedObject{
-			Resource:    &sep.Resource{HrefAttr: acctHref},
-			MRID:        &sep.MRIDType{HexBinary128: &acctMRID},
-			Description: "EGoT DER Settlement Account",
-		},
-		Currency:                  840,
-		CustomerAccount:           ownerSFDI,
-		CustomerName:              lfdi,
-		PricePowerOfTenMultiplier: &mult,
-		CustomerAgreementListLink: &sep.CustomerAgreementListLink{
-			ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: acctHref + "/ca"}},
-		},
-	}
-	if err := s.repo.SetWithOwner(fmt.Sprintf("bill:%s:acct", ownerSFDI), acct, ownerSFDI); err != nil {
-		return SettlementRecord{}, err
-	}
+	if writeAccount {
+		// 1. CustomerAccount (/bill/<sfdi>)
+		acctMRID := sep.NormalizeMRID("bill-" + ownerSFDI)
+		acct := &sep.CustomerAccount{
+			IdentifiedObject: &sep.IdentifiedObject{
+				Resource:    &sep.Resource{HrefAttr: acctHref},
+				MRID:        &sep.MRIDType{HexBinary128: &acctMRID},
+				Description: "EGoT DER Settlement Account",
+			},
+			Currency:                  840,
+			CustomerAccount:           ownerSFDI,
+			CustomerName:              ownerSFDI,
+			PricePowerOfTenMultiplier: &mult,
+			CustomerAgreementListLink: &sep.CustomerAgreementListLink{
+				ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: acctHref + "/ca"}},
+			},
+		}
+		*batch = append(*batch, store.Entry{Key: fmt.Sprintf("bill:%s:acct", ownerSFDI), OwnerID: ownerSFDI, Value: acct})
 
-	// 2. CustomerAgreement (/bill/<sfdi>/ca/1)
-	caMRID := sep.NormalizeMRID("ca-" + ownerSFDI + "-1")
-	ca := &sep.CustomerAgreement{
-		IdentifiedObject: &sep.IdentifiedObject{
-			Resource:    &sep.Resource{HrefAttr: caHref},
-			MRID:        &sep.MRIDType{HexBinary128: &caMRID},
-			Description: "EGoT Settlement Agreement",
-		},
-		ActiveBillingPeriodListLink: &sep.ActiveBillingPeriodListLink{
-			ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: actBPHref}},
-		},
-		BillingPeriodListLink: &sep.BillingPeriodListLink{
-			ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: bpListHref}},
-		},
-		HistoricalReadingListLink: &sep.HistoricalReadingListLink{
-			ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: verListHref}},
-		},
-		TariffProfileLink: &sep.TariffProfileLink{Link: &sep.Link{HrefAttr: "/tp/1"}},
-		PrepaymentLink:    &sep.PrepaymentLink{Link: &sep.Link{HrefAttr: ppyHref}},
-		ServiceAccount:    ownerSFDI,
-	}
-	if err := s.repo.SetWithOwner(fmt.Sprintf("bill:%s:ca:1", ownerSFDI), ca, ownerSFDI); err != nil {
-		return SettlementRecord{}, err
-	}
+		// 2. CustomerAgreement (/bill/<sfdi>/ca/1)
+		caMRID := sep.NormalizeMRID("ca-" + ownerSFDI + "-1")
+		ca := &sep.CustomerAgreement{
+			IdentifiedObject: &sep.IdentifiedObject{
+				Resource:    &sep.Resource{HrefAttr: caHref},
+				MRID:        &sep.MRIDType{HexBinary128: &caMRID},
+				Description: "EGoT Settlement Agreement",
+			},
+			ActiveBillingPeriodListLink: &sep.ActiveBillingPeriodListLink{
+				ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: actBPHref}},
+			},
+			BillingPeriodListLink: &sep.BillingPeriodListLink{
+				ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: bpListHref}},
+			},
+			HistoricalReadingListLink: &sep.HistoricalReadingListLink{
+				ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: verListHref}},
+			},
+			TariffProfileLink: &sep.TariffProfileLink{Link: &sep.Link{HrefAttr: "/tp/1"}},
+			PrepaymentLink:    &sep.PrepaymentLink{Link: &sep.Link{HrefAttr: ppyHref}},
+			ServiceAccount:    ownerSFDI,
+		}
+		*batch = append(*batch, store.Entry{Key: fmt.Sprintf("bill:%s:ca:1", ownerSFDI), OwnerID: ownerSFDI, Value: ca})
 
-	// 3. BillingPeriod (/bill/<sfdi>/ca/1/bp/1, returned on /actbp)
-	bp := &sep.BillingPeriod{
-		Resource:        &sep.Resource{HrefAttr: bpHref},
-		BillToDate:      creditMilliUSD,
-		StatusTimeStamp: &now,
-		Interval: &sep.DateTimeInterval{
-			Start:    &now,
-			Duration: 3600,
-		},
-	}
-	if err := s.repo.SetWithOwner(fmt.Sprintf("bill:%s:ca:1:bp:1", ownerSFDI), bp, ownerSFDI); err != nil {
-		return SettlementRecord{}, err
-	}
+		// 3. BillingPeriod (/bill/<sfdi>/ca/1/bp/1, returned on /actbp)
+		bp := &sep.BillingPeriod{
+			Resource:        &sep.Resource{HrefAttr: bpHref},
+			BillToDate:      total,
+			StatusTimeStamp: &now,
+			Interval:        &period,
+		}
+		*batch = append(*batch, store.Entry{Key: fmt.Sprintf("bill:%s:ca:1:bp:1", ownerSFDI), OwnerID: ownerSFDI, Value: bp})
 
-	// 4. HistoricalReading (/bill/<sfdi>/ca/1/ver/<idx>)
-	verID := sep.NewID()
+		// 4. Prepayment (/ppy/<sfdi>), AccountBalance (/ppy/<sfdi>/ab), CreditRegister (/ppy/<sfdi>/cr/<idx>)
+		ppyMRID := sep.NormalizeMRID("ppy-" + ownerSFDI)
+		ppyMode := sep.PrepayModeType(1) // Credit / ESI wallet
+		ppy := &sep.Prepayment{
+			PrepayOperationStatusLink:          &sep.PrepayOperationStatusLink{Link: sep.NewLink(ppyHref + "/os")},
+			SupplyInterruptionOverrideListLink: &sep.SupplyInterruptionOverrideListLink{ListLink: sep.NewListLink(sep.NewLink(ppyHref+"/si"), 0)},
+			IdentifiedObject: &sep.IdentifiedObject{
+				Resource:    &sep.Resource{HrefAttr: ppyHref},
+				MRID:        &sep.MRIDType{HexBinary128: &ppyMRID},
+				Description: "EGoT DER Settlement Wallet",
+			},
+			AccountBalanceLink:     &sep.AccountBalanceLink{Link: &sep.Link{HrefAttr: abHref}},
+			CreditRegisterListLink: &sep.CreditRegisterListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: crListHref}}},
+			PrepayMode:             &ppyMode,
+		}
+		*batch = append(*batch, store.Entry{Key: fmt.Sprintf("ppy:%s:acct", ownerSFDI), OwnerID: ownerSFDI, Value: ppy})
+
+		creditStatus := sep.CreditStatusType(0) // OK
+		ab := &sep.AccountBalance{
+			Resource: &sep.Resource{HrefAttr: abHref},
+			AvailableCredit: &sep.AccountingUnit{
+				MonetaryUnit: &currency,
+				Multiplier:   mult,
+				Value:        int(total),
+			},
+			CreditStatus: &creditStatus,
+		}
+		*batch = append(*batch, store.Entry{Key: fmt.Sprintf("ppy:%s:ab", ownerSFDI), OwnerID: ownerSFDI, Value: ab})
+
+	}
+	// 5. HistoricalReading (/bill/<sfdi>/ca/1/ver/<idx>)
+	verID := settlementID(runID, ownerSFDI, lfdi)
 	verHref := verListHref + "/" + verID
 	verMRID := sep.NormalizeMRID(fmt.Sprintf("settle-%s-%s", ownerSFDI, verID))
 	verDesc := fmt.Sprintf("kWh=%.2f credit_milli_usd=%d", report.EnergyDelivered, creditMilliUSD)
@@ -908,42 +746,7 @@ func (s *Service) persistSettlement20305(
 			},
 		},
 	}
-	if err := s.repo.SetWithOwner(fmt.Sprintf("bill:%s:ca:1:ver:%s", ownerSFDI, verID), hr, ownerSFDI); err != nil {
-		return SettlementRecord{}, err
-	}
-
-	// 5. Prepayment (/ppy/<sfdi>), AccountBalance (/ppy/<sfdi>/ab), CreditRegister (/ppy/<sfdi>/cr/<idx>)
-	ppyMRID := sep.NormalizeMRID("ppy-" + ownerSFDI)
-	ppyMode := sep.PrepayModeType(1) // Credit / ESI wallet
-	ppy := &sep.Prepayment{
-		PrepayOperationStatusLink:          &sep.PrepayOperationStatusLink{Link: sep.NewLink(ppyHref + "/os")},
-		SupplyInterruptionOverrideListLink: &sep.SupplyInterruptionOverrideListLink{ListLink: sep.NewListLink(sep.NewLink(ppyHref+"/si"), 0)},
-		IdentifiedObject: &sep.IdentifiedObject{
-			Resource:    &sep.Resource{HrefAttr: ppyHref},
-			MRID:        &sep.MRIDType{HexBinary128: &ppyMRID},
-			Description: "EGoT DER Settlement Wallet",
-		},
-		AccountBalanceLink:     &sep.AccountBalanceLink{Link: &sep.Link{HrefAttr: abHref}},
-		CreditRegisterListLink: &sep.CreditRegisterListLink{ListLink: &sep.ListLink{Link: &sep.Link{HrefAttr: crListHref}}},
-		PrepayMode:             &ppyMode,
-	}
-	if err := s.repo.SetWithOwner(fmt.Sprintf("ppy:%s:acct", ownerSFDI), ppy, ownerSFDI); err != nil {
-		return SettlementRecord{}, err
-	}
-
-	creditStatus := sep.CreditStatusType(0) // OK
-	ab := &sep.AccountBalance{
-		Resource: &sep.Resource{HrefAttr: abHref},
-		AvailableCredit: &sep.AccountingUnit{
-			MonetaryUnit: &currency,
-			Multiplier:   mult,
-			Value:        int(creditMilliUSD),
-		},
-		CreditStatus: &creditStatus,
-	}
-	if err := s.repo.SetWithOwner(fmt.Sprintf("ppy:%s:ab", ownerSFDI), ab, ownerSFDI); err != nil {
-		return SettlementRecord{}, err
-	}
+	*batch = append(*batch, store.Entry{Key: fmt.Sprintf("bill:%s:ca:1:ver:%s", ownerSFDI, verID), OwnerID: ownerSFDI, Value: hr})
 
 	crMRID := sep.NormalizeMRID(fmt.Sprintf("cr-%s-%s", ownerSFDI, verID))
 	crDesc := fmt.Sprintf("Settlement credit $%.4f", report.CreditUSD)
@@ -963,9 +766,7 @@ func (s *Service) persistSettlement20305(
 		},
 		EffectiveTime: &now,
 	}
-	if err := s.repo.SetWithOwner(fmt.Sprintf("ppy:%s:cr:%s", ownerSFDI, verID), cr, ownerSFDI); err != nil {
-		return SettlementRecord{}, err
-	}
+	*batch = append(*batch, store.Entry{Key: fmt.Sprintf("ppy:%s:cr:%s", ownerSFDI, verID), OwnerID: ownerSFDI, Value: cr})
 
 	return SettlementRecord{
 		PerformanceReport:     report,
@@ -974,5 +775,5 @@ func (s *Service) persistSettlement20305(
 		HistoricalReadingHref: verHref,
 		AccountBalanceHref:    abHref,
 		CreditMilliUSD:        creditMilliUSD,
-	}, nil
+	}
 }
