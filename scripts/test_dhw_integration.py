@@ -500,15 +500,19 @@ class TestDHWPhysicsAndDisaggregation(unittest.TestCase):
         cfg["spatial_mode"] = "clustered"
         cfg["peer_alpha"] = 0.70
         cfg["pair_bess_with_pv"] = True
-        cfg["mtls_mode"] = "hems_per_home"
+        cfg["mtls_mode"] = "per_der"
         cfg["seed"] = 20305
 
-        topo_a = gen_topology.distribute_fleet_on_graph(graph, cfg, ssl_dir="")
-        topo_b = gen_topology.distribute_fleet_on_graph(graph, cfg, ssl_dir="")
+        with tempfile.TemporaryDirectory() as ssl_dir:
+            with self.assertRaisesRegex(ValueError, "Insufficient"):
+                gen_topology.distribute_fleet_on_graph(graph, cfg, ssl_dir)
+            generate_ephemeral_pki(ssl_dir, num_clients=6 * 200)
+            topo_a = gen_topology.distribute_fleet_on_graph(graph, cfg, ssl_dir)
+            topo_b = gen_topology.distribute_fleet_on_graph(graph, cfg, ssl_dir)
         self.assertEqual(topo_a, topo_b)
         self.assertEqual(len(topo_a["houses"]), 200)
         self.assertTrue(all(h["dhw_profile"]["enabled"] for h in topo_a["houses"].values()))
-        self.assertEqual(topo_a["mtls_mode"], "hems_per_home")
+        self.assertEqual(topo_a["mtls_mode"], "per_der")
 
         pv_houses = {d["house_id"] for d in topo_a["ders"].values() if d["der_type"] == "pv"}
         bess_houses = {d["house_id"] for d in topo_a["ders"].values() if d["der_type"] == "battery"}
@@ -516,11 +520,8 @@ class TestDHWPhysicsAndDisaggregation(unittest.TestCase):
         self.assertEqual(len(bess_houses), 20)
         self.assertTrue(bess_houses.issubset(pv_houses))
 
-        # Verify HEMS-per-home shares one client cert across all DERs in the same house
-        certs_by_house: dict[str, set[str]] = {}
-        for d in topo_a["ders"].values():
-            certs_by_house.setdefault(d["house_id"], set()).add(d["cert"])
-        self.assertTrue(all(len(cset) == 1 for cset in certs_by_house.values()))
+        for identity in ("cert", "lfdi", "sfdi"):
+            self.assertEqual(len({d[identity] for d in topo_a["ders"].values()}), len(topo_a["ders"]))
 
 
 if __name__ == "__main__":

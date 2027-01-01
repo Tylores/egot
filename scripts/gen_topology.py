@@ -12,7 +12,7 @@ Supports two modes:
    - Literature-backed adoption horizons (RECS Baseline, 2030 Mid-Electrification, 2040 High-DER)
    - Uniform Random vs. Clustered Peer-Effect lateral placement (Bollinger & Gillingham 2012)
    - Preferential BESS-with-PV pairing and 100% ``dhw-event-gen`` Option B per-house config
-   - ``hems_per_home`` (1 gateway / home) vs. ``per_der`` (1 client / DER) mTLS assignment
+   - ``per_der`` (1 client / DER) mTLS assignment
 """
 
 from __future__ import annotations
@@ -174,7 +174,7 @@ def default_fleet_distribution_config(preset: str = "mid_2030") -> Dict[str, Any
         "peer_alpha": 0.70,
         "pair_bess_with_pv": True,
         "enforce_all_dhw": True,
-        "mtls_mode": "hems_per_home",
+        "mtls_mode": "per_der",
         "seed": 20305,
         "climate_location": "Denver Intl AP, CO",
         "start_day": 180,
@@ -210,7 +210,7 @@ def normalize_fleet_distribution_config(raw: Optional[Dict[str, Any]]) -> Dict[s
     cfg["enforce_all_dhw"] = True
     if raw.get("mtls_mode"):
         mm = str(raw["mtls_mode"]).strip().lower()
-        if mm not in ("hems_per_home", "per_der"):
+        if mm != "per_der":
             raise ValueError(f"Invalid mtls_mode {mm!r}")
         cfg["mtls_mode"] = mm
     if raw.get("seed") is not None:
@@ -462,16 +462,21 @@ def _build_clustered_weights(
     return [lat_w.get(lat, 1.0) for lat in home_laterals]
 
 
-def _scan_cert_ids(ssl_dir: str) -> Dict[str, Tuple[str, str]]:
-    out: Dict[str, Tuple[str, str]] = {}
-    if not ssl_dir or not os.path.isdir(ssl_dir):
-        return out
-    for path in sorted(glob.glob(os.path.join(ssl_dir, "client-*.crt"))):
-        try:
-            out[f"ssl/{os.path.basename(path)}"] = derive_ids_from_cert(path)
-        except Exception:  # noqa: BLE001
-            continue
-    return out
+def validate_identities(identities):
+    """Reject aliases, including copies of one leaf under different filenames."""
+    seen = {}
+    for device, cert, lfdi, sfdi in identities:
+        if not device or not cert or not lfdi or not sfdi:
+            raise ValueError(f"Missing identity for {device}")
+        for field, value in (("certificate", os.path.realpath(cert)), ("LFDI", lfdi.upper()), ("SFDI", int(sfdi))):
+            key = field, value
+            if key in seen:
+                raise ValueError(f"Duplicate {field} for {device} and {seen[key]}")
+            seen[key] = device
+
+
+def _validate_manifest(ders):
+    validate_identities((key, d["cert"], d["lfdi"], d["sfdi"]) for key, d in ders.items())
 
 
 def distribute_fleet_on_graph(
@@ -561,25 +566,15 @@ def distribute_fleet_on_graph(
                 adopted[idx] = True
         adopted_by_cat[key] = adopted
 
-    cert_cache = _scan_cert_ids(ssl_dir)
     ders: Dict[str, Dict[str, Any]] = {}
-    home_cert_idx: Dict[str, int] = {}
-    next_cert_idx = 1
+    paths = sorted(glob.glob(os.path.join(ssl_dir, "client-*.crt"))) if ssl_dir else []
 
-    def _assign_cert(hid: str) -> Tuple[str, str, str, str]:
-        nonlocal next_cert_idx
-        if cfg["mtls_mode"] == "hems_per_home":
-            if hid not in home_cert_idx:
-                home_cert_idx[hid] = next_cert_idx
-                next_cert_idx += 1
-            idx = home_cert_idx[hid]
-        else:
-            idx = next_cert_idx
-            next_cert_idx += 1
-        cert_rel = f"ssl/client-{idx:04d}.crt"
-        key_rel = f"ssl/client-{idx:04d}.key"
-        lfdi, sfdi = cert_cache.get(cert_rel, ("", ""))
-        return cert_rel, key_rel, lfdi, sfdi
+    def _assign_cert() -> Tuple[str, str, str, str]:
+        idx = len(ders)
+        if idx >= len(paths):
+            raise ValueError("Insufficient client certificates for per_der fleet")
+        cert = os.path.abspath(paths[idx])
+        return cert, os.path.splitext(cert)[0] + ".key", *derive_ids_from_cert(cert)
 
     for i, b in enumerate(res_buses):
         bus_id = str(b["id"])
@@ -616,7 +611,7 @@ def distribute_fleet_on_graph(
             else:
                 der_type, role, suffix = "appliance", "dryer", "app"
 
-            cert_rel, key_rel, lfdi, sfdi = _assign_cert(hid)
+            cert_rel, key_rel, lfdi, sfdi = _assign_cert()
             entry: Dict[str, Any] = {
                 "bus": bus_id,
                 "house_id": hid,
@@ -633,7 +628,12 @@ def distribute_fleet_on_graph(
             }
             if cap_kwh > 0:
                 entry["capacity_kwh"] = cap_kwh
-            ders[f"der_{safe_bus}_{suffix}"] = entry
+            der_id = f"der_{safe_bus}_{suffix}"
+            if der_id in ders:
+                raise ValueError(f"Duplicate DER identifier {der_id}")
+            ders[der_id] = entry
+
+    _validate_manifest(ders)
 
     return {
         "feeder": str(graph.get("feeder") or "unknown-feeder"),
@@ -680,6 +680,8 @@ def build_topology(
         # Derive a clean DER identifier such as der_0001 from client-0001.crt.
         suffix = stem.removeprefix("client-") if stem.startswith("client-") else f"{idx:04d}"
         der_id = f"der_{suffix}"
+        if der_id in ders:
+            raise ValueError(f"Duplicate DER identifier {der_id}")
         key_path = os.path.splitext(cert_path)[0] + ".key"
 
         if rel_base:
@@ -702,7 +704,9 @@ def build_topology(
             "sfdi": sfdi,
         }
 
+    _validate_manifest(ders)
     return {
+        "mtls_mode": "per_der",
         "feeder": feeder,
         "default_kv": float(default_kv),
         "node_capacities": node_capacities,
@@ -731,7 +735,7 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--spatial-mode", choices=["uniform", "clustered"], default=None, help="Spatial placement mode override")
     parser.add_argument("--peer-alpha", type=float, default=None, help="Peer-effect clustering strength alpha in [0.0, 1.0]")
     parser.add_argument("--no-pair-bess-pv", action="store_true", help="Disable preferential BESS-with-PV pairing")
-    parser.add_argument("--mtls-mode", choices=["hems_per_home", "per_der"], default=None, help="mTLS client granularity")
+    parser.add_argument("--mtls-mode", choices=["per_der"], default=None, help="mTLS client granularity")
     parser.add_argument("--seed", type=int, default=None, help="RNG seed for reproducible fleet distribution")
     parser.add_argument("--output", "-o", default="-", help="Output JSON path (default: '-' for stdout)")
     return parser.parse_args(argv)
