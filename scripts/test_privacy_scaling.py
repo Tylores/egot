@@ -10,8 +10,10 @@ import sys
 import pytest
 
 import dhw_coupling
+import egot_sim as sim
 import gen_topology
 from test_egot_sim_live import generate_ephemeral_pki
+from test_opendss_electrical import secondary
 
 
 def test_cross_process_matched_fleets(tmp_path):
@@ -70,6 +72,25 @@ def test_schedule_cache_bound(monkeypatch):
         dhw_coupling.get_or_generate_house_schedule(str(i), cfg, 86400)
     assert len(dhw_coupling._SCHEDULE_CACHE) == dhw_coupling._SCHEDULE_LIMIT
     dhw_coupling.clear_dhw_schedule_cache()
+
+
+
+def test_offline_group_timestamp_zero_fill_and_cli(tmp_path):
+    dss = str(secondary(tmp_path))
+    csv = tmp_path / "telemetry.csv"
+    csv.write_text("Timestamp,Device,Power(W)\n300,a,2000\n0,a,1000\n0,b,-3000\n")
+    summary = tmp_path / "live_steps.csv"
+    summary.write_text("step,verified_kwh\n0,1\n")
+    sim.main(["--mode", "offline", "--dss", dss, "--out-dir", str(tmp_path), "--step", "300"])
+    assert not (tmp_path / "live_steps_results.csv").exists()
+    assert len((tmp_path / "telemetry_results.csv").read_text().splitlines()) == 3
+    grid = sim.EGoTGridSim(dss)
+    with pytest.raises(ValueError, match="Device"):
+        grid.run_time_series(str(summary))
+    result = grid.run_time_series(str(csv), 300)
+    assert result["Step"].tolist() == [0, 1]
+    assert sim._terminal_power(grid._dss, 2) == pytest.approx((0, 0), abs=1e-3)
+    assert grid._dss.Solution.DblHour() == pytest.approx(600 / 3600)
 
 
 

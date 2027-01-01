@@ -3397,12 +3397,39 @@ class EGoTGridSim:
     def run_time_series(self, telemetry_csv: str, step_seconds: int = 60, start_epoch: int = 0):
         import pandas as pd
 
-        telemetry_csv = os.path.abspath(telemetry_csv)
-        if not os.path.exists(telemetry_csv):
-            logger.error("Telemetry file %s not found.", telemetry_csv)
-            return None
-
+        if step_seconds <= 0:
+            raise ValueError("Expected a positive replay timestep")
         df = pd.read_csv(telemetry_csv, dtype={"Device": str})
+        if df.empty or not {"Device", "Power(W)"}.issubset(df.columns):
+            raise ValueError("Telemetry CSV requires Device, Power(W) and at least one sample")
+        df["Power(W)"] = pd.to_numeric(df["Power(W)"], errors="raise")
+        if not df["Power(W)"].map(math.isfinite).all() or not df["Device"].fillna("").str.strip().all():
+            raise ValueError("Missing device or non-finite telemetry power")
+        # Timestamp columns are UTC seconds or ISO-8601. Anchor the first
+        # timestamp at replay step zero and preserve gaps on the requested grid.
+        time_col = next((key for key in ("Timestamp", "Time", "Epoch", "timestamp") if key in df), None)
+        if time_col:
+            stamps = df[time_col]
+            if not pd.api.types.is_numeric_dtype(stamps):
+                stamps = pd.to_datetime(stamps, utc=True, errors="raise").map(lambda t: t.timestamp())
+            if not stamps.map(math.isfinite).all():
+                raise ValueError("Invalid timestamp")
+            origin = stamps.min()
+            if not start_epoch:
+                start_epoch = int(origin)
+            df["Step"] = (stamps - origin) / step_seconds
+        elif "Step" not in df:
+            # A single device can use implicit sequence order.
+            if df["Device"].nunique() > 1:
+                raise ValueError("Multi-device telemetry requires Step or Timestamp")
+            df["Step"] = range(len(df))
+        df["Step"] = pd.to_numeric(df["Step"], errors="raise")
+        if not df["Step"].map(lambda i: math.isfinite(i) and i >= 0 and i == int(i)).all():
+            raise ValueError("Telemetry is off the requested timestep grid")
+        df["Step"] = df["Step"].astype("int64")
+        if df.duplicated(["Device", "Step"]).any():
+            raise ValueError("Duplicate device sample at replay step")
+        self.results.clear()
         # Preserve mapping-free replay on a feeder with a single load bus.
         # Never redirect an unrecognized entry in an explicit mapping.
         if not self.mapping_file:
@@ -3428,18 +3455,14 @@ class EGoTGridSim:
             step_seconds, start_epoch, compiled=self._dss,
         )
 
-        if "Step" not in df.columns:
-            df["Step"] = range(len(df))
-
-        for index, step in enumerate(df["Step"].unique()):
-            step_data = df[df["Step"] == step]
-            for _, row in step_data.iterrows():
-                dev = row["Device"]
-                # Legacy CSV Power(W) is positive for load, negative for generation.
-                power_kw = -row["Power(W)"] / 1000.0
-                backend.set_der_power(dev, power_kw, 0.0)
-
-            snap = backend.solve(index)
+        for step, step_data in df.groupby("Step", sort=True):
+            # Explicit zero-fill policy. Never carry a previous setpoint
+            # forward for a device absent from the current timestamp.
+            watts = dict(zip(step_data["Device"], step_data["Power(W)"]))
+            for dev in ders:
+                # Legacy CSV power is positive for load, negative for generation.
+                backend.set_der_power(dev, -watts.get(dev, 0.0) / 1000.0, 0.0)
+            snap = backend.solve(int(step))
             self.results.append(
                 {
                     "Step": step,
@@ -3490,6 +3513,11 @@ def run_offline_suite(
             for name in os.listdir(out_dir)
             if name.endswith(".csv") and not name.endswith("_results.csv")
         )
+        def telemetry_file(path):
+            with open(path, encoding="utf-8-sig", newline="") as stream:
+                return {"Device", "Power(W)"}.issubset(next(csv.reader(stream), []))
+
+        csv_paths = [path for path in csv_paths if telemetry_file(path)]
     if not csv_paths:
         raise SystemExit(
             f"No offline telemetry CSV found in {out_dir}. "
@@ -3526,7 +3554,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--offline-csv",
         default=None,
-        help="Input telemetry CSV file for --mode offline (defaults to scanning --out-dir).",
+        help="Offline CSV with Device, Power(W) and Step or Timestamp. Absent devices use zero power.",
     )
     parser.add_argument(
         "--dss",
@@ -3560,7 +3588,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         help="Grid service scenario for --mode live, or 'baseline' for zero-dispatch reference (default: eim).",
     )
     parser.add_argument(
-        "--step-seconds",
+        "--step-seconds", "--step",
         type=int,
         default=300,
         help="Simulation step size in seconds (default: 300 = 5m).",
