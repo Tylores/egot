@@ -1,4 +1,4 @@
-"""Socially concave multi-service deconfliction game coordinating competing grid services."""
+"""Uncalibrated prototype for exploring competing services. Convergence and feasibility are unverified."""
 
 from __future__ import annotations
 
@@ -14,15 +14,15 @@ from .base import (
     ParamSpec,
     eval_volt_var_curve_pu,
 )
-from .eim import EIMService, eim_imbalance_signal_kw
-from .reserve import ReserveService, reserve_event_window
-from .volt_var import VoltVarService
+from .eim import EIMService, eim_imbalance_signal_kw, eim_score, signal_capacity
+from .reserve import ReserveService, reserve_event_window, reserve_metrics
+from .volt_var import VoltVarService, voltage_score
 
 
 class DeconflictionService(GridServiceAlgorithm):
     id = "deconfliction"
     name = "Deconfliction"
-    subtitle = "Socially concave weighted-direction game coordinating Volt-Var, EIM, Reserve, and Comfort"
+    subtitle = "Uncalibrated prototype coordinating Volt-Var, EIM, reserve, and comfort"
     objective_label = (
         "Coordinate competing Volt-Var, EIM Real-Time, DR Reserve, and Thermal Comfort "
         "objectives simultaneously while bounding single-service loss and respecting physical limits."
@@ -112,12 +112,8 @@ class DeconflictionService(GridServiceAlgorithm):
             feeder_ctx._ideal_cache["eim"] = eim.run(feeder_ctx, eim.default_params())
             feeder_ctx._ideal_cache["reserve"] = res.run(feeder_ctx, res.default_params())
 
-        return {
-            "volt_var": max(1.0, float(feeder_ctx._ideal_cache["volt_var"]["meta"]["mean_attainment_pct"])),
-            "eim": max(1.0, float(feeder_ctx._ideal_cache["eim"]["meta"]["mean_attainment_pct"])),
-            "reserve": max(1.0, float(feeder_ctx._ideal_cache["reserve"]["meta"]["mean_attainment_pct"])),
-            "comfort": 100.0,
-        }
+        return {key: result["meta"]["mean_attainment_pct"]
+                for key, result in feeder_ctx._ideal_cache.items()} | {"comfort": 100.0}
 
     def run(self, feeder_ctx: FeederContext, params: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.perf_counter()
@@ -156,7 +152,9 @@ class DeconflictionService(GridServiceAlgorithm):
         # Per-service attainment traces for deconfliction breakdown
         vv_scores: List[float] = []
         eim_scores: List[float] = []
-        res_scores: List[float] = []
+        scoring_capacity = signal_capacity(assets)
+        deadband = EIMService().default_params()["deadband_kw"]
+        curve = VoltVarService().default_params()
         comf_scores: List[float] = []
         residuals: List[float] = []
 
@@ -174,7 +172,7 @@ class DeconflictionService(GridServiceAlgorithm):
             # Normalized active weights for blending target trajectory
             w_p_sum = max(1e-6, w_eim + (w_res if in_reserve else 0.0) + 0.35 * w_comf)
             blended_delta = (w_eim * eim_delta + (w_res * res_delta if in_reserve else 0.0)) / w_p_sum
-            step_target = max(0.0, base_val - blended_delta)
+            step_target = base_val - blended_delta
             target_kw.append(step_target)
 
             # Compute per-asset feasible intervals and natural (comfort-preferred) baseline
@@ -333,32 +331,10 @@ class DeconflictionService(GridServiceAlgorithm):
             )
             prev_bus_pu = snap.bus_pu
 
-            # Per-service attainment evaluation at step t
-            worst_dev = max(abs(snap.v_max_pu - 1.0), abs(1.0 - snap.v_min_pu))
-            ansi_excess = max(0.0, snap.v_max_pu - 1.05) + max(0.0, 0.95 - snap.v_min_pu)
-            s_vv = max(0.0, min(100.0, 100.0 - (max(0.0, worst_dev - 0.02) / 0.05) * 45.0 - (ansi_excess / 0.03) * 55.0))
-
-            eim_target_kw = max(0.0, base_val - eim_delta)
-            eim_err_val = abs(snap.substation_kw - eim_target_kw)
-            s_eim = max(0.0, min(100.0, 100.0 * (1.0 - eim_err_val / max(3.5, abs(eim_delta)))))
-
-            if in_reserve:
-                achieved_shed = max(0.0, base_val - snap.substation_kw)
-                s_res = max(0.0, min(100.0, 100.0 * min(1.0, achieved_shed / max(0.5, reserve_target_kw))))
-            else:
-                s_res = 100.0
-
-            s_comf = 100.0 * (tcl_comfort_hits / max(1, tcl_total)) if tcl_total > 0 else 100.0
-
-            vv_scores.append(s_vv)
-            eim_scores.append(s_eim)
-            res_scores.append(s_res)
-            comf_scores.append(s_comf)
-
-            # Weighted aggregate objective attainment
-            w_tot = max(1e-6, w_vv + w_eim + w_res + w_comf)
-            step_obj = (w_vv * s_vv + w_eim * s_eim + w_res * s_res + w_comf * s_comf) / w_tot
-            obj_pct.append(max(0.0, min(100.0, step_obj)))
+            desired = eim_imbalance_signal_kw(step_idx, feeder_ctx.step_seconds, scoring_capacity)
+            vv_scores.append(voltage_score(snap.v_min_pu, snap.v_max_pu, curve["v2_pu"], curve["v3_pu"]))
+            eim_scores.append(eim_score(desired, base_val - snap.substation_kw, deadband))
+            comf_scores.append(100 * tcl_comfort_hits / tcl_total if tcl_total else 100.0)
 
             v_sev, t_sev, c_sev, top_rows = feeder_ctx.evaluate_step_constraints(
                 snap, assets, der_p, der_q
@@ -372,13 +348,20 @@ class DeconflictionService(GridServiceAlgorithm):
             c_sev_list.append(c_sev)
             snapshots.append(top_rows)
 
-        # Normalize deconflicted retention relative to each service's standalone uncontested ideal (100%)
-        raw_means = {
-            "volt_var": sum(vv_scores) / max(1, len(vv_scores)),
-            "eim": sum(eim_scores) / max(1, len(eim_scores)),
-            "reserve": sum(res_scores) / max(1, len(res_scores)),
-            "comfort": sum(comf_scores) / max(1, len(comf_scores)),
-        }
+        res_scores, reserve = reserve_metrics(
+            feeder_ctx.base_kw, algo_kw, feeder_ctx.step_seconds, reserve_target_kw,
+            voltages=(v_min_pu, v_med_pu, v_max_pu))
+        traces = {"volt_var": vv_scores, "eim": eim_scores, "reserve": res_scores, "comfort": comf_scores}
+        weights = {"volt_var": w_vv, "eim": w_eim, "reserve": w_res, "comfort": w_comf}
+        for i in range(feeder_ctx.steps):
+            if not all(math.isfinite(trace[i]) for trace in
+                       (feeder_ctx.base_kw, algo_kw, v_min_pu, v_med_pu, v_max_pu)):
+                for trace in traces.values():
+                    trace[i] = None
+            active = [(weights[key], trace[i]) for key, trace in traces.items() if trace[i] is not None]
+            total = sum(weight for weight, _ in active)
+            obj_pct.append(sum(weight * score for weight, score in active) / total if total else None)
+
         labels = [
             ("volt_var", "Volt-Var"),
             ("eim", "EIM Real-Time"),
@@ -388,24 +371,26 @@ class DeconflictionService(GridServiceAlgorithm):
         svc_rows: List[Dict[str, Any]] = []
         for sid, sname in labels:
             ideal_val = ideals[sid]
-            retention = min(100.0, max(0.0, (raw_means[sid] / max(1.0, ideal_val)) * 100.0))
-            loss = max(0.0, 100.0 - retention)
-            svc_rows.append(
-                {
-                    "id": sid,
-                    "name": sname,
-                    "ideal_pct": 100.0,
-                    "achieved_pct": round(retention, 2),
-                    "loss_pct": round(loss, 2),
-                }
-            )
+            valid = [value for value in traces[sid] if value is not None]
+            raw = round(sum(valid) / len(valid), 2) if valid else None
+            # A zero standalone result gives no measurable performance to retain.
+            retention = min(100.0, 100 * raw / ideal_val) if ideal_val and raw is not None else None
+            svc_rows.append({
+                "id": sid, "name": sname, "ideal_pct": ideal_val,
+                "achieved_pct": raw, "scored_intervals": len(valid),
+                "retention_pct": round(retention, 2) if retention is not None else None,
+                "loss_pct": round(100 - retention, 2) if retention is not None else None,
+            })
 
-        mean_retention = round(sum(r["achieved_pct"] for r in svc_rows) / len(svc_rows), 2)
-        above_85 = sum(1 for r in svc_rows if r["achieved_pct"] >= 85.0)
-        max_loss = round(max(r["loss_pct"] for r in svc_rows), 2)
+        retained = [row["retention_pct"] for row in svc_rows if row["retention_pct"] is not None]
+        mean_retention = round(sum(retained) / len(retained), 2) if retained else None
+        above_85 = sum(value >= 85 for value in retained)
+        max_loss = round(100 - min(retained), 2) if retained else None
         mean_residual = round(sum(residuals) / max(1, len(residuals)), 5)
 
         breakdown = {
+            "solver_status": "uncalibrated_prototype",
+            "reserve": reserve,
             "services": svc_rows,
             "mean_retention_pct": mean_retention,
             "services_above_85": above_85,

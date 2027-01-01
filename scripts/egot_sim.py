@@ -169,6 +169,7 @@ _PHYSICS_PARAM_KEYS: Tuple[str, ...] = (
     "cycle_kw",
     "cycle_index",
     "auto_restart",
+    "y_ref_type",
     "plug_in_hour", "plugin_hour", "departure_hour", "departure_soc", "departure_energy_kwh",
     "v2g_enabled", "connection_intervals", "tank_temp_f", "tank_volume_gal", "min_on_minutes", "min_off_minutes",
 )
@@ -1197,12 +1198,28 @@ def parse_time_xml(xml_text: str) -> Optional[int]:
     return int(val) if val is not None else None
 
 
-def parse_volt_var_curve_xml(xml_text: str) -> List[Tuple[float, float]]:
+class VoltVarCurve(list):
+    """Percentage points plus the IEEE 2030.5 DERUnitRefType on the Y axis."""
+
+    def __init__(self, points, y_ref_type=2):
+        super().__init__(points)
+        self.y_ref_type = y_ref_type
+
+
+def limit_kvar(q_kvar, active_kw, apparent_kva, rated_kvar):
+    """Project the final command onto both nameplate and instantaneous limits."""
+    if not all(map(math.isfinite, (q_kvar, active_kw, apparent_kva, rated_kvar))):
+        raise ValueError("Non-finite inverter command or rating")
+    headroom = min(rated_kvar, math.sqrt(max(0, apparent_kva**2 - active_kw**2)))
+    return max(-headroom, min(headroom, q_kvar))
+
+
+def parse_volt_var_curve_xml(xml_text: str) -> VoltVarCurve:
     """Extract CurveType=11 (Volt-Var) points from a DERCurveList XML payload."""
     try:
         root = ET.fromstring(xml_text)
     except ET.ParseError:
-        return list(DEFAULT_VOLT_VAR_POINTS)
+        return VoltVarCurve(DEFAULT_VOLT_VAR_POINTS)
 
     for elem in root.iter():
         if _local_tag(elem.tag) != "DERCurve":
@@ -1224,22 +1241,39 @@ def parse_volt_var_curve_xml(xml_text: str) -> List[Tuple[float, float]]:
                     pts.append((float(xv) * x_scale, float(yv) * y_scale))
         if pts:
             pts.sort(key=lambda p: p[0])
-            return pts
+            return VoltVarCurve(pts, int(_find_child_text(elem, "yRefType") or 2))
 
-    return list(DEFAULT_VOLT_VAR_POINTS)
+    return VoltVarCurve(DEFAULT_VOLT_VAR_POINTS)
 
 
 def eval_volt_var_curve(
     v_pu: float,
     curve_points: List[Tuple[float, float]],
     rated_kvar: float,
+    *,
+    rated_kw: Optional[float] = None,
+    apparent_kva: Optional[float] = None,
+    active_kw: float = 0,
 ) -> float:
-    """Evaluate IEEE 2030.5 Volt-Var curve (CurveType=11) locally.
+    """Interpolate signed percentages and convert to grid-side kvar.
 
-    ``curve_points`` are ``(x_pct_vnom, y_pct_qmax)`` pairs sorted by X.
-    Returns signed reactive power in ``kvar`` (+ = capacitive injection,
-    - = inductive absorption), clamped outside the curve endpoints.
+    IEEE 2030.5-2023 uses 1 for setMaxW, 2 for setMaxVar, 3 for statVarAvail
+    and 8 for setMaxVA. Point-only curves and the legacy EGoT operator's
+    value 4 use setMaxVar. The inverter has symmetric limits in both directions.
     """
+    ref = getattr(curve_points, "y_ref_type", 2)
+    if not math.isfinite(v_pu) or any(not math.isfinite(v) for pair in curve_points or [] for v in pair):
+        raise ValueError("Non-finite Volt-Var input")
+    if ref in (2, 4):
+        basis = rated_kvar
+    elif ref == 1 and rated_kw is not None:
+        basis = rated_kw
+    elif ref == 8 and apparent_kva is not None:
+        basis = apparent_kva
+    elif ref == 3 and apparent_kva is not None:
+        basis = limit_kvar(rated_kvar, active_kw, apparent_kva, rated_kvar)
+    else:
+        raise ValueError(f"Unsupported or missing Volt-Var rating for yRefType={ref}")
     pts = sorted(curve_points or DEFAULT_VOLT_VAR_POINTS, key=lambda p: p[0])
     v_pct = v_pu * 100.0
     if v_pct <= pts[0][0]:
@@ -1256,7 +1290,10 @@ def eval_volt_var_curve(
                     frac = (v_pct - x0) / (x1 - x0)
                     y_pct = y0 + frac * (y1 - y0)
                 break
-    return float(rated_kvar) * (y_pct / 100.0)
+    requested = basis * y_pct / 100
+    if apparent_kva is None:
+        return requested
+    return limit_kvar(requested, active_kw, apparent_kva, rated_kvar)
 
 
 def _invalid_number(value):
@@ -2323,6 +2360,7 @@ class LiveCoSimulator:
                 if der_cfg.volt_var_curve
                 else list(DEFAULT_VOLT_VAR_POINTS)
             )
+            vv_pts = VoltVarCurve(vv_pts, int(der_cfg.model_params.get("y_ref_type", 2)))
             m_params = dict(der_cfg.model_params)
             m_params["step_seconds"] = self.step_seconds
             m_params["timezone"] = topology.timezone
@@ -2892,7 +2930,11 @@ class LiveCoSimulator:
 
                 commanded_q = 0.0
                 if self.scenario == "volt-var":
-                    commanded_q = eval_volt_var_curve(bus_v_pu, st.volt_var_points, st.config.rated_kvar)
+                    commanded_q = eval_volt_var_curve(
+                        bus_v_pu, st.volt_var_points, st.config.rated_kvar,
+                        rated_kw=st.config.rated_kw, active_kw=sched_kw,
+                        apparent_kva=getattr(st.model, "s_rated_kva", None),
+                    )
                 q_kvar = commanded_q
                 if self.scenario == "volt-var" and st.model is not None and st.config.der_type in ("pv", "battery"):
                     q_kvar = st.model.compute_reactive_kvar(sched_kw, bus_v_pu, lambda _: commanded_q)
@@ -2909,6 +2951,8 @@ class LiveCoSimulator:
                     )
                     actual_kw = outcome.actual_kw
                     q_kvar = outcome.actual_kvar
+                    if self.scenario == "volt-var" and st.config.der_type in ("pv", "battery"):
+                        q_kvar = limit_kvar(q_kvar, actual_kw, st.model.s_rated_kva, st.config.rated_kvar)
                     der_state_trace[der_id].append(
                         {
                             "step": step_idx,

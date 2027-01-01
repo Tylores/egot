@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from copy import copy
 import math
 import time
 from typing import Any, Dict, List
 
-from der_models import BatteryStorageModel, ETPThermalModel, EVModel, SolarPVModel
+from der_models import BatteryStorageModel, ETPThermalModel, EVModel
 
-from .base import FeederContext, GridServiceAlgorithm, ParamSpec
+from .base import FeederContext, GridServiceAlgorithm, ParamSpec, natural_step
 
 
 def eim_imbalance_signal_kw(step_idx: int, step_seconds: int, fleet_capacity_kw: float) -> float:
@@ -21,6 +22,41 @@ def eim_imbalance_signal_kw(step_idx: int, step_seconds: int, fleet_capacity_kw:
         + 0.25 * math.sin(2.0 * math.pi * t_hr / 0.65)
     )
     return round(amp * wave, 3)
+
+
+def signal_capacity(assets):
+    return max(
+        5.0,
+        sum(
+            a.rated_kw for a in assets if isinstance(a.model, (BatteryStorageModel, ETPThermalModel, EVModel))
+        ),
+    )
+
+
+def eim_score(desired, delivered, deadband):
+    if not (math.isfinite(desired) and math.isfinite(delivered)):
+        return None
+    error = abs(desired - delivered)
+    if abs(desired) <= deadband and error <= max(deadband, 1.5):
+        return 100.0
+    return 100 * max(0, 1 - error / max(deadband + 1.5, abs(desired)))
+
+
+def allocate_continuous(assets, requested, seconds, epoch, powers):
+    """Share adjustable power by feasible headroom, including obligatory EV charging."""
+    bounds = [(a.flex_min_kw - base, a.flex_max_kw - base) for a, base in assets]
+    preferred = [max(low, min(0, high)) for low, high in bounds]
+    residual = requested - sum(preferred)
+    room = [(high - start if residual > 0 else start - low) for (low, high), start in zip(bounds, preferred)]
+    capacity = sum(room)
+    fraction = max(-1, min(1, residual / capacity)) if capacity > 0 else 0
+    trials = []
+    for (asset, base), start, margin in zip(assets, preferred, room):
+        trial = copy(asset.model)
+        command = base + start + fraction * margin
+        powers[asset.der_id] = trial.step(seconds, epoch, "eim", command, False).actual_kw
+        trials.append((asset, trial))
+    return trials
 
 
 class EIMService(GridServiceAlgorithm):
@@ -89,17 +125,13 @@ class EIMService(GridServiceAlgorithm):
         gain = float(p["tracking_gain"])
         deadband = float(p["deadband_kw"])
         comfort_pen = float(p["comfort_penalty"])
-        ramp_lim = float(p["ramp_limit_kw"])
+        ramp_lim = float(p["ramp_limit_kw"]) * feeder_ctx.step_seconds / 300
+        limited_steps = []
 
         assets = feeder_ctx.spawn_assets()
         assets_by_id = {a.der_id: a for a in assets}
 
-        flex_cap = sum(
-            a.rated_kw
-            for a in assets
-            if isinstance(a.model, (BatteryStorageModel, ETPThermalModel, EVModel))
-        )
-        flex_cap = max(5.0, flex_cap)
+        flex_cap = signal_capacity(assets)
 
         algo_kw: List[float] = []
         target_kw: List[float] = []
@@ -118,95 +150,88 @@ class EIMService(GridServiceAlgorithm):
             epoch_s = feeder_ctx.start_epoch + step_idx * feeder_ctx.step_seconds
             base_val = feeder_ctx.base_kw[step_idx]
             desired_delta = eim_imbalance_signal_kw(step_idx, feeder_ctx.step_seconds, flex_cap)
-            step_target = max(0.0, base_val - desired_delta)
-            target_kw.append(step_target)
+            target_kw.append(base_val - desired_delta)
+            effective = math.copysign(max(0.0, abs(desired_delta) - deadband), desired_delta)
+            requested = gain * effective
+            lower = prev_fleet_delta_kw - ramp_lim
+            upper = prev_fleet_delta_kw + ramp_lim
+            target = max(lower, min(upper, requested))
 
-            # Apply deadband, gain, and fleet ramp limit
-            if abs(desired_delta) <= deadband:
-                cmd_delta = 0.0
-            else:
-                effective_err = math.copysign(abs(desired_delta) - deadband, desired_delta)
-                raw_cmd = gain * effective_err
-                delta_change = max(-ramp_lim, min(ramp_lim, raw_cmd - prev_fleet_delta_kw))
-                cmd_delta = prev_fleet_delta_kw + delta_change
-
-            # Compute per-DER participation weights (BESS first, TCLs modulated by comfort_penalty)
-            weights: Dict[str, float] = {}
+            der_p, der_q = {}, {}
+            continuous = []
+            thermal = []
+            fixed = 0.0
+            seconds = feeder_ctx.step_seconds
             for a in assets:
-                fmin, fmax = feeder_ctx.compute_flex_bounds(a, step_idx, epoch_s)
-                a.flex_min_kw, a.flex_max_kw = fmin, fmax
-                m = a.model
-                if isinstance(m, BatteryStorageModel):
-                    weights[a.der_id] = max(0.1, a.rated_kw * 1.4)
-                elif isinstance(m, EVModel):
-                    weights[a.der_id] = max(0, fmax - fmin)
-                elif isinstance(m, ETPThermalModel):
-                    # Distance to comfort edge reduces participation when comfort_penalty is high
-                    mid = 0.5 * (m.t_min_c + m.t_max_c)
-                    half = max(0.5, 0.5 * (m.t_max_c - m.t_min_c))
-                    proximity = min(1.0, abs(m.t_in_c - mid) / half)
-                    attenuation = max(0.05, 1.0 - comfort_pen * 0.55 * proximity)
-                    weights[a.der_id] = a.rated_kw * 0.7 * attenuation
-                else:
-                    weights[a.der_id] = 0.0
-
-            w_sum = sum(weights.values())
-            der_p: Dict[str, float] = {}
-            der_q: Dict[str, float] = {}
-            actual_fleet_delta = 0.0
-
-            for a in assets:
-                m = a.model
-                if m is None:
-                    der_p[a.der_id] = 0.0
-                    der_q[a.der_id] = 0.0
+                model = a.model
+                did = a.der_id
+                der_p[did] = der_q[did] = 0.0
+                if model is None:
                     continue
-
-                flex = m.compute_flexibility(step_idx, epoch_s, feeder_ctx.step_seconds, "eim")
-                alloc = (cmd_delta * weights[a.der_id] / w_sum) if w_sum > 1e-9 else 0.0
-
-                if isinstance(m, BatteryStorageModel):
-                    sched = max(a.flex_min_kw, min(a.flex_max_kw, alloc))
-                    out = m.step(feeder_ctx.step_seconds, epoch_s, "eim", scheduled_kw=sched, dr_shed_active=False)
-                    actual_fleet_delta += float(out.actual_kw)
-                elif isinstance(m, EVModel):
-                    out = m.step(feeder_ctx.step_seconds, epoch_s, "eim", flex.baseline_kw + alloc, False)
-                    actual_fleet_delta += out.relief_kw
-                elif isinstance(m, SolarPVModel):
-                    out = m.step(feeder_ctx.step_seconds, epoch_s, "baseline", scheduled_kw=0.0, dr_shed_active=False)
-                elif isinstance(m, ETPThermalModel):
-                    if alloc > 0.35 * a.rated_kw and flex.sheddable_kw > 0:
-                        # Shed TCL load to provide upward regulation
-                        out = m.step(feeder_ctx.step_seconds, epoch_s, "reserve", scheduled_kw=0.0, dr_shed_active=True)
-                    elif alloc < -0.35 * a.rated_kw:
-                        # Pre-cool / pre-heat to absorb excess energy
-                        out = m.step(feeder_ctx.step_seconds, epoch_s, "eim", scheduled_kw=-a.rated_kw, dr_shed_active=False)
-                    else:
-                        out = m.step(feeder_ctx.step_seconds, epoch_s, "baseline", scheduled_kw=0.0, dr_shed_active=False)
-                    actual_fleet_delta += out.relief_kw
+                a.flex_min_kw, a.flex_max_kw = feeder_ctx.compute_flex_bounds(a, step_idx, epoch_s)
+                flex = model.compute_flexibility(step_idx, epoch_s, seconds, "eim")
+                if isinstance(model, (BatteryStorageModel, EVModel)):
+                    continuous.append((a, flex.baseline_kw))
+                elif isinstance(model, ETPThermalModel):
+                    # Preview the discrete switch on an independent thermostat.
+                    natural = natural_step(copy(model), seconds, epoch_s)
+                    thermal.append((a, flex, natural.relief_kw))
+                    fixed += natural.relief_kw
                 else:
-                    out = m.step(feeder_ctx.step_seconds, epoch_s, "baseline", scheduled_kw=0.0, dr_shed_active=False)
+                    der_p[did] = natural_step(model, seconds, epoch_s).actual_kw
 
-                der_p[a.der_id] = float(out.actual_kw)
-                der_q[a.der_id] = float(out.actual_kvar)
+            # Keep sufficient continuously adjustable capacity to cover a switch
+            # or a mandatory EV charge without exceeding the aggregate ramp.
+            low = sum(a.flex_min_kw - base for a, base in continuous)
+            high = sum(a.flex_max_kw - base for a, base in continuous)
+            for a, flex, natural_delta in thermal:
+                model = a.model
+                shed = target > fixed
+                can_switch = flex.sheddable_kw > 0 if shed else flex.bid_kw < 0
+                command = 0.0 if shed else -a.rated_kw
+                if can_switch:
+                    proposal = copy(model).step(seconds, epoch_s, "eim", command, shed)
+                    candidate = fixed + proposal.relief_kw - natural_delta
+                    penalty = comfort_pen * abs(candidate - fixed) * 0.25
+                    can_switch = (
+                        candidate + low <= upper
+                        and candidate + high >= lower
+                        and abs(candidate - target) + penalty < abs(fixed - target)
+                    )
+                if can_switch:
+                    out = model.step(seconds, epoch_s, "eim", command, shed)
+                else:
+                    out = natural_step(model, seconds, epoch_s)
+                der_p[a.der_id] = out.actual_kw
+                fixed += out.relief_kw - natural_delta
 
-            prev_fleet_delta_kw = actual_fleet_delta
+            # Feeder losses and terminal voltage can change the delivered ramp.
+            # Re-solve the same clock interval with trial storage states, then
+            # advance each battery and vehicle exactly once on the accepted plan.
+            updates = feeder_ctx.load_updates_for_step(step_idx)
+            residual = max(low, min(high, target - fixed))
+            for _ in range(6):
+                trials = allocate_continuous(continuous, residual, seconds, epoch_s, der_p)
+                snap = feeder_ctx.backend.solve(step_idx, der_p, der_q, assets_by_id, updates)
+                delivered = base_val - snap.substation_kw
+                if not math.isfinite(delivered) or lower - 1e-8 <= delivered <= upper + 1e-8:
+                    break
+                # Aim just inside the limit to absorb watt-level rounding.
+                margin = min(0.002, ramp_lim / 10)
+                boundary = upper - margin if delivered > upper else lower + margin
+                revised = max(low, min(high, residual + boundary - delivered))
+                if abs(revised - residual) < 1e-6:
+                    break
+                residual = revised
+            for asset, trial in trials:
+                asset.model = trial
+            if math.isfinite(delivered):
+                if abs(delivered - prev_fleet_delta_kw) > ramp_lim + 1e-4:
+                    limited_steps.append(step_idx)
+                prev_fleet_delta_kw = delivered
+            obj_pct.append(eim_score(desired_delta, delivered, deadband))
 
-            snap = feeder_ctx.backend.solve(
-                step_idx, der_p, der_q, assets_by_id, feeder_ctx.load_updates_for_step(step_idx)
-            )
-
-            track_err = abs(snap.substation_kw - step_target)
-            if abs(desired_delta) <= deadband and track_err <= max(deadband, 1.5):
-                score = 100.0
-            else:
-                denom = max(deadband + 1.5, abs(desired_delta))
-                score = 100.0 * max(0.0, 1.0 - track_err / denom)
-            obj_pct.append(score)
-
-            v_sev, t_sev, c_sev, top_rows = feeder_ctx.evaluate_step_constraints(
-                snap, assets, der_p, der_q
-            )
+            v_sev, t_sev, c_sev, top_rows = feeder_ctx.evaluate_step_constraints(snap, assets, der_p, der_q)
             algo_kw.append(snap.substation_kw)
             v_min_pu.append(snap.v_min_pu)
             v_med_pu.append(snap.v_med_pu)
@@ -216,7 +241,7 @@ class EIMService(GridServiceAlgorithm):
             c_sev_list.append(c_sev)
             snapshots.append(top_rows)
 
-        return feeder_ctx.build_result(
+        result = feeder_ctx.build_result(
             algorithm=self,
             params=p,
             algo_kw=algo_kw,
@@ -231,3 +256,6 @@ class EIMService(GridServiceAlgorithm):
             der_snapshots=snapshots,
             solve_sec=time.perf_counter() - t0,
         )
+        result["meta"]["ramp_limit_kw_per_step"] = ramp_lim
+        result["meta"]["ramp_violation_steps"] = limited_steps
+        return result

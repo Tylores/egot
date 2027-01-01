@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import time
+import math
 from typing import Any, Dict, List
 
-from der_models import BatteryStorageModel, ETPThermalModel, EVModel, SolarPVModel
+from der_models import BatteryStorageModel, ETPThermalModel, EVModel
 
-from .base import FeederContext, GridServiceAlgorithm, ParamSpec
+from .base import FeederContext, GridServiceAlgorithm, ParamSpec, natural_step
 
 
 def _tou_price_signal(hour: float) -> float:
@@ -92,8 +93,9 @@ class DayAheadService(GridServiceAlgorithm):
         assets = feeder_ctx.spawn_assets()
         assets_by_id = {a.der_id: a for a in assets}
 
-        base_mean_kw = sum(feeder_ctx.base_kw) / max(1, len(feeder_ctx.base_kw))
-        base_peak_kw = max(feeder_ctx.base_kw) if feeder_ctx.base_kw else 1.0
+        valid_base = [kw for kw in feeder_ctx.base_kw if math.isfinite(kw)]
+        base_mean_kw = sum(valid_base) / max(1, len(valid_base))
+        base_peak_kw = max(valid_base, default=0)
         total_bess_kw = sum(a.rated_kw for a in assets if isinstance(a.model, BatteryStorageModel))
         total_wh_kw = sum(a.rated_kw for a in assets if a.der_type == "water_heater")
         flex_cap_kw = max(2.0, total_bess_kw + 0.5 * total_wh_kw)
@@ -122,7 +124,7 @@ class DayAheadService(GridServiceAlgorithm):
             desired_delta_inject = peak_cut + tou_shift
             # Cap desired shift to realistic feeder/fleet envelope
             desired_delta_inject = max(-0.65 * flex_cap_kw, min(0.85 * flex_cap_kw, desired_delta_inject))
-            step_target = max(0.0, base_val - desired_delta_inject)
+            step_target = base_val - desired_delta_inject
             target_kw.append(step_target)
 
             der_p: Dict[str, float] = {}
@@ -146,7 +148,7 @@ class DayAheadService(GridServiceAlgorithm):
                     eff_soc_min = max(m.soc_min, soc_reserve)
                     dt_h = feeder_ctx.step_seconds / 3600.0
                     avail_dis = max(0.0, (m.soc - eff_soc_min) * m.capacity_kwh * m.eta_d / max(1e-6, dt_h))
-                    avail_dis = min(m.rated_kw, avail_dis)
+                    avail_dis = min(fmax, avail_dis)
                     a.flex_max_kw = round(avail_dis, 3)
 
                     drive = 0.55 * price_w * tou + 0.45 * peak_w * (peak_excess / max(1.0, base_peak_kw - base_mean_kw + 1.0))
@@ -158,8 +160,6 @@ class DayAheadService(GridServiceAlgorithm):
                         sched_p = 0.0
                 elif isinstance(m, EVModel):
                     sched_p = fmax if tou > 0.2 else flex.bid_kw
-                elif isinstance(m, SolarPVModel):
-                    sched_p, _ = m.available_power_kw(epoch_s)
                 elif isinstance(m, ETPThermalModel) and a.der_type == "water_heater":
                     # Preheat ahead of evening peak (13:00-16:00), coast during peak (16:00-21:00)
                     if 13.0 <= hour < 16.0 and preheat_c > 0.05 and m.t_in_c < (m.t_max_c + preheat_c):
@@ -173,13 +173,10 @@ class DayAheadService(GridServiceAlgorithm):
                 else:
                     scenario_mode = "baseline"
 
-                out = m.step(
-                    dt_s=feeder_ctx.step_seconds,
-                    epoch_s=epoch_s,
-                    scenario=scenario_mode,
-                    scheduled_kw=sched_p,
-                    dr_shed_active=dr_shed,
-                )
+                if scenario_mode == "baseline":
+                    out = natural_step(m, feeder_ctx.step_seconds, epoch_s)
+                else:
+                    out = m.step(feeder_ctx.step_seconds, epoch_s, scenario_mode, sched_p, dr_shed)
                 der_p[a.der_id] = float(out.actual_kw)
                 der_q[a.der_id] = float(out.actual_kvar)
 
@@ -187,7 +184,7 @@ class DayAheadService(GridServiceAlgorithm):
                 step_idx, der_p, der_q, assets_by_id, feeder_ctx.load_updates_for_step(step_idx)
             )
             achieved_err = abs(snap.substation_kw - step_target)
-            denom = max(3.0, abs(base_val - step_target) + 0.08 * base_mean_kw)
+            denom = max(3.0, abs(base_val - step_target) + 0.08 * abs(base_mean_kw))
             score = 100.0 * max(0.0, 1.0 - achieved_err / denom)
             if snap.v_min_pu < 0.95 or snap.v_max_pu > 1.05:
                 score *= 0.85

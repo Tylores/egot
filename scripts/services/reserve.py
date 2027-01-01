@@ -3,22 +3,50 @@
 from __future__ import annotations
 
 import time
+import math
 from typing import Any, Dict, List
 
-from der_models import BatteryStorageModel, ETPThermalModel, EVModel, SolarPVModel
+from der_models import BatteryStorageModel, ETPThermalModel, EVModel
 
-from .base import FeederContext, GridServiceAlgorithm, ParamSpec
+from .base import FeederContext, GridServiceAlgorithm, ParamSpec, natural_step
 
 
 def reserve_event_window(steps: int) -> tuple[int, int, int]:
     """Return (event_start, event_end, rebound_end) indices scaled to any horizon length."""
-    if steps >= 200:
+    if steps <= 2:
+        return 0, 1, steps
+    if steps >= 228:
         # 24h 5-min horizon: 17:00-19:00 event (steps 204..228), rebound 19:00-20:30 (228..246)
         return 204, min(steps, 228), min(steps, 246)
     s0 = max(1, int(steps * 0.45))
     s1 = min(steps - 1, max(s0 + 2, int(steps * 0.70)))
     s2 = min(steps, max(s1 + 2, int(steps * 0.90)))
     return s0, s1, s2
+
+
+def reserve_metrics(base, actual, seconds, requested, *, voltages=()):
+    """Count capped delivered kWh only within the contingency window."""
+    start, end, recovery = reserve_event_window(len(base))
+    scores = [None] * len(base)
+    delivered = requested_energy = 0.0
+    rebound = []
+    hours = seconds / 3600
+    for i in range(start, recovery):
+        if not all(math.isfinite(series[i]) for series in (base, actual, *voltages)):
+            continue
+        if i < end:
+            response = min(requested, max(0.0, base[i] - actual[i]))
+            delivered += response * hours
+            requested_energy += requested * hours
+            scores[i] = 100 * response / requested
+        else:
+            rebound.append(max(0.0, actual[i] - base[i]))
+    return scores, {
+        "event_start_step": start, "event_end_step_exclusive": end,
+        "requested_kwh": requested_energy, "delivered_kwh": delivered,
+        "attainment_pct": 100 * delivered / requested_energy if requested_energy else None,
+        "rebound_peak_kw": max(rebound, default=0), "rebound_kwh": sum(rebound) * hours,
+    }
 
 
 class ReserveService(GridServiceAlgorithm):
@@ -98,7 +126,6 @@ class ReserveService(GridServiceAlgorithm):
         v_min_pu: List[float] = []
         v_med_pu: List[float] = []
         v_max_pu: List[float] = []
-        obj_pct: List[float] = []
         v_sev_list: List[int] = []
         t_sev_list: List[int] = []
         c_sev_list: List[int] = []
@@ -113,7 +140,7 @@ class ReserveService(GridServiceAlgorithm):
             in_event = ev_start <= step_idx < ev_end
             in_rebound = ev_end <= step_idx < reb_end
 
-            step_target = max(0.0, base_val - target_shed) if in_event else base_val
+            step_target = base_val - target_shed if in_event else base_val
             target_kw.append(step_target)
 
             # Rank candidate assets by priority during the reserve event
@@ -192,10 +219,8 @@ class ReserveService(GridServiceAlgorithm):
                     # BESS cushions any residual post-event thermal rebound
                     cushion = min(a.flex_max_kw, a.rated_kw * 0.35 * rebound_damp)
                     out = m.step(feeder_ctx.step_seconds, epoch_s, "reserve", scheduled_kw=cushion, dr_shed_active=False)
-                elif isinstance(m, SolarPVModel):
-                    out = m.step(feeder_ctx.step_seconds, epoch_s, "baseline", scheduled_kw=0.0, dr_shed_active=False)
                 else:
-                    out = m.step(feeder_ctx.step_seconds, epoch_s, "baseline", scheduled_kw=0.0, dr_shed_active=False)
+                    out = natural_step(m, feeder_ctx.step_seconds, epoch_s)
 
                 der_p[a.der_id] = float(out.actual_kw)
                 der_q[a.der_id] = float(out.actual_kvar)
@@ -203,16 +228,6 @@ class ReserveService(GridServiceAlgorithm):
             snap = feeder_ctx.backend.solve(
                 step_idx, der_p, der_q, assets_by_id, feeder_ctx.load_updates_for_step(step_idx)
             )
-
-            if in_event:
-                achieved_shed = max(0.0, base_val - snap.substation_kw)
-                score = 100.0 * min(1.0, achieved_shed / max(0.5, target_shed))
-            elif in_rebound:
-                rebound_spike = max(0.0, snap.substation_kw - base_val)
-                score = 100.0 * max(0.0, 1.0 - rebound_spike / max(2.0, 0.5 * target_shed))
-            else:
-                score = 100.0 - max(0.0, abs(snap.substation_kw - base_val) / max(5.0, base_val)) * 20.0
-            obj_pct.append(max(0.0, min(100.0, score)))
 
             v_sev, t_sev, c_sev, top_rows = feeder_ctx.evaluate_step_constraints(
                 snap, assets, der_p, der_q
@@ -226,7 +241,9 @@ class ReserveService(GridServiceAlgorithm):
             c_sev_list.append(c_sev)
             snapshots.append(top_rows)
 
-        return feeder_ctx.build_result(
+        obj_pct, summary = reserve_metrics(feeder_ctx.base_kw, algo_kw, feeder_ctx.step_seconds, target_shed,
+                                          voltages=(v_min_pu, v_med_pu, v_max_pu))
+        result = feeder_ctx.build_result(
             algorithm=self,
             params=p,
             algo_kw=algo_kw,
@@ -241,3 +258,5 @@ class ReserveService(GridServiceAlgorithm):
             der_snapshots=snapshots,
             solve_sec=time.perf_counter() - t0,
         )
+        result["reserve"] = summary
+        return result
