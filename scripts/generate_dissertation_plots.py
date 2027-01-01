@@ -142,6 +142,7 @@ def load_run_bundle(run_dir: str) -> Dict[str, Any]:
                     "p95_ms": row["p95_ms"],
                 }
                 for row in privacy.get("phase_exposure", [])
+                if row.get("active", True)
             }
         }
 

@@ -2244,6 +2244,56 @@ class DERRuntimeState:
     mup_batch_seq: int = 0
 
 
+class TraceWriter:
+    """One JSONL partition per interval. Keep only small legacy previews inline."""
+
+    INLINE_LIMIT = 4096
+
+    def __init__(self, root, scenario, steps):
+        self.root, self.steps = root, steps
+        self.directory = f"{scenario}_traces"
+        os.makedirs(os.path.join(root, self.directory), exist_ok=True)
+        self.devices, self.voltages = {}, []
+        self.parts = []
+
+    def write(self, step, samples, voltages):
+        if step != len(self.parts):
+            raise ValueError("Expected contiguous trace partitions")
+        part = os.path.join(self.directory, f"{step:06d}.jsonl")
+        with open(os.path.join(self.root, part), "w", encoding="utf-8") as stream:
+            stream.write(json.dumps({"step": step, "bus_voltages_pu": voltages}, allow_nan=False) + "\n")
+            for device, item in samples.items():
+                stream.write(json.dumps(dict(item, der_id=device), separators=(",", ":"), allow_nan=False) + "\n")
+                if len(samples) * self.steps <= self.INLINE_LIMIT:
+                    self.devices.setdefault(device, []).append(item)
+        if len(voltages) * self.steps <= self.INLINE_LIMIT and len(self.voltages) == step:
+            self.voltages.append(voltages)
+        else:
+            self.voltages.clear()
+        self.parts.append(part)
+
+    def fields(self):
+        if len(self.parts) != self.steps:
+            raise ValueError("Incomplete state trace")
+        return dict(trace_partitions=self.parts, der_state_trace=self.devices,
+                    step_bus_voltages_pu=self.voltages)
+
+
+def postprocess_privacy(summary):
+    import analyze_privacy
+    import gc
+
+    # Detached HouseEvents and appliance models can reference one another.
+    gc.collect()
+
+    path = summary["json_path"]
+    directory = os.path.dirname(path)
+    report = analyze_privacy.analyze_run_dir(directory, summary_path=path)
+    summary.update(privacy_report_path=os.path.join(directory, "privacy_report.json"),
+                   privacy_table_tex_path=os.path.join(directory, "privacy_table.tex"),
+                   privacy_k_min=report["esi_crowd_blending"]["k_min"])
+
+
 class LiveCoSimulator:
     """Runs the 5-phase IEEE 2030.5 ESI loop concurrently over per-DER mTLS."""
 
@@ -2351,13 +2401,13 @@ class LiveCoSimulator:
         # Couple house-level dhw-event-gen schedules & precompute Option B uncoordinated P_der_uncoord(t).
         self.house_bundles: Dict[str, HouseDHWBundle] = {}
         self.house_uncoord_kw: Dict[str, List[float]] = {}
-        self.house_device_uncoord_kw: Dict[str, Dict[str, List[float]]] = {}
         self.disaggregated_houses: List[HouseConfig] = []
         self.missing_house_loads: List[Dict[str, str]] = []
 
         members = {}
         for _, st in sorted(self.states.items()):
             members.setdefault(st.config.effective_house_id, []).append(st)
+        self.by_owner = {st.config.lfdi: key for key, st in self.states.items()}
         self.physics_order = sorted(self.states.items(), key=lambda item: item[1].config.der_type == "water_heater")
         for house_id, house_cfg in sorted(self.topology.houses.items()):
             if not house_cfg.dhw_profile.enabled:
@@ -2395,7 +2445,7 @@ class LiveCoSimulator:
                     )
                 )
 
-            uncoord_kw, dev_kw, _ = compute_house_uncoordinated_kw(
+            uncoord_kw, _, _ = compute_house_uncoordinated_kw(
                 der_specs=member_specs,
                 bundle=bundle,
                 step_seconds=self.step_seconds,
@@ -2403,7 +2453,6 @@ class LiveCoSimulator:
                 start_epoch=self.start_epoch,
             )
             self.house_uncoord_kw[house_id] = uncoord_kw
-            self.house_device_uncoord_kw[house_id] = dev_kw
 
             if enabled:
                 self.disaggregated_houses.append(house_cfg)
@@ -2632,11 +2681,10 @@ class LiveCoSimulator:
         events = result.get("events") or []
         if result["scheduled_count"] != len(events):
             raise RuntimeError(f"Inconsistent event count from {path}")
-        by_owner = {st.config.lfdi: key for key, st in self.states.items()}
         field = "dr_mrid" if path == "/operator/dr" else "subject"
         delivered = 0.0
         for event in events:
-            key = by_owner.get(event["DeviceLFDI"].upper())
+            key = self.by_owner.get(event["DeviceLFDI"].upper())
             mrid = event["Control"]["MRID"]
             if (
                 key is None
@@ -2799,7 +2847,13 @@ class LiveCoSimulator:
 
     # ── Main Run Loop ──
 
-    def run(self) -> Dict[str, Any]:
+    def run(self, *, postprocess=True) -> Dict[str, Any]:
+        summary = self._simulate()
+        if postprocess:
+            postprocess_privacy(summary)
+        return summary
+
+    def _simulate(self):
         os.makedirs(self.out_dir, exist_ok=True)
         logger.info(
             "Starting live mTLS co-simulation: backend=%s scenario=%s feeder=%s ders=%d steps=%d step=%ds post_rate=%ds workers=%d",
@@ -2843,12 +2897,11 @@ class LiveCoSimulator:
 
         feeder_topo = self.topology.to_operator_feeder_topology()
         step_records: List[Dict[str, Any]] = []
-        step_bus_voltages: List[Dict[str, float]] = []
+        traces = TraceWriter(self.out_dir, self.scenario, self.steps)
         final_bus_voltages: Dict[str, float] = {}
         clamp_warnings: List[Dict[str, Any]] = []
-        der_state_trace: Dict[str, List[Dict[str, Any]]] = {
-            d: [] for d in sorted(self.states.keys())
-        }
+        clamp_count = 0
+        clamped_kwh = 0.0
 
         # Per-DER cumulative energy, compliance, and settlement trackers.
         cum_sched_kwh: Dict[str, float] = {d: 0.0 for d in self.states}
@@ -2893,6 +2946,7 @@ class LiveCoSimulator:
             pre_bus_pu = self.circuit.get_bus_voltages_pu()
             der_dispatch: Dict[str, Tuple[float, float, float]] = {}  # (sched_kw, actual_kw, q_kvar)
             # Appliance stages release their water fills before integrating tanks.
+            samples = {}
             for der_id, st in self.physics_order:
                 sched_kw = float(ctrl_by_der[der_id]["scheduled_kw"])
                 dr_active = ctrl_by_der[der_id]["active_dr_mrid"] is not None
@@ -2924,35 +2978,26 @@ class LiveCoSimulator:
                     q_kvar = outcome.actual_kvar
                     if self.scenario == "volt-var" and st.config.der_type in ("pv", "battery"):
                         q_kvar = limit_kvar(q_kvar, actual_kw, st.model.s_rated_kva, st.config.rated_kvar)
-                    der_state_trace[der_id].append(
-                        {
-                            "step": step_idx,
-                            "epoch": step_epoch,
-                            "der_type": st.config.der_type or "generic",
-                            "raw_physical_kw": outcome.baseline_kw,
-                            "physical_kw": outcome.physical_kw,
-                            "relief_kw": outcome.relief_kw,
-                            "baseline_kw": outcome.baseline_kw,
-                            "esi_bid_kw": outcome.esi_bid_kw,
-                            "scheduled_kw": round(sched_kw, 4),
-                            "internal_state": outcome.internal_state,
-                        }
-                    )
+                    raw_kw = outcome.physical_kw
+                    internal = outcome.internal_state
                 else:
-                    actual_kw = sched_kw
-                    der_state_trace[der_id].append(
-                        {
-                            "step": step_idx,
-                            "epoch": step_epoch,
-                            "der_type": st.config.der_type or "generic",
-                            "raw_physical_kw": round(actual_kw, 4),
-                            "esi_bid_kw": round(bid_kw, 4),
-                            "scheduled_kw": round(sched_kw, 4),
-                            "internal_state": {},
-                        }
-                    )
+                    actual_kw = raw_kw = sched_kw
+                    internal = {}
 
-                der_state_trace[der_id][-1].update(
+                samples[der_id] = {
+                    "step": step_idx,
+                    "epoch": step_epoch,
+                    "der_type": st.config.der_type or "generic",
+                    "raw_physical_kw": raw_kw,
+                    "esi_bid_kw": bid_kw,
+                    "scheduled_kw": round(sched_kw, 4),
+                    "internal_state": internal,
+                }
+                if st.model is not None:
+                    samples[der_id].update(
+                        physical_kw=raw_kw, relief_kw=outcome.relief_kw, baseline_kw=outcome.baseline_kw,
+                    )
+                samples[der_id].update(
                     commanded_kw=sched_kw, commanded_kvar=commanded_q,
                     model_predicted_kw=actual_kw, model_predicted_kvar=q_kvar,
                 )
@@ -2964,7 +3009,9 @@ class LiveCoSimulator:
                 lambda name, idx, start_day: self.circuit.get_original_load_kw(
                     name, idx, self.step_seconds, start_day),
             )
-            clamp_warnings.extend(mismatches)
+            clamp_count += len(mismatches)
+            clamped_kwh += sum(w["mismatch_kwh"] for w in mismatches)
+            clamp_warnings.extend(mismatches[:100 - len(clamp_warnings)])
             for name, residual in updates.items():
                 self.circuit.set_load_kw(name, residual, step_idx=step_idx)
 
@@ -2975,7 +3022,7 @@ class LiveCoSimulator:
                 measured = snap.measured.get(der_id)
                 p, q = measured if measured is not None else (predicted_p, predicted_q)
                 der_dispatch[der_id] = (sched_kw, p, q)
-                der_state_trace[der_id][-1].update(
+                samples[der_id].update(
                     actual_kw=p, actual_kvar=q,
                     measured_kw=p if measured is not None else None,
                     measured_kvar=q if measured is not None else None,
@@ -2983,7 +3030,8 @@ class LiveCoSimulator:
                 )
             rounded_bus_pu = {b: round(float(v), 5) for b, v in sorted(snap.bus_pu.items())}
             final_bus_voltages = rounded_bus_pu
-            step_bus_voltages.append(rounded_bus_pu)
+            traces.write(step_idx, samples, rounded_bus_pu)
+            del samples
 
             # ── Phase 4: Verify (Staggered MUP Batching + Pre-Settlement Final Flush) ──
             dt_hours = self.step_seconds / 3600.0
@@ -3249,6 +3297,7 @@ class LiveCoSimulator:
                     "sfdi": st.config.sfdi,
                     "bus": st.config.bus,
                     "terminal": self.circuit.voltage_key(st.config),
+                    "mup_id": st.mup_id,
                     "house_id": st.config.effective_house_id,
                     "der_type": st.config.der_type or "generic",
                     "appliance_role": effective_appliance_role(
@@ -3286,6 +3335,7 @@ class LiveCoSimulator:
 
         summary = {
             "mode": "live",
+            "start_epoch": self.start_epoch,
             "client_backend": self.client_backend,
             "mup_post_rate": self.mup_post_rate,
             "scenario": self.scenario,
@@ -3301,11 +3351,10 @@ class LiveCoSimulator:
             "json_path": json_path,
             "traffic_stats_path": traffic_path,
             "bus_voltages_pu": final_bus_voltages,
-            "step_bus_voltages_pu": step_bus_voltages,
+            **traces.fields(),
             "net_delivered_kwh": round(sum(cum_ver_kwh.values()), 6),
             "gross_delivered_kwh": round(sum(cum_abs_ver_kwh.values()), 6),
             "der_records": der_records,
-            "der_state_trace": der_state_trace,
             "disaggregation": {
                 "enabled_houses": sorted(self.house_bundles.keys()),
                 "disaggregated_loads": [
@@ -3313,8 +3362,9 @@ class LiveCoSimulator:
                     for h in self.disaggregated_houses
                 ],
                 "missing_loads": self.missing_house_loads,
-                "clamped_energy_kwh": sum(w["mismatch_kwh"] for w in clamp_warnings),
-                "clamp_warning_count": len(clamp_warnings),
+                "clamped_energy_kwh": clamped_kwh,
+                "clamp_warning_count": clamp_count,
+                "clamp_warnings_truncated": clamp_count > len(clamp_warnings),
                 "clamp_warnings": clamp_warnings,
             },
             "step_records": step_records,
@@ -3322,23 +3372,6 @@ class LiveCoSimulator:
         with open(json_path, "w", encoding="utf-8") as f:
             json.dump(summary, f, indent=2)
             f.write("\n")
-
-        # Automatically execute post-process ESI privacy & distinguishability analysis when available.
-        try:
-            import analyze_privacy  # noqa: WPS433
-
-            privacy_rep = analyze_privacy.analyze_run_dir(self.out_dir)
-            summary["privacy_report_path"] = os.path.join(
-                self.out_dir, "privacy_report.json"
-            )
-            summary["privacy_table_tex_path"] = os.path.join(
-                self.out_dir, "privacy_table.tex"
-            )
-            summary["privacy_k_min"] = privacy_rep["esi_crowd_blending"]["k_min"]
-        except ImportError:
-            pass
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Post-process privacy analysis warning: %s", exc)
 
         logger.info("Exported live results: %s and %s", csv_path, json_path)
         return summary
@@ -3697,9 +3730,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         client_backend=args.client_backend,
     )
     try:
-        sim.run()
+        summary = sim.run(postprocess=False)
     finally:
         sim.close()
+    # Release the worker, circuit, physics state and DHW schedules before analysis.
+    del sim, topology, circuit
+    from dhw_coupling import clear_dhw_schedule_cache
+    clear_dhw_schedule_cache()
+    postprocess_privacy(summary)
     return 0
 
 

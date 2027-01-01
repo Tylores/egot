@@ -306,12 +306,14 @@ class TestPrivacyAndLatexFigures(unittest.TestCase):
                 baseline_run_dir=base_dir,
             )
             self.assertEqual(len(rep["phase_exposure"]), 5)
-            # Raw behind-the-meter trace distinguishes all 5 DERs (|C|=5, k_min=1, k_med=1)
-            self.assertEqual(rep["raw_physical_distinguishability"]["equivalence_class_count"], 5)
+            # Identical raw and ESI kW/kWh cannot gain anonymity from a binning
+            # difference or a device-specific internal state marker.
+            self.assertEqual(rep["raw_physical_distinguishability"]["equivalence_class_count"], 3)
+            self.assertEqual(rep["identifier_aware"]["der"]["equivalence_class_count"], 5)
             # Quantized ESI envelope blends {der_1, der_2} (k=2) and {der_3, der_4} (k=2), leaving der_5 as k=1 outlier!
             self.assertEqual(rep["esi_crowd_blending"]["equivalence_class_count"], 3)
             self.assertEqual(rep["esi_crowd_blending"]["k_median"], 2.0)
-            self.assertLess(
+            self.assertEqual(
                 rep["esi_crowd_blending"]["shannon_entropy_bits"],
                 rep["raw_physical_distinguishability"]["shannon_entropy_bits"],
             )
