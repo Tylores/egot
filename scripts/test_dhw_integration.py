@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -343,7 +344,12 @@ class TestDHWPhysicsAndDisaggregation(unittest.TestCase):
                 wait_for_port("127.0.0.1", operator_port, timeout=10.0)
                 parsed_topo = egot_sim.load_topology(topo_path)
                 backend = egot_sim.OpenDSSBackend(dss_path, parsed_topo, step_seconds=300)
+                # Force voltage-dependent operation so terminal and predicted power
+                # differ by much more than rounding error.
+                backend._dss.Text.Command(f"Edit Generator.{der_ids[0]} Vminpu=1.10 Vmaxpu=1.25")
                 sim = egot_sim.LiveCoSimulator(
+                    client_backend="python",
+                    mup_post_rate=300,
                     topology=parsed_topo,
                     circuit=backend,
                     server_url=f"https://127.0.0.1:{port}",
@@ -355,10 +361,13 @@ class TestDHWPhysicsAndDisaggregation(unittest.TestCase):
                     workers=2,
                     out_dir=out_dir,
                     dss_file=dss_path,
-                    start_epoch=1750000000,
+                    start_epoch=1735689600,  # UTC start of the first loadshape interval.
                 )
                 try:
-                    summary = sim.run()
+                    with patch.object(
+                        egot_sim, "build_mup_readings_xml", wraps=egot_sim.build_mup_readings_xml
+                    ) as mup:
+                        summary = sim.run()
                 finally:
                     sim.close()
             finally:
@@ -389,6 +398,26 @@ class TestDHWPhysicsAndDisaggregation(unittest.TestCase):
                 expected_final_load_kw,
                 places=4,
             )
+
+            samples = [row for trace in summary["der_state_trace"].values() for row in trace]
+            self.assertTrue(any(abs(r["measured_kw"] - r["model_predicted_kw"]) > 0.1 for r in samples))
+            self.assertCountEqual(
+                [(r["epoch"], r["measured_kw"], r["measured_kvar"], r["voltage_pu"]) for r in samples],
+                [
+                    (c.kwargs["step_epoch"], c.kwargs["actual_kw"], c.kwargs["actual_kvar"], c.kwargs["bus_v_pu"])
+                    for c in mup.call_args_list
+                ],
+            )
+            for record in summary["der_records"]:
+                trace = summary["der_state_trace"][record["der_id"]]
+                for row in trace:
+                    for unit in ("kw", "kvar"):
+                        self.assertIn(f"commanded_{unit}", row)
+                        self.assertIn(f"model_predicted_{unit}", row)
+                        self.assertEqual(row[f"actual_{unit}"], row[f"measured_{unit}"])
+                self.assertAlmostEqual(
+                    record["verified_kwh"], sum(r["measured_kw"] for r in trace) * 300 / 3600, places=5
+                )
 
             # Zero mutation of source CSV and DSS files on disk!
             self.assertEqual(_sha256_file(csv_profile_path), csv_hash_before)

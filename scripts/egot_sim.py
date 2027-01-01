@@ -28,12 +28,8 @@ Scope Notes
 - Frequency Response (``CurveType=14``) is intentionally out of scope for
   transient simulation (no ParaEMT or synthetic frequency sweeps); ``CurveType=14``
   remains readable/configurable via IEEE 2030.5 ``DER``/``DERCurve`` routes only.
-- Default DER base voltage is ``0.24 kV`` (secondary), overridable per DER in
-  the topology JSON. On primary-only feeders like ``IEEE13Nodeckt.dss`` where
-  bus ``671`` is 4.16 kV L-L (2.4 kV L-N), either attach DERs to secondary
-  buses behind a service transformer (OEDISI / SMART-DS) or explicitly set
-  ``kv`` per DER in the topology JSON; this script never silently overrides
-  ``0.24`` to ``2.4``.
+- Omitted or zero kV requests the feeder's nominal service voltage. Explicit
+  ratings must match the selected bus, phases and connection.
 """
 
 from __future__ import annotations
@@ -287,6 +283,7 @@ class DERConfig:
     schedule: List[Dict[str, Any]] = field(default_factory=list)
     volt_var_curve: List[Tuple[float, float]] = field(default_factory=list)
     model_params: Dict[str, Any] = field(default_factory=dict)
+    conn: str = ""
 
     @property
     def sfdi_numeric(self) -> str:
@@ -364,7 +361,7 @@ def load_topology(topology_path: str, require_certs: bool = True) -> TopologyCon
         raw = json.load(f)
 
     feeder = str(raw.get("feeder", "unknown-feeder"))
-    default_kv = float(raw.get("default_kv", 0.24))
+    default_kv = float(raw.get("default_kv", 0.0))
     node_capacities = {
         str(k): float(v) for k, v in raw.get("node_capacities", {}).items()
     }
@@ -394,7 +391,6 @@ def load_topology(topology_path: str, require_certs: bool = True) -> TopologyCon
                 lfdi = f"{idx:040X}"
                 sfdi = f"{idx:012d}"
 
-        # Respect default_kv (0.24 kV secondary) unless explicitly overridden per DER.
         kv = float(cfg.get("kv", default_kv))
         house_id = str(cfg.get("house_id", "")).strip()
         appliance_role = str(cfg.get("appliance_role", "")).strip().lower()
@@ -439,6 +435,7 @@ def load_topology(topology_path: str, require_certs: bool = True) -> TopologyCon
             schedule=_normalize_schedule(cfg.get("schedule")),
             volt_var_curve=normalize_volt_var_curve(cfg.get("volt_var_curve")),
             model_params=model_params,
+            conn=str(cfg.get("conn") or cfg.get("connection") or ""),
         )
 
     houses: Dict[str, HouseConfig] = {}
@@ -1376,10 +1373,14 @@ class SolveSnapshot:
     max_pu: float
     losses_kw: float
     bus_pu: Dict[str, float]
+    measured: Dict[str, Tuple[float, float]] = field(default_factory=dict)
 
 
 class CircuitBackend:
     """Single-threaded circuit solver interface."""
+
+    def voltage_key(self, der: DERConfig) -> str:
+        return der.bus.lower()
 
     def get_bus_voltages_pu(self) -> Dict[str, float]:
         raise NotImplementedError
@@ -1405,7 +1406,7 @@ class CircuitBackend:
         del load_name, step_idx, step_seconds, start_day
         return 0.0
 
-    def set_load_kw(self, load_name: str, kw: float) -> None:
+    def set_load_kw(self, load_name: str, kw: float, *, step_idx: int = 0) -> None:
         del load_name, kw
 
     def solve(self, step_idx: int) -> SolveSnapshot:
@@ -1419,7 +1420,7 @@ def compile_dss_file(dss: Any, abs_dss: str) -> None:
     plus ``Export monitors`` and ``Plot`` directives. Executing those verbatim on initial
     compile would block for thousands of steps or pop up GUI plot errors. When such
     directives are detected, we run in the file's directory and strip ``Plot``/``Export``
-    lines while capping initial ``Solve`` to ``number=1``.
+    lines and use a single snapshot solve.
     """
     with open(abs_dss, "r", encoding="utf-8", errors="replace") as f:
         raw_text = f.read()
@@ -1433,6 +1434,8 @@ def compile_dss_file(dss: Any, abs_dss: str) -> None:
     )
     if not needs_sanitize:
         dss.Text.Command(f"Compile ({abs_dss})")
+        if any(line.strip().lower().startswith("solve") for line in raw_text.splitlines()):
+            _require_solution(dss)
         return
 
     prev_cwd = os.getcwd()
@@ -1447,11 +1450,171 @@ def compile_dss_file(dss: Any, abs_dss: str) -> None:
             if low.startswith("plot ") or low.startswith("export "):
                 continue
             if low.startswith("solve"):
-                dss.Text.Command("Solve")
+                dss.Text.Command("Set mode=snapshot")
+                dss.Solution.SolveSnap()
+                _require_solution(dss)
                 continue
             dss.Text.Command(stripped)
     finally:
         os.chdir(prev_cwd)
+
+
+def _require_solution(dss: Any) -> None:
+    if not dss.Solution.Converged():
+        raise RuntimeError(f"OpenDSS did not converge at hour {dss.Solution.DblHour()}")
+    for label, values in (
+        ("node voltages", dss.Circuit.AllBusMagPu()),
+        ("node phasors", dss.Circuit.AllBusVolts()),
+        ("losses", dss.Circuit.Losses()),
+        ("substation power", dss.Circuit.TotalPower()),
+    ):
+        if not len(values) or not all(math.isfinite(x) for x in values):
+            raise RuntimeError(f"Invalid OpenDSS {label}")
+
+
+def _compile_circuit(path: str) -> Any:
+    import opendssdirect
+
+    dss = opendssdirect.NewContext()
+    cwd = os.getcwd()
+    try:
+        compile_dss_file(dss, os.path.abspath(path))
+    finally:
+        os.chdir(cwd)
+    dss.Text.Command("Set mode=snapshot")
+    dss.Solution.SolveSnap()
+    _require_solution(dss)
+    return dss
+
+
+@dataclass(frozen=True)
+class _Connection:
+    bus: str
+    nodes: Tuple[int, ...]
+    phases: int
+    conn: str
+    kv: float
+
+    @property
+    def terminal(self) -> str:
+        return self.bus + "".join(f".{node}" for node in self.nodes)
+
+    def voltage(self, volts: Dict[Tuple[str, int], complex]) -> float:
+        v = [volts[self.bus, node] if node else 0j for node in self.nodes]
+        if self.phases == 1:
+            return abs(v[0] - v[1]) / (1000 * self.kv)
+        # DSS specifies multiphase kV line-to-line.
+        if self.conn == "delta":
+            pairs = list(zip(v, v[1:] + v[:1]))[:self.phases]
+            return sum(abs(a - b) for a, b in pairs) / len(pairs) / (1000 * self.kv)
+        return sum(abs(x - v[-1]) for x in v[:-1]) / self.phases / (1000 * self.kv / math.sqrt(3))
+
+
+def _resolve_connection(dss: Any, bus: str, phases: int, kv: float, conn: str = "") -> _Connection:
+    name, *suffix = bus.lower().split(".")
+    if dss.Circuit.SetActiveBus(name) < 0:
+        raise ValueError(f"Unknown OpenDSS bus {bus}")
+    base = dss.Bus.kVBase()
+    if not math.isfinite(base) or base <= 0:
+        raise ValueError(f"Missing voltage base at {bus}, run CalcVoltageBases")
+    available = list(dss.Bus.Nodes())
+    nodes = [int(x) for x in suffix]
+    if phases not in (1, 2, 3):
+        raise ValueError(f"Unsupported phase count {phases} at {bus}")
+    conn = conn.lower() or ("delta" if phases == 1 and len(nodes) == 2 and nodes[-1] else "wye")
+    if conn not in ("wye", "delta"):
+        raise ValueError(f"Unsupported connection {conn} at {bus}")
+    count = phases if conn == "wye" else min(3, phases + 1)
+    if not nodes:
+        nodes = sorted(n for n in available if n > 0)[:count]
+    if conn == "wye" and len(nodes) == phases:
+        nodes.append(0)
+    if (
+        len(nodes) != count + int(conn == "wye")
+        or len(set(nodes)) != len(nodes)
+        or 0 in nodes[:count]
+        or any(n and n not in available for n in nodes)
+    ):
+        raise ValueError(f"Invalid conductors {nodes} for {phases}-phase {conn} service at {bus}")
+    nominal = base
+    if phases > 1:
+        nominal *= math.sqrt(3)
+    elif conn == "delta":
+        # Center-tapped secondary legs are 180 degrees apart, unlike a 120 degree pair.
+        va = dss.Bus.VMagAngle()
+        angle = abs(va[2 * available.index(nodes[0]) + 1] - va[2 * available.index(nodes[1]) + 1])
+        nominal *= 2 if math.cos(math.radians(angle)) < -0.866 else math.sqrt(3)
+    if kv and not math.isclose(kv, nominal, rel_tol=0.02):
+        raise ValueError(f"Incompatible voltage at {bus}: {kv} kV, expected {nominal:.5g} kV ({conn})")
+    return _Connection(name, tuple(nodes), phases, conn, nominal)
+
+
+def _add_generator(dss: Any, der_id: str, service: _Connection, kw: float = 0.0) -> None:
+    # DSS derives its voltage base when kV is assigned. Set phases and connection first.
+    dss.Text.Command(
+        f"New Generator.{der_id} Phases={service.phases} Bus1={service.terminal} "
+        f"Conn={service.conn} kV={service.kv} kW={kw} kvar=0"
+    )
+
+
+def _voltages(dss: Any, services: Dict[str, _Connection]) -> Tuple[Dict[str, float], List[float]]:
+    names = dss.Circuit.AllNodeNames()
+    mags = dss.Circuit.AllBusMagPu()
+    raw = dss.Circuit.AllBusVolts()
+    phasors = {}
+    grouped: Dict[str, List[float]] = {}
+    pu = {}
+    energized = []
+    for key, mag, re, im in zip(names, mags, raw[::2], raw[1::2], strict=True):
+        bus, node = key.lower().rsplit(".", 1)
+        phasors[bus, int(node)] = complex(re, im)
+        pu[key.lower()] = mag
+        if mag > 0:
+            energized.append(mag)
+            grouped.setdefault(bus, []).append(mag)
+    if not energized:
+        raise RuntimeError("OpenDSS returned no energized nodes")
+    for bus, values in grouped.items():
+        pu[bus] = sum(values) / len(values)
+    for service in services.values():
+        pu[service.terminal] = service.voltage(phasors)
+    if not all(math.isfinite(v) for v in pu.values()):
+        raise RuntimeError("Non-finite service voltage")
+    return pu, energized
+
+
+def _terminal_power(dss: Any, index: int) -> Tuple[float, float]:
+    dss.Generators.Idx(index)
+    element = dss.CktElement
+    size = 2 * element.NumConductors()
+    powers = element.Powers()[:size]
+    if not size or len(powers) != size or not all(math.isfinite(v) for v in powers):
+        raise RuntimeError(f"Invalid terminal powers on {element.Name()}")
+    # Powers are into the first terminal, in kW and kvar, including the neutral once.
+    p, q = -sum(powers[::2]), -sum(powers[1::2])
+    if not math.isfinite(p) or not math.isfinite(q):
+        raise RuntimeError(f"Non-finite total power on {element.Name()}")
+    return p, q
+
+
+def _epoch_seconds(epoch: int) -> int:
+    dt = datetime.fromtimestamp(epoch, timezone.utc)
+    return int((dt - datetime(dt.year, 1, 1, tzinfo=timezone.utc)).total_seconds())
+
+
+def _load_services(dss: Any) -> Dict[str, Tuple[str, str, int]]:
+    """Map each load to its explicit terminal, including non-default phase and neutral."""
+    result = {}
+    idx = dss.Loads.First()
+    while idx:
+        element = dss.CktElement
+        bus = element.BusNames()[0].lower().split(".")[0]
+        terminal = bus + "".join(f".{node}" for node in element.NodeOrder()[:element.NumConductors()])
+        result[dss.Loads.Name().lower()] = (
+            terminal, "delta" if dss.Loads.IsDelta() else "wye", element.NumPhases()
+        )
+        idx = dss.Loads.Next()
+    return result
 
 
 class OpenDSSBackend(CircuitBackend):
@@ -1462,40 +1625,41 @@ class OpenDSSBackend(CircuitBackend):
         dss_file: str,
         topology: TopologyConfig,
         step_seconds: int,
+        start_epoch: Optional[int] = None,
+        *,
+        compiled: Any = None,
     ) -> None:
-        try:
-            import opendssdirect as dss
-        except ImportError as exc:
-            raise RuntimeError(
-                "opendssdirect is not installed. Install opendssdirect.py or pass --mock-dss."
-            ) from exc
+        if step_seconds <= 0:
+            raise ValueError("OpenDSS step duration must be positive")
+        self.step_seconds = step_seconds
+        self._dss = dss = compiled if compiled is not None else _compile_circuit(dss_file)
+        self._load_profiles: Dict[str, OpenDSSLoadProfile] = capture_opendss_loads(dss, step_seconds)
+        loads = _load_services(dss)
+        by_bus = {}
+        for service in loads.values():
+            by_bus.setdefault(service[0].split(".")[0], set()).add(service)
 
-        self._dss = dss
-        abs_dss = os.path.abspath(dss_file)
-        logger.info("Compiling OpenDSS circuit: %s (feeder=%s)", abs_dss, topology.feeder)
-        dss.Basic.ClearAll()
-        compile_dss_file(dss, abs_dss)
-
-        self._bus_names = [b.lower() for b in dss.Circuit.AllBusNames()]
-        # Capture all existing circuit Loads & LoadShapes in memory before solving
-        # (never mutates any source .csv or .dss files on disk).
-        self._load_profiles: Dict[str, OpenDSSLoadProfile] = capture_opendss_loads(
-            dss, default_step_s=step_seconds
-        )
-        logger.info(
-            "Loaded OpenDSS circuit with %d buses and %d loads.",
-            len(self._bus_names),
-            len(self._load_profiles),
-        )
-
+        self.services: Dict[str, _Connection] = {}
         for der in topology.ders.values():
-            # Respect topology kv (default 0.24 kV secondary); never silently override to 2.4 kV.
-            cmd = (
-                f"New Generator.{der.der_id} Bus1={der.bus} "
-                f"kW=0 kvar=0 kV={der.kv} Phases={der.phases}"
-            )
-            dss.Text.Command(cmd)
-            logger.debug("Added OpenDSS Generator: %s", cmd)
+            bus, conn = der.bus.lower(), der.conn.lower()
+            if "." not in bus:
+                house = topology.houses.get(der.effective_house_id)
+                matched = loads.get(house.load_name.lower()) if house else None
+                choices = {
+                    svc for svc in by_bus.get(bus, ())
+                    if svc[2] == der.phases and (not conn or conn == svc[1])
+                }
+                if matched in choices:
+                    bus, conn, _ = matched
+                elif len(choices) == 1:
+                    bus, conn, _ = next(iter(choices))
+                elif choices:
+                    raise ValueError(f"Ambiguous service at {bus} for {der.der_id}. Specify conductor nodes.")
+            svc = _resolve_connection(dss, bus, der.phases, der.kv, conn)
+            self.services[der.der_id] = svc
+            der.kv = svc.kv
+        for der_id, svc in self.services.items():
+            _add_generator(dss, der_id, svc)
 
         # Cache OpenDSS integer indices once so per-step updates write directly to
         # dss.Loads / dss.Generators properties without per-element string parsing.
@@ -1511,27 +1675,59 @@ class OpenDSSBackend(CircuitBackend):
             self._gen_idx[str(dss.Generators.Name()).strip().lower()] = int(g_idx)
             g_idx = dss.Generators.Next()
 
-        dss.Text.Command(f"Set mode=daily stepsize={int(step_seconds)}s number=1")
-        dss.Solution.Solve()
+        dss.Text.Command(f"Set mode=yearly stepsize={step_seconds}s number=1")
+        self._replay: Dict[str, OpenDSSLoadProfile] = {}
+        self.set_epoch(start_epoch)
+
+    def set_epoch(self, epoch: Optional[int]) -> None:
+        offset = _epoch_seconds(epoch) if epoch is not None else 0
+        if getattr(self, "_offset_s", None) == offset:
+            return
+        self._offset_s = offset
+        # Native DSS rounds to the nearest interval end. For irregular shapes or
+        # differing cadences this can select yesterday's last point at step zero.
+        for key, profile in self._load_profiles.items():
+            if profile.pmult and (profile.interval_s != self.step_seconds or offset % self.step_seconds):
+                self._detach_shape(key)
+                self._replay[key] = profile
+        self._replay_shapes(0)
+        # Fixed-interval DSS shapes label sample zero by the end of interval zero.
+        # Prime the controller at that sample without consuming a time-series step.
+        solution = self._dss.Solution
+        solution.DblHour((self._offset_s + self.step_seconds) / 3600)
+        solution.SolveSnap()
+        _require_solution(self._dss)
+        solution.DblHour(self._offset_s / 3600)
+
+    def voltage_key(self, der: DERConfig) -> str:
+        return self.services[der.der_id].terminal
 
     def has_load(self, load_name: str) -> bool:
         return (load_name or "").strip().lower() in self._load_profiles
 
-    def prepare_disaggregated_load(self, load_name: str) -> bool:
-        key = (load_name or "").strip().lower()
-        prof = self._load_profiles.get(key)
-        if prof is None:
-            return False
-        # Detach Daily/Yearly LoadShape pointers in memory on this specific Load so
-        # explicit per-step Load.<name>.kW = max(0, P_orig(t) - P_der_uncoord(t))
-        # is not multiplied by PMult a second time during mode=daily solves.
-        idx = self._load_idx.get(prof.dss_name.lower())
-        if idx is not None:
-            self._dss.Loads.Idx(idx)
-        else:
-            self._dss.Loads.Name(prof.dss_name)
+    def _detach_shape(self, key: str) -> None:
+        self._dss.Loads.Idx(self._load_idx[key])
         self._dss.Loads.Daily("")
         self._dss.Loads.Yearly("")
+
+    def _write_load(self, key: str, kw: float, kvar: float) -> None:
+        if not math.isfinite(kw) or not math.isfinite(kvar):
+            raise ValueError(f"Non-finite demand for load {key}")
+        self._dss.Loads.Idx(self._load_idx[key])
+        self._dss.Loads.kW(kw)
+        # DSS recomputes kvar from power factor when kW is set. Restore Q last.
+        self._dss.Loads.kvar(kvar)
+
+    def _replay_shapes(self, step_idx: int) -> None:
+        for key, profile in self._replay.items():
+            self._write_load(key, *profile.power_at(step_idx, self.step_seconds, offset_s=self._offset_s))
+
+    def prepare_disaggregated_load(self, load_name: str) -> bool:
+        key = load_name.strip().lower()
+        if key not in self._load_idx:
+            return False
+        self._replay.pop(key, None)
+        self._detach_shape(key)
         return True
 
     def get_original_load_kw(
@@ -1544,68 +1740,51 @@ class OpenDSSBackend(CircuitBackend):
         prof = self._load_profiles.get((load_name or "").strip().lower())
         if prof is None:
             return 0.0
-        return prof.kw_at(step_idx, step_seconds, start_day=start_day)
+        p, _ = prof.power_at(step_idx, step_seconds, start_day, offset_s=self._offset_s)
+        return max(0.0, p)
 
-    def set_load_kw(self, load_name: str, kw: float, kvar: Optional[float] = None) -> None:
+    def set_load_kw(
+        self, load_name: str, kw: float, kvar: Optional[float] = None, *, step_idx: int = 0
+    ) -> None:
         prof = self._load_profiles.get((load_name or "").strip().lower())
         if prof is None:
             return
-        clamped_kw = max(0.0, float(kw))
-        idx = self._load_idx.get(prof.dss_name.lower())
-        if idx is not None:
-            self._dss.Loads.Idx(idx)
-        else:
-            self._dss.Loads.Name(prof.dss_name)
-        self._dss.Loads.kW(clamped_kw)
-        if kvar is not None:
-            self._dss.Loads.kvar(float(kvar))
+        if kvar is None:
+            _, kvar = prof.power_at(step_idx, self.step_seconds, offset_s=self._offset_s)
+        self._write_load(prof.dss_name.lower(), max(float(kw), 0.0), float(kvar))
 
     def get_active_load_kw(self, load_name: str) -> Optional[float]:
-        prof = self._load_profiles.get((load_name or "").strip().lower())
-        if prof is None:
+        idx = self._load_idx.get(load_name.strip().lower())
+        if idx is None:
             return None
-        idx = self._load_idx.get(prof.dss_name.lower())
-        if idx is not None:
-            self._dss.Loads.Idx(idx)
-        else:
-            self._dss.Loads.Name(prof.dss_name)
+        self._dss.Loads.Idx(idx)
         return float(self._dss.Loads.kW())
 
     def get_bus_voltages_pu(self) -> Dict[str, float]:
-        dss = self._dss
-        node_names = dss.Circuit.AllNodeNames()
-        mags = dss.Circuit.AllBusMagPu()
-        grouped: Dict[str, List[float]] = {}
-        for node_name, mag in zip(node_names, mags):
-            bus_base = node_name.split(".", 1)[0].lower()
-            grouped.setdefault(bus_base, []).append(float(mag))
-        return {bus: sum(vals) / len(vals) for bus, vals in grouped.items() if vals}
+        return _voltages(self._dss, self.services)[0]
 
     def set_der_power(self, der_id: str, kw: float, kvar: float) -> None:
-        g_idx = self._gen_idx.get(der_id.lower())
-        if g_idx is not None:
-            self._dss.Generators.Idx(g_idx)
-            self._dss.Generators.kW(float(kw))
-            self._dss.Generators.kvar(float(kvar))
-            return
-        self._dss.Text.Command(f"Generator.{der_id}.kW={kw:.6f}")
-        self._dss.Text.Command(f"Generator.{der_id}.kvar={kvar:.6f}")
+        if not math.isfinite(kw) or not math.isfinite(kvar):
+            raise ValueError(f"Non-finite dispatch for {der_id}")
+        generators = self._dss.Generators
+        generators.Idx(self._gen_idx[der_id.lower()])
+        generators.kW(float(kw))
+        generators.kvar(float(kvar))
 
     def solve(self, step_idx: int) -> SolveSnapshot:
-        del step_idx
         dss = self._dss
+        self._replay_shapes(step_idx)
+        dss.Solution.DblHour((self._offset_s + step_idx * self.step_seconds) / 3600)
         dss.Solution.Solve()
-        mags = [float(v) for v in dss.Circuit.AllBusMagPu() if v > 0]
-        if not mags:
-            mags = [1.0]
-        losses_kw = float(dss.Circuit.Losses()[0]) / 1000.0
-        bus_pu = self.get_bus_voltages_pu()
+        _require_solution(dss)
+        bus_pu, mags = _voltages(dss, self.services)
         return SolveSnapshot(
             min_pu=min(mags),
             avg_pu=sum(mags) / len(mags),
             max_pu=max(mags),
-            losses_kw=losses_kw,
+            losses_kw=dss.Circuit.Losses()[0] / 1000.0,
             bus_pu=bus_pu,
+            measured={name: _terminal_power(dss, self._gen_idx[name.lower()]) for name in self.services},
         )
 
 
@@ -1624,6 +1803,9 @@ class MockOpenDSSBackend(CircuitBackend):
         mock_loads: Optional[Dict[str, List[float]]] = None,
     ) -> None:
         self._topology = topology
+        for der in topology.ders.values():
+            if not der.kv:  # Synthetic feeders have no DSS voltage bases.
+                der.kv = 0.24
         self._scenario = scenario
         all_buses = (
             set(topology.node_capacities.keys())
@@ -1682,7 +1864,7 @@ class MockOpenDSSBackend(CircuitBackend):
         self._last_orig_load_kw[key] = val
         return val
 
-    def set_load_kw(self, load_name: str, kw: float) -> None:
+    def set_load_kw(self, load_name: str, kw: float, *, step_idx: int = 0) -> None:
         key = (load_name or "").strip().lower()
         if key in self._mock_load_series:
             self._active_load_kw[key] = max(0.0, float(kw))
@@ -1959,6 +2141,9 @@ class LiveCoSimulator:
             # Align to a clean boundary divisible by step_seconds.
             now_s = int(time.time())
             self.start_epoch = now_s - (now_s % max(60, self.step_seconds))
+
+        if isinstance(self.circuit, OpenDSSBackend):
+            self.circuit.set_epoch(self.start_epoch)
 
         # Persistent MTLSSession per DER when using the Python backend; Go fleet-worker
         # owns per-DER mTLS sessions inside a single Go process when client_backend == "go".
@@ -2656,24 +2841,15 @@ class LiveCoSimulator:
             for der_id, st in self.states.items():
                 sched_kw = float(ctrl_by_der[der_id]["scheduled_kw"])
                 dr_active = ctrl_by_der[der_id]["active_dr_mrid"] is not None
-                bus_v_pu = pre_bus_pu.get(st.config.bus.lower(), 1.0)
+                bus_v_pu = pre_bus_pu[self.circuit.voltage_key(st.config)]
                 bid_kw = step_bids[der_id][0]
 
+                commanded_q = 0.0
                 if self.scenario == "volt-var":
-                    if st.model is not None and st.config.der_type in ("pv", "battery"):
-                        q_kvar = st.model.compute_reactive_kvar(
-                            sched_kw,
-                            bus_v_pu,
-                            lambda v, pts=st.volt_var_points, qmax=st.config.rated_kvar: eval_volt_var_curve(
-                                v, pts, qmax
-                            ),
-                        )
-                    else:
-                        q_kvar = eval_volt_var_curve(
-                            bus_v_pu, st.volt_var_points, st.config.rated_kvar
-                        )
-                else:
-                    q_kvar = 0.0
+                    commanded_q = eval_volt_var_curve(bus_v_pu, st.volt_var_points, st.config.rated_kvar)
+                q_kvar = commanded_q
+                if self.scenario == "volt-var" and st.model is not None and st.config.der_type in ("pv", "battery"):
+                    q_kvar = st.model.compute_reactive_kvar(sched_kw, bus_v_pu, lambda _: commanded_q)
 
                 if st.model is not None:
                     outcome = st.model.step(
@@ -2695,8 +2871,6 @@ class LiveCoSimulator:
                             "raw_physical_kw": outcome.baseline_kw,
                             "esi_bid_kw": outcome.esi_bid_kw,
                             "scheduled_kw": round(sched_kw, 4),
-                            "actual_kw": actual_kw,
-                            "actual_kvar": q_kvar,
                             "internal_state": outcome.internal_state,
                         }
                     )
@@ -2710,12 +2884,14 @@ class LiveCoSimulator:
                             "raw_physical_kw": round(actual_kw, 4),
                             "esi_bid_kw": round(bid_kw, 4),
                             "scheduled_kw": round(sched_kw, 4),
-                            "actual_kw": round(actual_kw, 4),
-                            "actual_kvar": round(q_kvar, 4),
                             "internal_state": {},
                         }
                     )
 
+                der_state_trace[der_id][-1].update(
+                    commanded_kw=sched_kw, commanded_kvar=commanded_q,
+                    model_predicted_kw=actual_kw, model_predicted_kvar=q_kvar,
+                )
                 self.circuit.set_der_power(der_id, kw=actual_kw, kvar=q_kvar)
                 der_dispatch[der_id] = (sched_kw, actual_kw, q_kvar)
 
@@ -2749,9 +2925,21 @@ class LiveCoSimulator:
                         p_orig,
                     )
                 p_disagg = max(0.0, p_orig - p_uncoord)
-                self.circuit.set_load_kw(house_cfg.load_name, p_disagg)
+                self.circuit.set_load_kw(house_cfg.load_name, p_disagg, step_idx=step_idx)
 
             snap = self.circuit.solve(step_idx)
+            # Both MUP clients and the interval energy integrals use the same solved terminal.
+            for der_id, st in self.states.items():
+                sched_kw, predicted_p, predicted_q = der_dispatch[der_id]
+                measured = snap.measured.get(der_id)
+                p, q = measured if measured is not None else (predicted_p, predicted_q)
+                der_dispatch[der_id] = (sched_kw, p, q)
+                der_state_trace[der_id][-1].update(
+                    actual_kw=p, actual_kvar=q,
+                    measured_kw=p if measured is not None else None,
+                    measured_kvar=q if measured is not None else None,
+                    voltage_pu=snap.bus_pu[self.circuit.voltage_key(st.config)],
+                )
             rounded_bus_pu = {b: round(float(v), 5) for b, v in sorted(snap.bus_pu.items())}
             final_bus_voltages = rounded_bus_pu
             step_bus_voltages.append(rounded_bus_pu)
@@ -2762,7 +2950,7 @@ class LiveCoSimulator:
                 telem_payload: Dict[str, Dict[str, Any]] = {}
                 for der_id, st in self.states.items():
                     _, actual_kw, q_kvar = der_dispatch[der_id]
-                    v_pu = snap.bus_pu.get(st.config.bus.lower(), snap.avg_pu)
+                    v_pu = snap.bus_pu[self.circuit.voltage_key(st.config)]
                     telem_payload[der_id] = {
                         "timestamp": step_epoch,
                         "duration_sec": self.step_seconds,
@@ -2790,7 +2978,7 @@ class LiveCoSimulator:
                 def _post_verify(st: DERRuntimeState) -> Dict[str, Any]:
                     assert st.session is not None
                     _, actual_kw, q_kvar = der_dispatch[st.config.der_id]
-                    v_pu = snap.bus_pu.get(st.config.bus.lower(), snap.avg_pu)
+                    v_pu = snap.bus_pu[self.circuit.voltage_key(st.config)]
                     mr_status = 0
 
                     if self.steps_per_mup_post <= 1:
@@ -3007,6 +3195,7 @@ class LiveCoSimulator:
                     "lfdi": st.config.lfdi,
                     "sfdi": st.config.sfdi,
                     "bus": st.config.bus,
+                    "terminal": self.circuit.voltage_key(st.config),
                     "house_id": st.config.effective_house_id,
                     "der_type": st.config.der_type or "generic",
                     "appliance_role": effective_appliance_role(
@@ -3108,13 +3297,10 @@ class EGoTGridSim:
     """Backward-compatible offline OpenDSS time-series simulator for CSV logs."""
 
     def __init__(self, dss_file: str, mapping_file: Optional[str] = None) -> None:
-        import opendssdirect as dss  # Lazy import so live/mock mode works without it
-
-        self._dss = dss
         self.dss_file = os.path.abspath(dss_file)
         self.mapping_file = os.path.abspath(mapping_file) if mapping_file else None
         self.der_mapping: Dict[str, Any] = {}
-        self.default_kv: float = 0.24
+        self.default_kv: float = 0.0
         self.results: List[Dict[str, Any]] = []
 
         self._initialize_dss()
@@ -3123,39 +3309,36 @@ class EGoTGridSim:
 
     def _initialize_dss(self) -> None:
         logger.info("Loading OpenDSS model: %s", self.dss_file)
-        self._dss.Basic.ClearAll()
-        self._dss.Text.Command(f"Compile ({self.dss_file})")
+        self._dss = _compile_circuit(self.dss_file)
         self.nodes = self._dss.Circuit.AllBusNames()
         logger.info("Model loaded with %d nodes.", len(self.nodes))
 
     def _load_mapping(self) -> None:
-        if self.mapping_file and os.path.exists(self.mapping_file):
+        if self.mapping_file:
             with open(self.mapping_file, "r", encoding="utf-8") as f:
                 raw = json.load(f)
             if isinstance(raw, dict) and "ders" in raw:
-                self.default_kv = float(raw.get("default_kv", 0.24))
+                self.default_kv = float(raw.get("default_kv", 0.0))
                 self.der_mapping = raw["ders"]
             else:
                 self.der_mapping = raw
             logger.info("Loaded mapping for %d DERs.", len(self.der_mapping))
-        else:
-            logger.warning("Mapping file %s not found. Will use fallback mapping.", self.mapping_file)
 
     def add_der(
         self,
         device_id: str,
         bus: str,
         kw: float = 0.0,
-        kv: float = 0.24,
+        kv: float = 0.0,
         phases: int = 1,
+        conn: str = "",
     ) -> None:
         """Dynamically add a DER to the OpenDSS circuit."""
-        self._dss.Text.Command(
-            f"New Generator.{device_id} Bus1={bus} kW={kw} kV={kv} Phases={phases}"
-        )
+        svc = _resolve_connection(self._dss, bus, phases, kv, conn)
+        _add_generator(self._dss, device_id, svc, kw)
         logger.debug("Added DER %s at bus %s (kV=%s)", device_id, bus, kv)
 
-    def run_time_series(self, telemetry_csv: str, step_seconds: int = 60):
+    def run_time_series(self, telemetry_csv: str, step_seconds: int = 60, start_epoch: int = 0):
         import pandas as pd
 
         telemetry_csv = os.path.abspath(telemetry_csv)
@@ -3163,51 +3346,50 @@ class EGoTGridSim:
             logger.error("Telemetry file %s not found.", telemetry_csv)
             return None
 
-        df = pd.read_csv(telemetry_csv)
-        devices = df["Device"].unique()
-
-        for dev in devices:
+        df = pd.read_csv(telemetry_csv, dtype={"Device": str})
+        # Preserve mapping-free replay on a feeder with a single load bus.
+        # Never redirect an unrecognized entry in an explicit mapping.
+        if not self.mapping_file:
+            buses = {terminal.split(".")[0] for terminal, _, _ in _load_services(self._dss).values()}
+            if len(buses) == 1:
+                self.der_mapping = dict.fromkeys(df["Device"].unique(), buses.pop())
+        ders = {}
+        for dev in df["Device"].unique():
             entry = self.der_mapping.get(dev)
-            if isinstance(entry, dict):
-                bus = str(entry["bus"])
-                kv = float(entry.get("kv", self.default_kv))
-                phases = int(entry.get("phases", 1))
-            elif isinstance(entry, str):
-                bus = entry
-                kv = self.default_kv
-                phases = 1
-            else:
-                # Fallback only when no topology mapping was supplied.
-                bus = "671"
-                kv = self.default_kv
-                phases = 1
-                self.der_mapping[dev] = bus
-                logger.info("No topology entry for %s; falling back to bus %s (kV=%s)", dev, bus, kv)
-
-            self.add_der(dev, bus, kv=kv, phases=phases)
+            if isinstance(entry, str):
+                entry = {"bus": entry}
+            if not isinstance(entry, dict) or not entry.get("bus"):
+                raise ValueError(f"No OpenDSS bus mapping for {dev}")
+            ders[dev] = DERConfig(
+                dev, str(entry["bus"]), float(entry.get("kv", self.default_kv)),
+                int(entry.get("phases", 1)), "", "", "", "",
+                conn=str(entry.get("conn") or entry.get("connection") or ""),
+            )
 
         logger.info("Starting offline time-series simulation...")
-        self._dss.Text.Command(f"Set mode=daily stepsize={int(step_seconds)}s number=1")
+        backend = OpenDSSBackend(
+            self.dss_file, TopologyConfig(self.dss_file, self.default_kv, {}, ders),
+            step_seconds, start_epoch, compiled=self._dss,
+        )
 
         if "Step" not in df.columns:
             df["Step"] = range(len(df))
 
-        for step in df["Step"].unique():
+        for index, step in enumerate(df["Step"].unique()):
             step_data = df[df["Step"] == step]
             for _, row in step_data.iterrows():
                 dev = row["Device"]
                 # Legacy CSV Power(W) is positive for load, negative for generation.
                 power_kw = -row["Power(W)"] / 1000.0
-                self._dss.Text.Command(f"Generator.{dev}.kW={power_kw}")
+                backend.set_der_power(dev, power_kw, 0.0)
 
-            self._dss.Solution.Solve()
-            mags = self._dss.Circuit.AllBusMagPu()
+            snap = backend.solve(index)
             self.results.append(
                 {
                     "Step": step,
-                    "Losses_kW": self._dss.Circuit.Losses()[0] / 1000.0,
-                    "Avg_Voltage_pu": sum(mags) / len(mags),
-                    "Min_Voltage_pu": min(mags),
+                    "Losses_kW": snap.losses_kw,
+                    "Avg_Voltage_pu": snap.avg_pu,
+                    "Min_Voltage_pu": snap.min_pu,
                 }
             )
 
@@ -3239,6 +3421,8 @@ def run_offline_suite(
     topology_path: Optional[str],
     out_dir: str,
     offline_csv: Optional[str] = None,
+    step_seconds: int = 60,
+    start_epoch: int = 0,
 ) -> None:
     """Replay an explicit offline telemetry CSV (or CSVs in out_dir) through OpenDSS."""
     os.makedirs(out_dir, exist_ok=True)
@@ -3261,7 +3445,7 @@ def run_offline_suite(
         out_path = os.path.join(out_dir, f"{stem}_results.csv")
         logger.info("Running offline OpenDSS simulation for %s...", in_path)
         sim = EGoTGridSim(dss_path, mapping_file=topology_path)
-        res = sim.run_time_series(in_path)
+        res = sim.run_time_series(in_path, step_seconds, start_epoch)
         if res is not None:
             res.to_csv(out_path, index=False)
             logger.info("Generated %s", out_path)
@@ -3390,7 +3574,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
 
     if args.mode == "offline":
-        run_offline_suite(args.dss, args.topology, args.out_dir, offline_csv=args.offline_csv)
+        run_offline_suite(
+            args.dss, args.topology, args.out_dir, args.offline_csv, args.step_seconds, args.start_epoch or 0
+        )
         return 0
 
     if not args.topology:
@@ -3400,7 +3586,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.mock_dss:
         circuit: CircuitBackend = MockOpenDSSBackend(topology, args.scenario)
     else:
-        circuit = OpenDSSBackend(args.dss, topology, args.step_seconds)
+        if args.start_epoch is None:
+            now = int(time.time())
+            args.start_epoch = now - now % max(60, args.step_seconds)
+        circuit = OpenDSSBackend(args.dss, topology, args.step_seconds, args.start_epoch)
 
     sim = LiveCoSimulator(
         topology=topology,

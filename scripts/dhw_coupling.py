@@ -9,6 +9,7 @@ SMART-DS ``.csv`` load-shape files.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass, field
 import math
 from typing import Any, Dict, List, Optional, Tuple
@@ -128,19 +129,41 @@ class OpenDSSLoadProfile:
     base_kvar: float
     shape_name: str
     pmult: List[float]
-    interval_s: int
+    interval_s: float
+    use_actual: bool = False
+    qmult: List[float] = field(default_factory=list)
+    hours: List[float] = field(default_factory=list)
+
+    def power_at(
+        self, step_idx: int, step_seconds: int, start_day: int = 1, *, offset_s: int | None = None
+    ) -> Tuple[float, float]:
+        """Original kW and kvar. Fixed samples cover intervals, irregular points interpolate."""
+        if not self.pmult:
+            return self.base_kw, self.base_kvar
+        n = len(self.pmult)
+        period = self.hours[-1] * 3600 if self.hours else n * self.interval_s
+        if offset_s is None:
+            offset_s = (start_day - 1) * 86400 if period >= 7 * 86400 else 0
+        elapsed = offset_s + step_idx * step_seconds
+        if self.hours:
+            hour = elapsed / 3600
+            if hour > self.hours[-1] and period > 0:
+                hour %= self.hours[-1]
+            i = max(0, bisect_right(self.hours, hour) - 1)
+            j = min(n - 1, i + 1)
+            frac = max(0, hour - self.hours[i]) / (self.hours[j] - self.hours[i]) if i != j else 0
+        else:
+            i = j = int(elapsed // self.interval_s) % n
+            frac = 0
+        p = self.pmult[i] + frac * (self.pmult[j] - self.pmult[i])
+        if self.qmult:
+            q = self.qmult[i] + frac * (self.qmult[j] - self.qmult[i])
+        else:
+            q = 0.0 if self.use_actual else p
+        return (p, q) if self.use_actual else (self.base_kw * p, self.base_kvar * q)
 
     def kw_at(self, step_idx: int, step_seconds: int, start_day: int = 1) -> float:
-        if not self.pmult:
-            return max(0.0, self.base_kw)
-        n = len(self.pmult)
-        int_s = max(1, self.interval_s)
-        total_shape_s = n * int_s
-        # Align to day-of-year offset when the LoadShape spans multiple days (e.g. SMART-DS 35,040-pt yearly CSV).
-        day_offset_s = max(0, int(start_day) - 1) * 86400 if total_shape_s >= 7 * 86400 else 0
-        elapsed_s = day_offset_s + int(step_idx) * int(step_seconds)
-        shape_idx = int((elapsed_s // int_s) % n)
-        return max(0.0, float(self.base_kw) * float(self.pmult[shape_idx]))
+        return max(0.0, self.power_at(step_idx, step_seconds, start_day)[0])
 
 
 def effective_house_id_for_der(bus: str, explicit_house_id: str = "") -> str:
@@ -446,30 +469,29 @@ def compute_house_uncoordinated_kw(
 
 def capture_opendss_loads(dss: Any, default_step_s: int = 300) -> Dict[str, OpenDSSLoadProfile]:
     """Snapshot all active-circuit OpenDSS Loads and their LoadShape multipliers (read-only on CSVs)."""
-    shapes_by_low: Dict[str, Tuple[List[float], int]] = {}
+    shapes = {}
     for sname in dss.LoadShape.AllNames() or []:
         if not sname or sname.lower() == "none":
             continue
-        dss.LoadShape.Name(sname)
-        pmult = [float(v) for v in (dss.LoadShape.PMult() or [])]
-        s_int = float(dss.LoadShape.SInterval() or 0.0)
-        m_int = float(dss.LoadShape.MinInterval() or 0.0)
-        h_int = float(dss.LoadShape.HrInterval() or 0.0)
-        if s_int > 0:
-            int_s = int(round(s_int))
-        elif m_int > 0:
-            int_s = int(round(m_int * 60.0))
-        elif h_int > 0:
-            int_s = int(round(h_int * 3600.0))
-        elif len(pmult) == 35040:
-            int_s = 900
-        elif len(pmult) == 105120:
-            int_s = 300
-        elif len(pmult) == 8760:
-            int_s = 3600
-        else:
-            int_s = max(1, int(default_step_s))
-        shapes_by_low[sname.lower()] = (pmult, max(1, int_s))
+        shape = dss.LoadShape
+        shape.Name(sname)
+        n = shape.Npts()
+        if not n:
+            continue
+        p = list(shape.PMult())
+        q = list(shape.QMult())
+        # DSS C-API returns a single zero for an absent array.
+        if q == [0.0] and (n > 1 or not dss.Properties.Value("QMult").strip()):
+            q = []
+        interval = float(shape.SInterval())
+        hours = list(shape.TimeArray()) if interval == 0 else []
+        if len(p) != n or (q and len(q) != n) or (interval == 0 and len(hours) != n):
+            raise ValueError(f"Malformed loadshape {sname}")
+        if not all(math.isfinite(v) for seq in (p, q, hours, [interval]) for v in seq):
+            raise ValueError(f"Non-finite loadshape {sname}")
+        if interval < 0 or (hours and hours[0] < 0) or any(a >= b for a, b in zip(hours, hours[1:])):
+            raise ValueError(f"Invalid time coordinates in loadshape {sname}")
+        shapes[sname.lower()] = (p, q, interval, hours, shape.UseActual())
 
     profiles: Dict[str, OpenDSSLoadProfile] = {}
     for lname in dss.Loads.AllNames() or []:
@@ -479,7 +501,9 @@ def capture_opendss_loads(dss: Any, default_step_s: int = 300) -> Dict[str, Open
         base_kw = float(dss.Loads.kW())
         base_kvar = float(dss.Loads.kvar())
         shape_ref = str(dss.Loads.Yearly() or dss.Loads.Daily() or "").strip()
-        pmult_vals, int_s = shapes_by_low.get(shape_ref.lower(), ([], max(1, int(default_step_s))))
+        pmult_vals, qmult, int_s, hours, use_actual = shapes.get(
+            shape_ref.lower(), ([], [], default_step_s, [], False)
+        )
         profiles[lname.lower()] = OpenDSSLoadProfile(
             dss_name=lname,
             base_kw=base_kw,
@@ -487,5 +511,8 @@ def capture_opendss_loads(dss: Any, default_step_s: int = 300) -> Dict[str, Open
             shape_name=shape_ref,
             pmult=pmult_vals,
             interval_s=int_s,
+            hours=hours,
+            use_actual=use_actual,
+            qmult=qmult,
         )
     return profiles

@@ -15,6 +15,13 @@ _SCRIPTS_DIR = os.path.dirname(_SERVICES_DIR)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+from egot_sim import (  # noqa: E402
+    DERConfig,
+    OpenDSSBackend,
+    TopologyConfig,
+    _compile_circuit,
+    _load_services,
+)
 from der_models import (  # noqa: E402
     BatteryStorageModel,
     CycleApplianceModel,
@@ -27,10 +34,8 @@ from dhw_coupling import (  # noqa: E402
     DHWProfileConfig,
     HouseConfig,
     HouseDHWBundle,
-    OpenDSSLoadProfile,
     attach_house_dhw_to_model,
     build_house_dhw_bundle,
-    capture_opendss_loads,
     compute_house_uncoordinated_kw,
     effective_appliance_role,
     effective_house_id_for_der,
@@ -87,6 +92,7 @@ class DERAsset:
     flex_min_kw: float = 0.0
     flex_max_kw: float = 0.0
     last_q_kvar: float = 0.0
+    conn: str = ""
 
 
 @dataclass
@@ -98,6 +104,7 @@ class StepSnapshot:
     v_min_pu: float
     v_med_pu: float
     v_max_pu: float
+    measured: Dict[str, Tuple[float, float]] = field(default_factory=dict)
 
 
 class _HeadlessDSSBackend:
@@ -110,87 +117,39 @@ class _HeadlessDSSBackend:
         houses: Dict[str, HouseConfig],
         step_seconds: int,
         steps: int,
+        start_epoch: int = 0,
+        compiled: Any = None,
     ) -> None:
         self.step_seconds = int(step_seconds)
         self.steps = int(steps)
         self.is_opendss = False
         self.feeder_name = "Synthetic-Residential-Feeder"
-        self._dss: Any = None
-        self._load_profiles: Dict[str, OpenDSSLoadProfile] = {}
-        self._load_idx: Dict[str, int] = {}
-        self._gen_idx: Dict[str, int] = {}
+        self._path = os.path.abspath(dss_path) if dss_path else None
+        self._epoch = start_epoch
+        self._prepared: set[str] = set()
+        self._started = False
         self._buses: List[str] = []
         self._synthetic_base_kw: List[float] = []
         self._bus_impedances: Dict[str, float] = {}
 
-        if dss_path and os.path.isfile(dss_path):
-            try:
-                import opendssdirect as dss  # type: ignore[import-untyped]
-
-                abs_dss = os.path.normpath(dss_path) if os.path.isabs(dss_path) else os.path.abspath(dss_path)
-                dss_dir = os.path.dirname(abs_dss)
-                try:
-                    orig_cwd: Optional[str] = os.getcwd()
-                except OSError:
-                    orig_cwd = None
-                try:
-                    os.chdir(dss_dir)
-                    dss.Basic.ClearAll()
-                    dss.Basic.DataPath(dss_dir)
-                    dss.Text.Command(f'Compile "{abs_dss}"')
-                finally:
-                    if orig_cwd and os.path.isdir(orig_cwd):
-                        os.chdir(orig_cwd)
-
-                err_txt = str(dss.Error.Description() or "").strip()
-                bus_names = [str(b).lower() for b in (dss.Circuit.AllBusNames() or [])]
-                if bus_names:
-                    self._dss = dss
-                    self.is_opendss = True
-                    self.feeder_name = str(dss.Circuit.Name() or os.path.splitext(os.path.basename(abs_dss))[0])
-                    self._buses = bus_names
-                    self._load_profiles = capture_opendss_loads(dss, default_step_s=step_seconds)
-                    if err_txt:
-                        pass  # Non-fatal compile notice
-
-                    # Attach DER generators. If a synthesized asset has kv <= 0, use the bus's
-                    # actual OpenDSS kVBase (e.g., 0.24 kV on SMART-DS secondary or 2.4 kV on IEEE13).
-                    valid_bus_set = set(bus_names)
-                    fallback_bus = bus_names[-1] if bus_names else "sourcebus"
-                    bus_kv_map: Dict[str, float] = {}
-                    for bname in bus_names:
-                        dss.Circuit.SetActiveBus(bname)
-                        kvb = float(dss.Bus.kVBase() or 0.0)
-                        if math.isfinite(kvb) and kvb > 0.0:
-                            bus_kv_map[bname] = kvb
-
-                    for a in assets:
-                        target_bus = a.bus.lower() if a.bus.lower() in valid_bus_set else fallback_bus
-                        a.bus = target_bus
-                        eff_kv = a.kv
-                        if eff_kv <= 0.0:
-                            eff_kv = bus_kv_map.get(target_bus, 0.24)
-                            a.kv = round(eff_kv, 4)
-                        dss.Text.Command(
-                            f"New Generator.{a.der_id} Bus1={target_bus} "
-                            f"kW=0 kvar=0 kV={eff_kv} Phases={a.phases}"
-                        )
-
-                    l_idx = dss.Loads.First()
-                    while l_idx > 0:
-                        self._load_idx[str(dss.Loads.Name()).strip().lower()] = int(l_idx)
-                        l_idx = dss.Loads.Next()
-
-                    g_idx = dss.Generators.First()
-                    while g_idx > 0:
-                        self._gen_idx[str(dss.Generators.Name()).strip().lower()] = int(g_idx)
-                        g_idx = dss.Generators.Next()
-
-                    dss.Text.Command(f"Set mode=daily stepsize={int(step_seconds)}s number=1")
-                    dss.Solution.Solve()
-            except Exception:  # noqa: BLE001
-                self.is_opendss = False
-                self._dss = None
+        if self._path:
+            self._topology = TopologyConfig(
+                feeder=self._path, default_kv=0, node_capacities={}, houses=houses,
+                ders={
+                    a.der_id: DERConfig(
+                        a.der_id, a.bus, a.kv, a.phases, "", "", "", "",
+                        house_id=a.house_id, conn=a.conn,
+                    )
+                    for a in assets
+                },
+            )
+            self._init_circuit(compiled)
+            self.is_opendss = True
+            self.feeder_name = self._dss.Circuit.Name()
+            for a in assets:
+                service = self._electrical.services[a.der_id]
+                a.bus = service.terminal
+                a.kv = service.kv
 
         if not self.is_opendss:
             all_buses = sorted({a.bus.lower() for a in assets} | {h.bus.lower() for h in houses.values() if h.bus})
@@ -211,54 +170,33 @@ class _HeadlessDSSBackend:
                 base_per_home = 1.15 + morning + evening
                 self._synthetic_base_kw.append(round(n_homes * base_per_home, 4))
 
+    def _init_circuit(self, compiled: Any = None) -> None:
+        self._electrical = OpenDSSBackend(
+            self._path, self._topology, self.step_seconds, self._epoch, compiled=compiled,
+        )
+        self._dss = self._electrical._dss
+        for name in self._prepared:
+            self._electrical.prepare_disaggregated_load(name)
+
+    def start_evaluation(self) -> None:
+        """Each counterfactual gets the same initial clock, taps and capacitor states."""
+        if self.is_opendss and self._started:
+            self._init_circuit()
+        self._started = True
+
     def has_load(self, load_name: str) -> bool:
-        return (load_name or "").strip().lower() in self._load_profiles
+        return self.is_opendss and self._electrical.has_load(load_name)
 
     def prepare_disaggregated_load(self, load_name: str) -> bool:
-        if not self.is_opendss:
-            return False
-        prof = self._load_profiles.get((load_name or "").strip().lower())
-        if prof is None:
-            return False
-        idx = self._load_idx.get(prof.dss_name.lower())
-        if idx is not None:
-            self._dss.Loads.Idx(idx)
-        else:
-            self._dss.Loads.Name(prof.dss_name)
-        self._dss.Loads.Daily("")
-        self._dss.Loads.Yearly("")
-        return True
+        if self.is_opendss and self._electrical.prepare_disaggregated_load(load_name):
+            self._prepared.add(load_name)
+            return True
+        return False
 
     def get_original_load_kw(self, load_name: str, step_idx: int, start_day: int = 180) -> float:
-        prof = self._load_profiles.get((load_name or "").strip().lower())
-        if prof is None:
+        if not self.is_opendss:
             return 0.0
-        return prof.kw_at(step_idx, self.step_seconds, start_day=start_day)
-
-    def set_load_kw(self, load_name: str, kw: float) -> None:
-        if not self.is_opendss:
-            return
-        prof = self._load_profiles.get((load_name or "").strip().lower())
-        if prof is None:
-            return
-        idx = self._load_idx.get(prof.dss_name.lower())
-        if idx is not None:
-            self._dss.Loads.Idx(idx)
-        else:
-            self._dss.Loads.Name(prof.dss_name)
-        self._dss.Loads.kW(max(0.0, float(kw)))
-
-    def set_der_power(self, der_id: str, kw: float, kvar: float) -> None:
-        if not self.is_opendss:
-            return
-        g_idx = self._gen_idx.get(der_id.lower())
-        if g_idx is not None:
-            self._dss.Generators.Idx(g_idx)
-            self._dss.Generators.kW(float(kw))
-            self._dss.Generators.kvar(float(kvar))
-            return
-        self._dss.Text.Command(f"Generator.{der_id}.kW={kw:.6f}")
-        self._dss.Text.Command(f"Generator.{der_id}.kvar={kvar:.6f}")
+        return self._electrical.get_original_load_kw(load_name, step_idx, self.step_seconds, start_day)
 
     def solve(
         self,
@@ -269,36 +207,18 @@ class _HeadlessDSSBackend:
         load_kw_updates: Optional[Dict[str, float]] = None,
     ) -> StepSnapshot:
         if self.is_opendss:
-            if load_kw_updates:
-                for lname, lkw in load_kw_updates.items():
-                    self.set_load_kw(lname, lkw)
+            for name, kw in (load_kw_updates or {}).items():
+                self._electrical.set_load_kw(name, kw, step_idx=step_idx)
             for der_id, p_kw in der_p_kw.items():
-                q_kvar = der_q_kvar.get(der_id, 0.0)
-                self.set_der_power(der_id, p_kw, q_kvar)
-            self._dss.Solution.Solve()
-
-            # Total substation active power (+ = net import from substation into feeder)
-            tp = self._dss.Circuit.TotalPower()
-            raw_sub = -float(tp[0]) if tp else 0.0
-            substation_kw = max(0.0, raw_sub) if math.isfinite(raw_sub) else 0.0
-
-            node_names = self._dss.Circuit.AllNodeNames() or []
-            mags = self._dss.Circuit.AllBusMagPu() or []
-            grouped: Dict[str, List[float]] = {}
-            for node_name, mag in zip(node_names, mags):
-                v = float(mag)
-                if not math.isfinite(v) or v <= 0.0:
-                    continue
-                b = str(node_name).split(".", 1)[0].lower()
-                grouped.setdefault(b, []).append(v)
-            bus_pu = {b: round(sum(vs) / len(vs), 5) for b, vs in grouped.items() if vs}
-            vals = list(bus_pu.values()) or [1.0]
+                self._electrical.set_der_power(der_id, p_kw, der_q_kvar.get(der_id, 0.0))
+            snap = self._electrical.solve(step_idx)
             return StepSnapshot(
-                substation_kw=round(substation_kw, 4),
-                bus_pu=bus_pu,
-                v_min_pu=round(min(vals), 5),
-                v_med_pu=round(float(statistics.median(vals)), 5),
-                v_max_pu=round(max(vals), 5),
+                substation_kw=-self._dss.Circuit.TotalPower()[0],
+                bus_pu=snap.bus_pu,
+                v_min_pu=snap.min_pu,
+                v_med_pu=statistics.median(v for v in self._dss.Circuit.AllBusMagPu() if v > 0),
+                v_max_pu=snap.max_pu,
+                measured=snap.measured,
             )
 
         # Graceful LinDistFlow synthetic feeder fallback when no OpenDSS DSS is available
@@ -399,6 +319,7 @@ class FeederContext:
 
     def spawn_assets(self) -> List[DERAsset]:
         """Instantiate fresh deterministic DERPhysicalModel objects attached to cached house DHW bundles."""
+        self.backend.start_evaluation()
         assets: List[DERAsset] = []
         for spec in self.asset_specs:
             der_type = str(spec["der_type"])
@@ -487,9 +408,11 @@ class FeederContext:
         scored_rows: List[Tuple[float, Dict[str, Any]]] = []
 
         for a in assets:
-            p_kw = round(float(der_p_kw.get(a.der_id, 0.0)), 3)
-            q_kvar = round(float(der_q_kvar.get(a.der_id, 0.0)), 3)
-            v_pu = round(float(snap.bus_pu.get(a.bus.lower(), snap.v_med_pu)), 4)
+            predicted_p = der_p_kw.get(a.der_id, 0.0)
+            predicted_q = der_q_kvar.get(a.der_id, 0.0)
+            measured = snap.measured.get(a.der_id)
+            p_kw, q_kvar = measured if measured is not None else (predicted_p, predicted_q)
+            v_pu = snap.bus_pu[a.bus.lower()]
 
             row_status = "ok"
             priority = abs(p_kw) + abs(q_kvar) + abs(v_pu - 1.0) * 100.0
@@ -557,6 +480,10 @@ class FeederContext:
                         "der_type": a.der_type,
                         "flex_min_kw": round(a.flex_min_kw, 3),
                         "flex_max_kw": round(a.flex_max_kw, 3),
+                        "model_predicted_kw": predicted_p,
+                        "model_predicted_kvar": predicted_q,
+                        "measured_kw": p_kw if measured is not None else None,
+                        "measured_kvar": q_kvar if measured is not None else None,
                         "p_kw": p_kw,
                         "q_kvar": q_kvar,
                         "v_pu": v_pu,
@@ -700,7 +627,8 @@ def build_feeder_context(
 
     raw_houses = (fleet_config or {}).get("houses") if isinstance(fleet_config, dict) else None
     raw_ders = (fleet_config or {}).get("ders") if isinstance(fleet_config, dict) else None
-    default_kv = float((fleet_config or {}).get("default_kv", 0.24) if isinstance(fleet_config, dict) else 0.24)
+    default_kv = float((fleet_config or {}).get("default_kv", 0.0 if feeder_path else 0.24))
+    compiled = None
 
     if isinstance(raw_houses, dict):
         for hid, hdata in sorted(raw_houses.items()):
@@ -716,7 +644,9 @@ def build_feeder_context(
         for der_id, ddata in sorted(raw_ders.items()):
             if not isinstance(ddata, dict):
                 continue
-            bus = str(ddata.get("bus") or "671").strip()
+            bus = str(ddata.get("bus") or "").strip()
+            if not bus:
+                raise ValueError(f"Missing bus for DER {der_id}")
             hid = effective_house_id_for_der(bus, str(ddata.get("house_id") or ""))
             dtype = str(ddata.get("der_type") or "battery").strip().lower()
             if dtype == "bess":
@@ -739,7 +669,8 @@ def build_feeder_context(
                     "house_id": hid,
                     "der_type": dtype,
                     "appliance_role": role,
-                    "kv": float(ddata.get("kv") or default_kv),
+                    "kv": float(ddata.get("kv", default_kv)),
+                    "conn": str(ddata.get("conn") or ddata.get("connection") or ""),
                     "phases": int(ddata.get("phases") or 1),
                     "rated_kw": rated_kw,
                     "rated_kvar": rated_kvar,
@@ -758,6 +689,24 @@ def build_feeder_context(
         # Synthesize a balanced multi-home residential fleet when no fleet config is passed
         synth_kv = 0.0 if feeder_path else default_kv
         default_buses = ["671", "634", "645", "675", "652", "611"]
+        if feeder_path:
+            compiled = _compile_circuit(feeder_path)
+            # Use actual service terminals. Spread synthesized homes over the
+            # distinct phase conductors of multiphase loads.
+            default_buses = []
+            for terminal, conn, phases in _load_services(compiled).values():
+                bus, *nodes = terminal.split(".")
+                if phases == 1:
+                    default_buses.append(terminal)
+                else:
+                    for i in range(phases):
+                        other = nodes[(i + 1) % len(nodes)] if conn == "delta" else nodes[-1]
+                        default_buses.append(f"{bus}.{nodes[i]}.{other}")
+                if len(default_buses) >= 6:
+                    break
+            default_buses = list(dict.fromkeys(default_buses))[:6]
+            if not default_buses:
+                raise ValueError("No load terminals for the synthesized fleet. Supply a fleet config.")
         for i, bus in enumerate(default_buses):
             hid = f"house_{bus}"
             houses[hid] = HouseConfig(
@@ -854,13 +803,15 @@ def build_feeder_context(
             rated_kw=s["rated_kw"],
             rated_kvar=s["rated_kvar"],
             model_params=s["model_params"],
+            conn=s.get("conn", ""),
         )
         for s in asset_specs
     ]
-    backend = _HeadlessDSSBackend(feeder_path, dummy_assets, houses, dt_s, n_steps)
-    # Propagate any bus fallback normalization back to asset_specs
+    backend = _HeadlessDSSBackend(feeder_path, dummy_assets, houses, dt_s, n_steps, start_epoch, compiled)
+    # Controllers use the same terminal voltage keys as the electrical solver.
     for spec, da in zip(asset_specs, dummy_assets):
         spec["bus"] = da.bus
+        spec["kv"] = da.kv
 
     # Generate 100% dhw-event-gen bundles & Option B uncoordinated load per house
     house_bundles: Dict[str, HouseDHWBundle] = {}

@@ -267,7 +267,7 @@ def _resolve_residential_buses(graph: Dict[str, Any]) -> List[Dict[str, Any]]:
         and float(b.get("kv_base", 0.0)) < 30.0
     ]
     if not fallback:
-        fallback = buses
+        raise ValueError("Feeder has no residential service buses")
     return sorted(fallback, key=lambda b: str(b.get("id", "")).lower())
 
 
@@ -620,7 +620,7 @@ def distribute_fleet_on_graph(
             entry: Dict[str, Any] = {
                 "bus": bus_id,
                 "house_id": hid,
-                "kv": 0.24,
+                "kv": 0.0,  # Resolve from DSS service conductors at startup.
                 "phases": 1,
                 "der_type": der_type,
                 "appliance_role": role,
@@ -637,7 +637,7 @@ def distribute_fleet_on_graph(
 
     return {
         "feeder": str(graph.get("feeder") or "unknown-feeder"),
-        "default_kv": 0.24,
+        "default_kv": 0.0,
         "mtls_mode": cfg["mtls_mode"],
         "distribution": cfg,
         "node_capacities": node_capacities,
@@ -650,7 +650,7 @@ def build_topology(
     ssl_dir: str,
     pattern: str = "client-*.crt",
     feeder: str = "IEEE13Nodeckt",
-    default_kv: float = 0.24,
+    default_kv: float = 0.0,
     buses: List[str] | None = None,
     phases: int = 1,
     capacity_kw: float = 50.0,
@@ -659,7 +659,9 @@ def build_topology(
     rel_base: str | None = None,
 ) -> Dict[str, object]:
     """Scan ``ssl_dir`` for client certs and construct a feeder-agnostic topology dict."""
-    bus_list = [b.strip() for b in (buses or ["671"]) if b.strip()]
+    if buses is None and feeder.lower() in {"ieee13nodeckt", "ieee13node"}:
+        buses = ["671"]
+    bus_list = [b.strip() for b in (buses or []) if b.strip()]
     if not bus_list:
         raise ValueError("At least one OpenDSS bus must be provided")
 
@@ -715,8 +717,8 @@ def parse_args(argv: List[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--ssl-dir", default="ssl", help="Directory containing client-*.crt/key files (default: ssl)")
     parser.add_argument("--pattern", default="client-*.crt", help="Glob pattern inside --ssl-dir (default: client-*.crt)")
     parser.add_argument("--feeder", default="IEEE13Nodeckt", help="Feeder identifier (default: IEEE13Nodeckt)")
-    parser.add_argument("--default-kv", type=float, default=0.24, help="Default DER base voltage in kV (default: 0.24)")
-    parser.add_argument("--buses", default="671", help="Comma-separated OpenDSS buses for classic mode (default: 671)")
+    parser.add_argument("--default-kv", type=float, default=0.0, help="DER service kV (0 = resolve from feeder)")
+    parser.add_argument("--buses", help="Comma-separated DSS terminals (IEEE13 default: 671)")
     parser.add_argument("--phases", type=int, default=1, help="Number of phases per DER generator (default: 1)")
     parser.add_argument("--capacity-kw", type=float, default=50.0, help="Per-bus feeder capacity limit in kW (default: 50.0)")
     parser.add_argument("--rated-kw", type=float, default=10.0, help="Classic mode rated active power kW (default: 10.0)")
@@ -764,7 +766,7 @@ def main(argv: List[str] | None = None) -> int:
         graph = extract_feeder_graph(dss_path)
         topo = distribute_fleet_on_graph(graph, cfg, ssl_dir=args.ssl_dir)
     else:
-        buses = [b.strip() for b in args.buses.split(",") if b.strip()]
+        buses = args.buses.split(",") if args.buses else None
         topo = build_topology(
             ssl_dir=args.ssl_dir,
             pattern=args.pattern,
