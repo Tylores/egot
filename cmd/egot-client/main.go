@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -30,16 +31,28 @@ import (
 )
 
 type manifestFile struct {
+	Mode         string `json:"mtls_mode"`
+	Distribution struct {
+		Mode string `json:"mtls_mode"`
+	} `json:"distribution"`
 	DERs map[string]manifestDER `json:"ders"`
 }
 
 type manifestDER struct {
+	LFDI    string  `json:"lfdi"`
+	SFDI    string  `json:"sfdi"`
 	Cert    string  `json:"cert"`
 	Key     string  `json:"key"`
 	RatedKW float64 `json:"rated_kw,omitempty"`
 }
 
+type award struct {
+	Subject string `json:"subject"`
+	DRID    string `json:"dr_mrid"`
+}
+
 type workerCommand struct {
+	Awards       map[string]award                      `json:"awards,omitempty"`
 	Cmd          string                                `json:"cmd"`
 	Step         int                                   `json:"step,omitempty"`
 	Epoch        int64                                 `json:"epoch,omitempty"`
@@ -57,19 +70,23 @@ type lslPayload struct {
 }
 
 type bidPayload struct {
-	PowerW          float64 `json:"power_w"`
-	EnergyWh        float64 `json:"energy_wh"`
-	DurationSec     uint32  `json:"duration_sec"`
-	ShedKW          float64 `json:"shed_kw,omitempty"`
-	ShedDurationSec uint32  `json:"shed_duration_sec,omitempty"`
-	SkipFRQ         bool    `json:"skip_frq,omitempty"`
+	PowerW          float64  `json:"power_w"`
+	EnergyWh        float64  `json:"energy_wh"`
+	DurationSec     uint32   `json:"duration_sec"`
+	ShedKW          *float64 `json:"shed_kw,omitempty"`
+	ShedDurationSec *uint32  `json:"shed_duration_sec,omitempty"`
+	SkipFRQ         bool     `json:"skip_frq,omitempty"`
 }
 
 type controlOut struct {
-	PowerKW      float64      `json:"power_kw"`
-	HasPower     bool         `json:"has_power"`
-	ShedActive   bool         `json:"shed_active"`
-	VoltVarCurve [][2]float64 `json:"volt_var_curve,omitempty"`
+	LFDI         string                    `json:"lfdi"`
+	PowerEvent   *egotclient.EventIdentity `json:"power_event,omitempty"`
+	ShedEvent    *egotclient.EventIdentity `json:"shed_event,omitempty"`
+	ShedKW       float64                   `json:"shed_kw"`
+	PowerKW      float64                   `json:"power_kw"`
+	HasPower     bool                      `json:"has_power"`
+	ShedActive   bool                      `json:"shed_active"`
+	VoltVarCurve [][2]float64              `json:"volt_var_curve,omitempty"`
 }
 
 type settleOut struct {
@@ -93,12 +110,13 @@ type httpStatsOut struct {
 }
 
 type workerResponse struct {
+	Processed       int                     `json:"processed"`
 	OK              bool                    `json:"ok"`
 	Cmd             string                  `json:"cmd"`
 	Error           string                  `json:"error,omitempty"`
-	Registered      int                     `json:"registered,omitempty"`
-	FlushedClients  int                     `json:"flushed_clients,omitempty"`
-	FlushedReadings int                     `json:"flushed_readings,omitempty"`
+	Registered      int                     `json:"registered"`
+	FlushedClients  int                     `json:"flushed_clients"`
+	FlushedReadings int                     `json:"flushed_readings"`
 	Errors          int                     `json:"errors"`
 	FirstError      string                  `json:"first_error,omitempty"`
 	DERMeta         map[string]derMetaOut   `json:"der_meta,omitempty"`
@@ -183,6 +201,9 @@ func main() {
 	interval := flag.Duration("interval", 0, "Wall-clock sleep between standalone steps")
 	keepAlive := flag.Bool("keep-alive", true, "Reuse HTTP/1.1 connections within each DER worker task")
 	flag.Parse()
+	if *stepSeconds == 0 || *stepSeconds > math.MaxUint32 || *postRate == 0 || *postRate > math.MaxUint32 {
+		log.Fatal("invalid step duration or post rate")
+	}
 
 	log.SetOutput(os.Stderr)
 	signal.Ignore(syscall.SIGPIPE)
@@ -308,6 +329,11 @@ func runFleetWorker(
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		return fmt.Errorf("parse manifest %s: %w", manifestPath, err)
 	}
+	for _, mode := range []string{manifest.Mode, manifest.Distribution.Mode} {
+		if mode != "" && mode != "per_der" {
+			return fmt.Errorf("manifest requires per_der mTLS")
+		}
+	}
 	if len(manifest.DERs) == 0 {
 		return fmt.Errorf("manifest %s contains zero DER entries", manifestPath)
 	}
@@ -328,6 +354,7 @@ func runFleetWorker(
 	clients := make(map[string]*egotclient.Client, len(derIDs))
 	baseDir := filepath.Dir(manifestPath)
 
+	seen := make(map[string]string)
 	for _, id := range derIDs {
 		spec := manifest.DERs[id]
 		certPath := resolvePath(spec.Cert, baseDir)
@@ -345,6 +372,17 @@ func runFleetWorker(
 		})
 		if err != nil {
 			return fmt.Errorf("init client %s: %w", id, err)
+		}
+		if id == "" || (spec.LFDI != "" && !strings.EqualFold(spec.LFDI, cli.LFDI)) ||
+			(spec.SFDI != "" && spec.SFDI != cli.SFDI) {
+			return fmt.Errorf("manifest identity mismatch for %q", id)
+		}
+		// LFDI is derived from the leaf DER bytes, including for copies under other paths.
+		for _, key := range []string{cli.LFDI, cli.SFDI} {
+			if prior, ok := seen[key]; ok {
+				return fmt.Errorf("duplicate certificate or device identity: %s and %s", prior, id)
+			}
+			seen[key] = id
 		}
 		clients[id] = cli
 	}
@@ -383,7 +421,11 @@ func runFleetWorker(
 			}
 			var cmd workerCommand
 			var resp workerResponse
-			if err := json.Unmarshal(line, &cmd); err != nil {
+			decoder := json.NewDecoder(bytes.NewReader(line))
+			decoder.DisallowUnknownFields()
+			if !json.Valid(line) {
+				resp.Error = "invalid command JSON"
+			} else if err := decoder.Decode(&cmd); err != nil {
 				resp.Error = fmt.Sprintf("invalid command JSON: %v", err)
 			} else if cmd.Cmd == "shutdown" {
 				resp = workerResponse{OK: true, Cmd: "shutdown", HTTPStats: stats.drain()}
@@ -457,6 +499,93 @@ func runPool(ctx context.Context, ids []string, concurrency int, fn func(id stri
 	return int(errCount.Load()), firstErr
 }
 
+func validateCommand(cmd workerCommand, ids []string) error {
+	if cmd.Cmd == "bid" || cmd.Cmd == "step" || cmd.Cmd == "poll_controls" {
+		if cmd.Epoch <= 0 || cmd.Step < 0 {
+			return fmt.Errorf("invalid command time")
+		}
+		switch cmd.Scenario {
+		case "eim", "day-ahead", "baseline", "blackstart", "reserve", "volt-var":
+		default:
+			return fmt.Errorf("invalid scenario")
+		}
+	}
+	for _, id := range ids {
+		switch cmd.Cmd {
+		case "register":
+			if cmd.LSL != nil {
+				v, ok := cmd.LSL[id]
+				if !ok || len(cmd.LSL) != len(ids) || v.DurationSec == 0 || v.ShedKW < 0 {
+					return fmt.Errorf("invalid availability for %s", id)
+				}
+			}
+		case "bid":
+			b, ok := cmd.Bids[id]
+			d := b.DurationSec
+			if !ok || len(cmd.Bids) != len(ids) || d == 0 || (b.ShedKW != nil && *b.ShedKW < 0) || (b.ShedDurationSec != nil && *b.ShedDurationSec == 0) {
+				return fmt.Errorf("invalid bid for %s", id)
+			}
+			if !b.SkipFRQ && cmd.Scenario != "blackstart" && (d > 65535 || (d != 300 && d != 900 && d%3600 != 0) ||
+				math.Abs(b.EnergyWh-b.PowerW*float64(d)/3600) > 0.500001) {
+				return fmt.Errorf("invalid reservation duration or energy for %s", id)
+			}
+		case "step":
+			t, ok := cmd.Telemetry[id]
+			if !ok || len(cmd.Telemetry) != len(ids) || t.DurationSec == 0 || (t.Timestamp != 0 && t.Timestamp != cmd.Epoch) {
+				return fmt.Errorf("invalid telemetry for %s", id)
+			}
+		}
+		if cmd.Cmd == "poll_controls" || cmd.PollControls {
+			target, ok := cmd.Awards[id]
+			if target.Subject != "" && target.Subject != sep.NormalizeMRID(fmt.Sprintf("frq-%s-%d", id, cmd.Epoch)) {
+				return fmt.Errorf("unexpected reservation subject for %s", id)
+			}
+			if !ok || len(cmd.Awards) != len(ids) {
+				return fmt.Errorf("missing awards for %s", id)
+			}
+		}
+	}
+	return nil
+}
+
+func pollFleetControl(ctx context.Context, cli *egotclient.Client, cmd workerCommand, target award) (controlOut, error) {
+	out := controlOut{LFDI: cli.LFDI}
+	if cmd.Scenario == "baseline" {
+		return out, nil
+	}
+	var (
+		frps   *sep.FlowReservationResponseList
+		dercs  *sep.DERControlList
+		edcs   *sep.EndDeviceControlList
+		curves *sep.DERCurveList
+		err    error
+	)
+	if target.Subject != "" {
+		frps, err = cli.PollFlowReservationResponses(ctx)
+		if err != nil {
+			return out, err
+		}
+	}
+	if target.Subject != "" || cmd.Scenario == "volt-var" {
+		_, dercs, curves, err = cli.PollDERPrograms(ctx)
+		if err != nil {
+			return out, err
+		}
+	}
+	if target.DRID != "" || cmd.PollControls {
+		edcs, err = cli.PollDR(ctx)
+		if err != nil {
+			return out, err
+		}
+	}
+	extracted := egotclient.ExtractFleetControl(frps, dercs, edcs, curves, cmd.Epoch, target.Subject, target.DRID)
+	out.PowerEvent, out.ShedEvent = extracted.PowerEvent, extracted.ShedEvent
+	out.PowerKW, out.HasPower = extracted.PowerKW, extracted.HasPower
+	out.ShedKW, out.ShedActive = extracted.ShedKW, extracted.ShedActive
+	out.VoltVarCurve = extracted.VoltVarCurve
+	return out, nil
+}
+
 func handleFleetCommand(
 	ctx context.Context,
 	cmd workerCommand,
@@ -467,12 +596,17 @@ func handleFleetCommand(
 	stats *statsCollector,
 ) workerResponse {
 	resp := workerResponse{Cmd: cmd.Cmd}
+	if err := validateCommand(cmd, derIDs); err != nil {
+		resp.Error, resp.Errors = err.Error(), 1
+		return resp
+	}
 	run := func(task func(string, *egotclient.Client) error) {
 		errCnt, firstErr := runPool(ctx, derIDs, concurrency, func(id string) error {
 			cli := clients[id]
 			defer cli.CloseIdleConnections()
 			return task(id, cli)
 		})
+		resp.Processed = len(derIDs) - errCnt
 		resp.Errors = errCnt
 		resp.FirstError = firstErr
 		resp.OK = errCnt == 0 && ctx.Err() == nil
@@ -540,12 +674,12 @@ func handleFleetCommand(
 					curveMu.Unlock()
 				}
 			}
-			if hasBid && bid.ShedKW > 0 && (cmd.Scenario == "blackstart" || cmd.Scenario == "reserve") {
-				dur := bid.ShedDurationSec
-				if dur == 0 {
-					dur = bid.DurationSec
+			if hasBid && bid.ShedKW != nil && (cmd.Scenario == "blackstart" || cmd.Scenario == "reserve") {
+				dur := bid.DurationSec
+				if bid.ShedDurationSec != nil {
+					dur = *bid.ShedDurationSec
 				}
-				if err := cli.PostLoadShedAvailability(ctx, bid.ShedKW, dur); err != nil {
+				if err := cli.PostLoadShedAvailability(ctx, *bid.ShedKW, dur); err != nil {
 					return err
 				}
 			}
@@ -560,100 +694,27 @@ func handleFleetCommand(
 			resp.VoltVarCurves = curvesOut
 		}
 
-	case "poll_controls":
-		controls := make(map[string]controlOut, len(derIDs))
-		var ctrlMu sync.Mutex
-
-		run(func(id string, cli *egotclient.Client) error {
-			if cmd.Scenario == "baseline" {
-				return nil
-			}
-			var (
-				frps   *sep.FlowReservationResponseList
-				dercs  *sep.DERControlList
-				edcs   *sep.EndDeviceControlList
-				curves *sep.DERCurveList
-				err    error
-			)
-			switch cmd.Scenario {
-			case "blackstart":
-				edcs, err = cli.PollDR(ctx)
-				if err != nil {
-					return err
-				}
-			case "reserve":
-				frps, err = cli.PollFlowReservationResponses(ctx)
-				if err != nil {
-					return err
-				}
-				edcs, err = cli.PollDR(ctx)
-				if err != nil {
-					return err
-				}
-			case "volt-var":
-				frps, err = cli.PollFlowReservationResponses(ctx)
-				if err != nil {
-					return err
-				}
-				_, dercs, curves, err = cli.PollDERPrograms(ctx)
-				if err != nil {
-					return err
-				}
-			default:
-				frps, err = cli.PollFlowReservationResponses(ctx)
-				if err != nil {
-					return err
-				}
-				_, dercs, _, err = cli.PollDERPrograms(ctx)
-				if err != nil {
-					return err
-				}
-			}
-			extracted := egotclient.ExtractControlCommandForEpoch(frps, dercs, edcs, curves, cmd.Epoch)
-			ctrlMu.Lock()
-			controls[id] = controlOut{
-				PowerKW:      extracted.PowerKW,
-				HasPower:     extracted.HasPower,
-				ShedActive:   extracted.ShedActive,
-				VoltVarCurve: extracted.VoltVarCurve,
-			}
-			ctrlMu.Unlock()
-			return nil
-		})
-		resp.Controls = controls
-
-	case "step":
-		var flushedClients atomic.Int64
-		var flushedReadings atomic.Int64
+	case "poll_controls", "step":
+		var flushedClients, flushedReadings atomic.Int64
 		var controls map[string]controlOut
 		var ctrlMu sync.Mutex
-		if cmd.PollControls {
+		poll := cmd.Cmd == "poll_controls" || cmd.PollControls
+		if poll {
 			controls = make(map[string]controlOut, len(derIDs))
 		}
 
 		run(func(id string, cli *egotclient.Client) error {
-			if cmd.PollControls && cmd.Scenario != "baseline" {
-				frps, err := cli.PollFlowReservationResponses(ctx)
+			if poll {
+				out, err := pollFleetControl(ctx, cli, cmd, cmd.Awards[id])
 				if err != nil {
 					return err
 				}
-				_, dercs, curves, err := cli.PollDERPrograms(ctx)
-				if err != nil {
-					return err
-				}
-				edcs, err := cli.PollDR(ctx)
-				if err != nil {
-					return err
-				}
-				extracted := egotclient.ExtractControlCommandForEpoch(frps, dercs, edcs, curves, cmd.Epoch)
 				ctrlMu.Lock()
-				controls[id] = controlOut{
-					PowerKW:      extracted.PowerKW,
-					HasPower:     extracted.HasPower,
-					ShedActive:   extracted.ShedActive,
-					VoltVarCurve: extracted.VoltVarCurve,
-				}
+				controls[id] = out
 				ctrlMu.Unlock()
+			}
+			if cmd.Cmd != "step" {
+				return nil
 			}
 			if sample, ok := cmd.Telemetry[id]; ok {
 				if sample.Timestamp == 0 && cmd.Epoch > 0 {

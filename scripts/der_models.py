@@ -13,7 +13,7 @@ Provides discrete-time physical state models for four residential DER classes:
      ``|Q| <= sqrt(S_rated^2 - P^2)`` during Volt-Var ``CurveType=11`` operation.
   4. Cycle-Based Deferrable Appliances (``appliance``) — discrete multi-step
      load cycle profile (e.g., washer/dryer/dishwasher stages) tracking active
-     cycle stage and remaining cycle energy without padded bids.
+     cycle stage and its one-interval energy requirement.
 
 Sign Convention (consistent with scripts/egot_sim.py & internal/operator)
 =========================================================================
@@ -31,13 +31,20 @@ import math
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
+def reservation_wh(kw: float, seconds: int) -> int:
+    """Signed, whole Wh for the constant power of this reservation only."""
+    if type(seconds) is not int or not 0 < seconds <= 0xFFFFFFFF or not math.isfinite(kw):
+        raise ValueError("Invalid reservation power or duration")
+    return round(kw * 1000 * seconds / 3600)
+
+
 @dataclass
 class DERFlexibility:
     """ESI-facing capability envelope computed from internal physical state."""
 
     bid_kw: float               # Signed kW for FlowReservationRequest (+ inject, - load)
     energy_wh: int              # Signed Wh for FlowReservationRequest.energyRequested
-    duration_s: int             # Sustainable duration (s) before hitting physical bound
+    duration_s: int             # Duration (s) of this reservation
     sheddable_kw: float         # Non-negative sheddable kW for /edev/{id}/lsl
     availability_duration_s: int
     baseline_kw: float          # Uncoordinated physical power (+ inject, - load)
@@ -334,14 +341,9 @@ class ETPThermalModel(DERPhysicalModel):
         shed_headroom_s = self.remaining_shed_headroom_s(epoch_s, q_draw_override_kw_th=draw_ovr)
         on_headroom_s = self.remaining_on_headroom_s(epoch_s, q_draw_override_kw_th=draw_ovr)
 
-        # Sheddable power for /edev/{id}/lsl: available whenever thermal comfort margin
-        # allows turning/keeping the unit OFF across at least part of the step.
-        if shed_headroom_s >= max(60, dt_s // 2):
-            shed_kw = self.rated_kw
-            avail_dur = max(dt_s, shed_headroom_s)
-        else:
-            shed_kw = 0.0
-            avail_dur = 0
+        # A constant reservation must be sustainable for the entire interval.
+        shed_kw = self.rated_kw if shed_headroom_s >= dt_s else 0.0
+        avail_dur = shed_headroom_s if shed_kw else 0
 
         if scenario == "baseline":
             return DERFlexibility(
@@ -354,30 +356,15 @@ class ETPThermalModel(DERPhysicalModel):
             )
 
         if scenario in ("blackstart", "reserve"):
-            # Offer curtailment / cold-load relief proportional to thermal headroom.
-            if shed_kw <= 0.0:
-                bid_kw = 0.0
-                dur = dt_s
-            else:
-                frac = min(1.0, shed_headroom_s / float(max(1, dt_s)))
-                bid_kw = round(min(shed_kw, self.rated_kw * frac), 3)
-                dur = max(dt_s, shed_headroom_s)
+            bid_kw = round(shed_kw, 3)
         else:
-            # Flexible load absorption (negative kW = controlled pre-heating / pre-cooling)
-            # when thermal capacity remains before hitting T_max (WH) or T_min (HVAC).
-            if on_headroom_s >= max(60, dt_s // 2):
-                frac = min(1.0, on_headroom_s / float(max(1, dt_s)))
-                bid_kw = -round(self.rated_kw * frac, 3)
-                dur = max(dt_s, on_headroom_s)
-            else:
-                bid_kw = 0.0
-                dur = dt_s
+            bid_kw = -round(self.rated_kw, 3) if on_headroom_s >= dt_s else 0.0
 
-        energy_wh = int(round(bid_kw * 1000.0 * (dt_s / 3600.0)))
+        energy_wh = reservation_wh(bid_kw, dt_s)
         return DERFlexibility(
             bid_kw=bid_kw,
             energy_wh=energy_wh,
-            duration_s=dur,
+            duration_s=dt_s,
             sheddable_kw=round(shed_kw, 3),
             availability_duration_s=avail_dur,
             baseline_kw=round(baseline_kw, 3),
@@ -621,21 +608,13 @@ class BatteryStorageModel(DERPhysicalModel):
             desired = 0.75 * self.rated_kw
 
         bid_kw = round(self.clamp_power_kw(desired, dt_s), 3)
-        if bid_kw >= 0:
-            usable_kwh = max(0.0, (self.soc - self.soc_min) * self.capacity_kwh * self.eta_d)
-            dur_s = int(round((usable_kwh / max(0.1, bid_kw)) * 3600.0)) if bid_kw > 0 else dt_s
-        else:
-            headroom_kwh = max(0.0, (self.soc_max - self.soc) * self.capacity_kwh / self.eta_c)
-            dur_s = int(round((headroom_kwh / max(0.1, abs(bid_kw))) * 3600.0))
-
-        dur_s = max(dt_s, min(dur_s, 24 * 3600))
-        energy_wh = int(round(bid_kw * 1000.0 * (dt_s / 3600.0)))
+        energy_wh = reservation_wh(bid_kw, dt_s)
         return DERFlexibility(
             bid_kw=bid_kw,
             energy_wh=energy_wh,
-            duration_s=dur_s,
+            duration_s=dt_s,
             sheddable_kw=round(max_dis, 3),
-            availability_duration_s=dur_s if max_dis > 0 else 0,
+            availability_duration_s=dt_s if max_dis > 0 else 0,
             baseline_kw=0.0,
         )
 
@@ -766,7 +745,7 @@ class SolarPVModel(DERPhysicalModel):
             )
 
         bid_kw = round(p_avail, 3)
-        energy_wh = int(round(bid_kw * 1000.0 * (dt_s / 3600.0)))
+        energy_wh = reservation_wh(bid_kw, dt_s)
         return DERFlexibility(
             bid_kw=bid_kw,
             energy_wh=energy_wh,
@@ -987,10 +966,6 @@ class CycleApplianceModel(DERPhysicalModel):
             )
 
         stage_load_kw = self.cycle_kw[self.cycle_index]
-        rem_steps = self.remaining_steps()
-        rem_dur_s = rem_steps * dt_s
-        rem_kwh = self.remaining_energy_kwh(dt_s)
-
         if scenario == "baseline":
             return DERFlexibility(
                 bid_kw=0.0,
@@ -1005,15 +980,12 @@ class CycleApplianceModel(DERPhysicalModel):
             # Can defer/pause current cycle stage to provide load-shed relief
             bid_kw = round(stage_load_kw, 3)
         else:
-            # Honest cycle-level load reservation (-kW absorption, exact remaining cycle Wh)
             bid_kw = -round(stage_load_kw, 3)
 
-        # Report exact remaining cycle energy (never padded with fake energy)
-        signed_rem_wh = int(round((-rem_kwh if bid_kw < 0 else rem_kwh) * 1000.0))
         return DERFlexibility(
             bid_kw=bid_kw,
-            energy_wh=signed_rem_wh,
-            duration_s=max(dt_s, rem_dur_s),
+            energy_wh=reservation_wh(bid_kw, dt_s),
+            duration_s=dt_s,
             sheddable_kw=round(stage_load_kw, 3),
             availability_duration_s=dt_s,
             baseline_kw=-round(stage_load_kw, 3),

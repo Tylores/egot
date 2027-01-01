@@ -45,7 +45,9 @@ import json
 import logging
 import math
 import os
+import selectors
 import shutil
+from collections import deque
 import subprocess
 import sys
 import tempfile
@@ -64,6 +66,7 @@ from der_models import (  # noqa: E402
     DERFlexibility,
     DERPhysicalModel,
     create_der_model,
+    reservation_wh,
 )
 from dhw_coupling import (  # noqa: E402
     DHWProfileConfig,
@@ -77,7 +80,7 @@ from dhw_coupling import (  # noqa: E402
     effective_appliance_role,
     effective_house_id_for_der,
 )
-from gen_topology import derive_ids_from_cert  # noqa: E402
+from gen_topology import derive_ids_from_cert, validate_identities  # noqa: E402
 
 try:
     import requests
@@ -304,24 +307,34 @@ class TopologyConfig:
     houses: Dict[str, HouseConfig] = field(default_factory=dict)
     mtls_mode: str = "per_der"
 
+    def validate_manifest(self) -> None:
+        if self.mtls_mode != "per_der" or not self.ders:
+            raise ValueError("Expected a nonempty per_der fleet")
+        validate_identities((key, d.cert, d.lfdi, d.sfdi) for key, d in self.ders.items())
+        for key, d in self.ders.items():
+            if key != d.der_id or derive_ids_from_cert(d.cert) != (d.lfdi, d.sfdi):
+                raise ValueError(f"Certificate identity mismatch for {key}")
+
     def to_operator_feeder_topology(self) -> Dict[str, Any]:
         """Build JSON payload matching internal/operator.FeederTopology."""
         capacities = [
-            {"NodeID": node, "CapacityKW": float(cap)}
+            {"node_id": node, "capacity_kw": float(cap)}
             for node, cap in sorted(self.node_capacities.items())
         ]
         # Ensure every bus referenced by a DER has a capacity entry.
         known_nodes = set(self.node_capacities.keys())
         for der in self.ders.values():
             if der.bus not in known_nodes:
-                capacities.append({"NodeID": der.bus, "CapacityKW": 50.0})
+                capacities.append({"node_id": der.bus, "capacity_kw": 50.0})
                 known_nodes.add(der.bus)
 
         mappings = [
-            {"DeviceLFDI": der.lfdi, "NodeID": der.bus}
+            {"device_lfdi": der.lfdi, "node_id": der.bus}
             for der in self.ders.values()
         ]
-        return {"Capacities": capacities, "Mappings": mappings}
+        if any(not c["node_id"] or not math.isfinite(c["capacity_kw"]) or c["capacity_kw"] < 0 for c in capacities):
+            raise ValueError("Invalid node capacity")
+        return {"capacities": capacities, "mappings": mappings}
 
 
 def _resolve_path(path: str, topo_dir: str) -> str:
@@ -479,20 +492,19 @@ def load_topology(topology_path: str, require_certs: bool = True) -> TopologyCon
                 dhw_profile=DHWProfileConfig(enabled=False),
             )
 
-    mtls_mode = str(raw.get("mtls_mode", "")).strip().lower()
-    if not mtls_mode and isinstance(raw.get("distribution"), dict):
-        mtls_mode = str(raw["distribution"].get("mtls_mode", "")).strip().lower()
-    if mtls_mode not in ("hems_per_home", "per_der"):
-        mtls_mode = "per_der"
-
-    return TopologyConfig(
+    for section in (raw, raw.get("distribution")):
+        if isinstance(section, dict) and section.get("mtls_mode", "per_der") != "per_der":
+            raise ValueError("Only per_der mTLS is supported")
+    topology = TopologyConfig(
         feeder=feeder,
         default_kv=default_kv,
         node_capacities=node_capacities,
         ders=ders,
         houses=houses,
-        mtls_mode=mtls_mode,
     )
+    if require_certs:
+        topology.validate_manifest()
+    return topology
 
 
 
@@ -749,7 +761,8 @@ class _HTTPSession:
         req_len = len(payload) if payload is not None else 0
 
         last_exc: Optional[Exception] = None
-        for attempt in range(self.retries + 1):
+        retries = self.retries if method in ("GET", "HEAD") else 0
+        for attempt in range(retries + 1):
             t0 = time.perf_counter()
             try:
                 if self._backend == "requests":
@@ -793,7 +806,7 @@ class _HTTPSession:
                         resp_bytes=len(res.content),
                     )
 
-                if res.status_code in (502, 503, 504) and attempt < self.retries:
+                if res.status_code in (502, 503, 504) and attempt < retries:
                     time.sleep(0.05 * (attempt + 1))
                     continue
                 return res
@@ -809,7 +822,7 @@ class _HTTPSession:
                         resp_bytes=0,
                     )
                 last_exc = exc
-                if attempt < self.retries:
+                if attempt < retries:
                     time.sleep(0.05 * (attempt + 1))
                     continue
                 raise
@@ -820,19 +833,26 @@ class _HTTPSession:
         return self.request("GET", path, headers=headers)
 
     def post_xml(self, path: str, xml_body: str) -> HTTPResult:
+        headers = {"Content-Type": SEP_CONTENT_TYPE}
+        if path.endswith(("/frq", "/mr", "/lsl")):
+            headers["Idempotency-Key"] = hashlib.sha256((path + xml_body).encode()).hexdigest()
         return self.request(
             "POST",
             path,
             body=xml_body,
-            headers={"Content-Type": SEP_CONTENT_TYPE},
+            headers=headers,
         )
 
     def post_json(self, path: str, payload: Dict[str, Any]) -> HTTPResult:
+        body = json.dumps(payload, allow_nan=False)
+        headers = {"Content-Type": "application/json"}
+        if path in ("/operator/dr", "/operator/schedule"):
+            headers["Idempotency-Key"] = hashlib.sha256((path + body).encode()).hexdigest()
         return self.request(
             "POST",
             path,
-            body=json.dumps(payload),
-            headers={"Content-Type": "application/json"},
+            body=body,
+            headers=headers,
         )
 
     def close(self) -> None:
@@ -964,17 +984,17 @@ def build_mup_xml(mup_id: str, der: DERConfig, post_rate: int = 3600) -> str:
     )
 
 
+def check_duration(seconds: int) -> int:
+    if type(seconds) is not int or not 0 < seconds <= 0xFFFFFFFF:
+        raise ValueError(f"Invalid duration_sec: {seconds!r}")
+    return seconds
+
+
 def normalize_frq_duration(step_seconds: int) -> int:
-    """Return a valid IEEE 2030.5 FlowReservation duration (300, 900, or hourly)."""
-    if step_seconds in (300, 900):
+    check_duration(step_seconds)
+    if step_seconds in (300, 900) or (step_seconds <= 65535 and step_seconds % 3600 == 0):
         return step_seconds
-    if step_seconds >= 3600 and step_seconds % 3600 == 0:
-        return step_seconds
-    if step_seconds < 600:
-        return 300
-    if step_seconds < 1800:
-        return 900
-    return int(math.ceil(step_seconds / 3600.0)) * 3600
+    raise ValueError("Reservation requires 300, 900 or a whole number of hours up to 18 hours")
 
 
 def build_frq_xml(
@@ -984,11 +1004,11 @@ def build_frq_xml(
     power_kw: float,
     energy_wh_override: Optional[int] = None,
 ) -> str:
+    normalize_frq_duration(duration_s)
     val, mult = encode_active_power(power_kw)
-    if energy_wh_override is not None:
-        energy_wh = int(energy_wh_override)
-    else:
-        energy_wh = int(round(power_kw * 1000.0 * (duration_s / 3600.0)))
+    energy_wh = reservation_wh(power_kw, duration_s)
+    if energy_wh_override is not None and energy_wh_override != energy_wh:
+        raise ValueError("Energy does not match reservation power and duration")
     return (
         "<FlowReservationRequest>"
         f"<mRID>{normalize_mrid(mrid)}</mRID>"
@@ -1231,112 +1251,91 @@ def eval_volt_var_curve(
     return float(rated_kvar) * (y_pct / 100.0)
 
 
-def parse_scheduled_kw_from_derc(
-    xml_text: str,
-    target_mrid: Optional[str],
-    step_epoch: int,
-) -> Optional[float]:
-    """Extract scheduled OpModTargetW (kW) for the current step from DERControlList XML."""
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
-        return None
+def _invalid_number(value):
+    raise ValueError(f"Invalid JSON number {value}")
 
-    matched: Optional[float] = None
-    for elem in root.iter():
-        if _local_tag(elem.tag) != "DERControl":
+
+def _number(value):
+    if type(value) not in (float, int) or not math.isfinite(value):
+        raise ValueError("Expected a finite number")
+    return value
+
+
+def _check_curve(points):
+    if not isinstance(points, list) or not points:
+        raise ValueError("Invalid curve")
+    for x, y in points:
+        _number(x)
+        _number(y)
+
+
+def _active(identity, epoch):
+    status, start = identity["current_status"], identity["start"]
+    return (
+        type(status) is int
+        and status in (0, 1)
+        and type(start) is int
+        and 0 <= start <= epoch < start + check_duration(identity["duration_sec"])
+    )
+
+
+def _matched_events(xml_text, kind, expected, epoch, owner):
+    if not expected or not owner:
+        return
+    for elem in ET.fromstring(xml_text).iter():
+        if _local_tag(elem.tag) != kind:
             continue
-        mrid = _find_child_text(elem, "mRID")
-        start_s = _find_child_text(elem, "start")
-        dur_s = _find_child_text(elem, "duration")
-        interval_matches = False
-        if start_s is not None and dur_s is not None:
-            st = int(start_s)
-            en = st + int(dur_s)
-            interval_matches = st <= step_epoch < en
-
-        if target_mrid and mrid == target_mrid:
-            pass
-        elif not interval_matches:
+        subject = "subject" if kind == "FlowReservationResponse" else "mRID"
+        if _find_child_text(elem, subject) != expected or not _find_child_text(elem, "mRID"):
             continue
-
-        # Locate opModTargetW element
-        for sub in elem.iter():
-            if _local_tag(sub.tag) == "opModTargetW":
-                val_s = _find_child_text(sub, "value")
-                mult_s = _find_child_text(sub, "multiplier")
-                if val_s is not None:
-                    mult = int(mult_s) if mult_s is not None else 0
-                    kw = float(int(val_s)) * (10.0 ** mult) * 1e-3
-                    if target_mrid and mrid == target_mrid:
-                        return kw
-                    matched = kw
-    return matched
-
-
-def parse_scheduled_kw_from_frp(
-    xml_text: str,
-    target_mrid: Optional[str],
-    step_epoch: int,
-) -> Optional[float]:
-    """Extract powerAvailable (kW) for the current step from FlowReservationResponseList XML."""
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
-        return None
-
-    matched: Optional[float] = None
-    for elem in root.iter():
-        if _local_tag(elem.tag) != "FlowReservationResponse":
+        # SEP list endpoints are owner-scoped by mTLS. Reject conflicting explicit owners.
+        if any(_find_child_text(elem, key) not in (None, owner) for key in ("deviceLFDI", "endDeviceLFDI")):
             continue
-        subj = _find_child_text(elem, "subject")
-        start_s = _find_child_text(elem, "start")
-        dur_s = _find_child_text(elem, "duration")
-        interval_matches = False
-        if start_s is not None and dur_s is not None:
-            st = int(start_s)
-            en = st + int(dur_s)
-            interval_matches = st <= step_epoch < en
-
-        if target_mrid and subj == target_mrid:
-            pass
-        elif not interval_matches:
+        try:
+            if _active(
+                {
+                    "current_status": int(elem.findtext("{*}EventStatus/{*}currentStatus")),
+                    "start": int(elem.findtext("{*}interval/{*}start")),
+                    "duration_sec": int(elem.findtext("{*}interval/{*}duration")),
+                },
+                epoch,
+            ):
+                yield elem
+        except (ValueError, TypeError):
             continue
 
-        for sub in elem.iter():
-            if _local_tag(sub.tag) == "powerAvailable":
-                val_s = _find_child_text(sub, "value")
-                mult_s = _find_child_text(sub, "multiplier")
-                if val_s is not None:
-                    mult = int(mult_s) if mult_s is not None else 0
-                    kw = float(int(val_s)) * (10.0 ** mult) * 1e-3
-                    if target_mrid and subj == target_mrid:
-                        return kw
-                    matched = kw
-    return matched
 
-
-def parse_active_dr_event(xml_text: str, step_epoch: int) -> Optional[str]:
-    """Return active EndDeviceControl mRID covering step_epoch, if any."""
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
-        return None
-
-    for elem in root.iter():
-        if _local_tag(elem.tag) != "EndDeviceControl":
-            continue
-        mrid = _find_child_text(elem, "mRID") or "dr-event"
-        start_s = _find_child_text(elem, "start")
-        dur_s = _find_child_text(elem, "duration")
-        if start_s is not None and dur_s is not None:
-            st = int(start_s)
-            en = st + int(dur_s)
-            if st <= step_epoch < en:
-                return mrid
-        else:
-            return mrid
+def _scheduled_power(xml_text, kind, target, epoch, owner):
+    tag = "opModTargetW" if kind == "DERControl" else "powerAvailable"
+    for elem in _matched_events(xml_text, kind, target, epoch, owner):
+        power = elem.find(".//{*}" + tag)
+        if power is not None:
+            return _number(
+                int(_find_child_text(power, "value"))
+                * 10.0 ** int(_find_child_text(power, "multiplier"))
+                / 1000
+            )
     return None
+
+
+def parse_scheduled_kw_from_derc(xml_text, target_mrid, step_epoch, owner=None):
+    return _scheduled_power(xml_text, "DERControl", target_mrid, step_epoch, owner)
+
+
+def parse_scheduled_kw_from_frp(xml_text, target_mrid, step_epoch, owner=None):
+    return _scheduled_power(xml_text, "FlowReservationResponse", target_mrid, step_epoch, owner)
+
+
+def parse_active_dr_event(xml_text, step_epoch, target_mrid=None, owner=None):
+    for event in _matched_events(xml_text, "EndDeviceControl", target_mrid, step_epoch, owner):
+        reduction = event.find("{*}TargetReduction")
+        if reduction is None:
+            continue
+        unit = _find_child_text(reduction, "type")
+        value = int(_find_child_text(reduction, "value") or 0)
+        if unit in ("1", "2") and value > 0:
+            return target_mrid, value / (1000 if unit == "2" else 1)
+    return None, 0.0
 
 
 def parse_bill_to_date(xml_text: str) -> Optional[int]:
@@ -1964,91 +1963,235 @@ class GoFleetWorkerBridge:
         concurrency: int,
         step_seconds: int,
         mup_post_rate: int,
+        command_timeout: float = 120.0,
     ) -> None:
-        self._manifest_fd, self._manifest_path = tempfile.mkstemp(
-            prefix="egot_fleet_", suffix=".json"
-        )
-        manifest_data = {
-            "ders": {
-                der_id: {
-                    "cert": der.cert,
-                    "key": der.key,
-                    "rated_kw": der.rated_kw,
-                }
-                for der_id, der in topology.ders.items()
-            }
-        }
-        with os.fdopen(self._manifest_fd, "w", encoding="utf-8") as f:
-            json.dump(manifest_data, f)
+        topology.validate_manifest()
+        self._ders = topology.ders
+        self._timeout = command_timeout
+        self._stderr = deque(maxlen=16)
+        self._proc = None
+        self._drainer = None
+        check_duration(step_seconds)
+        check_duration(mup_post_rate)
+        fd, self._manifest_path = tempfile.mkstemp(prefix="egot_fleet_", suffix=".json")
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(
+                    {
+                        "ders": {
+                            key: {
+                                "cert": d.cert,
+                                "key": d.key,
+                                "rated_kw": d.rated_kw,
+                                "lfdi": d.lfdi,
+                                "sfdi": d.sfdi,
+                            }
+                            for key, d in self._ders.items()
+                        }
+                    },
+                    f,
+                    allow_nan=False,
+                )
+            self._proc = subprocess.Popen(
+                [
+                    binary_path,
+                    "--mode=fleet-worker",
+                    "--server",
+                    server_url,
+                    "--ca",
+                    ca_path,
+                    "--manifest",
+                    self._manifest_path,
+                    "--concurrency",
+                    str(max(1, concurrency)),
+                    "--step-seconds",
+                    str(step_seconds),
+                    "--post-rate",
+                    str(mup_post_rate),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            )
+            os.set_blocking(self._proc.stdin.fileno(), False)
+            self._drainer = threading.Thread(target=self._drain, args=(self._proc.stderr,), daemon=True)
+            self._drainer.start()
+        except BaseException:
+            self._dispose()
+            raise
 
-        cmd = [
-            binary_path,
-            "--mode=fleet-worker",
-            "--server",
-            server_url,
-            "--ca",
-            ca_path,
-            "--manifest",
-            self._manifest_path,
-            "--concurrency",
-            str(max(1, concurrency)),
-            "--step-seconds",
-            str(max(1, step_seconds)),
-            "--post-rate",
-            str(max(1, mup_post_rate)),
-        ]
-        self._proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
+    MAX_FRAME = 64 << 20
+
+    def _drain(self, stream):
+        while chunk := stream.read(4096):
+            self._stderr.append(chunk)
+
+    def _exchange(self, frame, timeout):
+        # One outstanding command. Bound writes too, in case the worker stops reading.
+        deadline = time.monotonic() + timeout
+        with selectors.DefaultSelector() as selector:
+
+            def ready():
+                if not selector.select(max(0, deadline - time.monotonic())) or time.monotonic() >= deadline:
+                    raise TimeoutError("fleet-worker command deadline exceeded")
+
+            proc = self._proc
+            selector.register(proc.stdin, selectors.EVENT_WRITE)
+            view = memoryview(frame)
+            while view:
+                ready()
+                view = view[os.write(proc.stdin.fileno(), view) :]
+            selector.unregister(proc.stdin)
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            line = bytearray()
+            while True:
+                ready()
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    raise RuntimeError("unexpected EOF from fleet-worker")
+                line.extend(chunk)
+                if len(line) > self.MAX_FRAME:
+                    raise ValueError("oversized response")
+                if b"\n" in chunk:
+                    if not line.endswith(b"\n") or line.count(b"\n") != 1:
+                        raise ValueError("unexpected response framing")
+                    return json.loads(
+                        line, parse_constant=_invalid_number, parse_float=lambda x: _number(float(x))
+                    )
+
+    def _validate(self, payload, result):
+        cmd = payload["cmd"]
+        if not isinstance(result, dict) or result.get("cmd") != cmd:
+            raise ValueError(f"expected response for {cmd}")
+        if result.get("ok") is not True or type(result.get("errors")) is not int or result["errors"] != 0:
+            raise RuntimeError(result.get("error") or result.get("first_error") or f"{cmd} failed")
+        if result.get("error") or result.get("first_error"):
+            raise ValueError("contradictory worker error")
+        if not isinstance(result.get("http_stats"), dict):
+            raise ValueError("missing HTTP statistics")
+        if cmd != "shutdown" and (
+            type(result.get("processed")) is not int or result["processed"] != len(self._ders)
+        ):
+            raise ValueError("incomplete fleet coverage")
+        if cmd == "register" and (
+            type(result.get("registered")) is not int or result["registered"] != len(self._ders)
+        ):
+            raise ValueError("incomplete registration")
+        if cmd in ("step", "flush_mup"):
+            for counter in ("flushed_clients", "flushed_readings"):
+                if type(result.get(counter)) is not int or result[counter] < 0:
+                    raise ValueError(f"invalid {counter}")
+            if (
+                result["flushed_clients"] > len(self._ders)
+                or result["flushed_clients"] > result["flushed_readings"]
+            ):
+                raise ValueError("inconsistent flush counts")
+            if cmd == "step" and payload.get("force_flush") and result["flushed_clients"] != len(self._ders):
+                raise ValueError("incomplete final telemetry flush")
+        field = {"register": "der_meta", "poll_controls": "controls", "settle": "settlement"}.get(cmd)
+        if payload.get("poll_controls"):
+            field = "controls"
+        if field:
+            if not isinstance(result.get(field), dict) or result[field].keys() != self._ders.keys():
+                raise ValueError(f"incomplete {field}")
+            for key, item in result[field].items():
+                der = self._ders[key]
+                if field == "settlement":
+                    for amount in ("bill_credit_usd", "ppy_credit_usd"):
+                        _number(item[amount])
+                    continue
+                if item["lfdi"] != der.lfdi:
+                    raise ValueError(f"wrong owner for {key}")
+                if field == "der_meta":
+                    if item["sfdi"] != der.sfdi or item["edev_id"] != der.sfdi_numeric or not item["mup_id"]:
+                        raise ValueError(f"wrong device registration for {key}")
+                    continue
+                for flag, power, event, target in (
+                    ("has_power", "power_kw", "power_event", "subject"),
+                    ("shed_active", "shed_kw", "shed_event", "dr_mrid"),
+                ):
+                    _number(item[power])
+                    if type(item[flag]) is not bool or item[flag] != (event in item):
+                        raise ValueError(f"invalid control for {key}")
+                    if item[flag]:
+                        identity = item[event]
+                        expected = payload["awards"][key][target]
+                        if (
+                            not expected
+                            or identity["subject"] != expected
+                            or not identity["mrid"]
+                            or (flag == "shed_active" and (identity["mrid"] != expected or item[power] <= 0))
+                            or not _active(identity, payload["epoch"])
+                        ):
+                            raise ValueError(f"unexpected {event} for {key}")
+                if "volt_var_curve" in item:
+                    _check_curve(item["volt_var_curve"])
+        if cmd == "bid" and payload.get("scenario") == "volt-var":
+            if result["volt_var_curves"].keys() != self._ders.keys():
+                raise ValueError("incomplete volt-var curves")
+        for key, curve in result.get("volt_var_curves", {}).items():
+            if key not in self._ders:
+                raise ValueError("unknown curve owner")
+            _check_curve(curve)
 
     def send(self, payload: Dict[str, Any]) -> Dict[str, Any]:
-        if self._proc.poll() is not None:
-            stderr_out = self._proc.stderr.read() if self._proc.stderr else ""
-            raise RuntimeError(
-                f"egot-client fleet-worker exited unexpectedly (code={self._proc.returncode}): {stderr_out.strip()}"
-            )
-        assert self._proc.stdin is not None and self._proc.stdout is not None
-        self._proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
-        self._proc.stdin.flush()
-        line = self._proc.stdout.readline()
-        if not line:
-            stderr_out = self._proc.stderr.read() if self._proc.stderr else ""
-            raise RuntimeError(
-                f"egot-client fleet-worker closed stdout unexpectedly: {stderr_out.strip()}"
-            )
-        return json.loads(line)
+        for name in ("lsl", "bids", "telemetry"):
+            for sample in payload.get(name, {}).values():
+                check_duration(sample["duration_sec"])
+                if "shed_duration_sec" in sample:
+                    check_duration(sample["shed_duration_sec"])
+        frame = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode() + b"\n"
+        if len(frame) > self.MAX_FRAME:
+            raise ValueError("oversized fleet-worker command")
+        cmd = payload["cmd"]
+        if self._proc is None:
+            raise RuntimeError("fleet-worker is closed")
+        try:
+            result = self._exchange(frame, min(3, self._timeout) if cmd == "shutdown" else self._timeout)
+            self._validate(payload, result)
+            return result
+        except BaseException as exc:
+            self._dispose()
+            if not isinstance(exc, Exception):
+                raise
+            tail = b"".join(self._stderr).decode(errors="replace")[-2048:]
+            raise RuntimeError(f"fleet-worker {cmd}: {exc} {tail}") from exc
+
+    def _dispose(self):
+        proc, self._proc = self._proc, None
+        try:
+            if proc is not None:
+                if proc.poll() is None:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                except BaseException:
+                    proc.kill()
+                    proc.wait()
+                    raise
+                if self._drainer and self._drainer.ident is not None:
+                    self._drainer.join(timeout=1)
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    stream.close()
+        finally:
+            try:
+                os.unlink(self._manifest_path)
+            except FileNotFoundError:
+                pass
 
     def close(self) -> None:
         try:
-            if self._proc.poll() is None and self._proc.stdin is not None:
-                try:
-                    self.send({"cmd": "shutdown"})
-                except Exception:  # noqa: BLE001
-                    pass
-                self._proc.wait(timeout=5)
-        except Exception:  # noqa: BLE001
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=3)
-            except Exception:  # noqa: BLE001
-                self._proc.kill()
+            if self._proc is not None and self._proc.poll() is None:
+                self.send({"cmd": "shutdown"})
+                self._proc.wait(timeout=2)
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            logger.warning("Worker shutdown failed: %s", exc)
         finally:
-            for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:  # noqa: BLE001
-                        pass
-            if os.path.exists(self._manifest_path):
-                try:
-                    os.remove(self._manifest_path)
-                except OSError:
-                    pass
+            self._dispose()
 
 
 @dataclass
@@ -2093,8 +2236,17 @@ class LiveCoSimulator:
         client_backend: Optional[str] = None,
         egot_client_bin: Optional[str] = None,
         operator_url: str = DEFAULT_OPERATOR_URL,
+        interval_rates: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
+        topology.validate_manifest()
+        normalize_frq_duration(step_seconds)
+        check_duration(mup_post_rate)
+        if mup_post_rate > step_seconds and mup_post_rate % step_seconds:
+            raise ValueError("MUP post rate must span a whole number of steps")
+        if steps < 1 or (start_epoch is not None and start_epoch <= 0):
+            raise ValueError("Live runs require positive steps and start epoch")
         self.topology = topology
+        self.interval_rates = interval_rates or []
         self.circuit = circuit
         self.server_url = server_url.rstrip("/")
         self.ca_path = os.path.abspath(ca_path)
@@ -2123,18 +2275,6 @@ class LiveCoSimulator:
             self.client_backend = "go" if resolved_bin else "python"
 
         self._go_bridge: Optional[GoFleetWorkerBridge] = None
-        if self.client_backend == "go":
-            assert resolved_bin is not None
-            self._go_bridge = GoFleetWorkerBridge(
-                binary_path=resolved_bin,
-                server_url=self.server_url,
-                ca_path=self.ca_path,
-                topology=topology,
-                concurrency=max(self.workers, min(256, max(1, len(topology.ders)))),
-                step_seconds=self.step_seconds,
-                mup_post_rate=self.mup_post_rate,
-            )
-
         if start_epoch is not None:
             self.start_epoch = int(start_epoch)
         else:
@@ -2148,25 +2288,13 @@ class LiveCoSimulator:
         # Persistent MTLSSession per DER when using the Python backend; Go fleet-worker
         # owns per-DER mTLS sessions inside a single Go process when client_backend == "go".
         self.states: Dict[str, DERRuntimeState] = {}
-        shared_sessions: Dict[Tuple[str, str], MTLSSession] = {}
         for der_id, der_cfg in topology.ders.items():
             sess: Optional[MTLSSession] = None
             if self.client_backend == "python":
-                sess_key = (der_cfg.cert, der_cfg.key)
-                if topology.mtls_mode == "hems_per_home" and sess_key in shared_sessions:
-                    sess = shared_sessions[sess_key]
-                else:
-                    sess = MTLSSession(
-                        base_url=self.server_url,
-                        cert_path=der_cfg.cert,
-                        key_path=der_cfg.key,
-                        ca_path=self.ca_path,
-                        timeout=timeout,
-                        retries=retries,
-                        tracker=self.tracker,
-                    )
-                    if topology.mtls_mode == "hems_per_home":
-                        shared_sessions[sess_key] = sess
+                sess = MTLSSession(
+                    base_url=self.server_url, cert_path=der_cfg.cert, key_path=der_cfg.key,
+                    ca_path=self.ca_path, timeout=timeout, retries=retries, tracker=self.tracker,
+                )
             vv_pts = (
                 list(der_cfg.volt_var_curve)
                 if der_cfg.volt_var_curve
@@ -2270,17 +2398,25 @@ class LiveCoSimulator:
             operator_url, timeout=timeout, retries=retries, tracker=self.tracker,
         )
 
+        if self.client_backend == "go":
+            assert resolved_bin is not None
+            self._go_bridge = GoFleetWorkerBridge(
+                binary_path=resolved_bin,
+                server_url=self.server_url,
+                ca_path=self.ca_path,
+                topology=topology,
+                concurrency=max(self.workers, min(256, max(1, len(topology.ders)))),
+                step_seconds=self.step_seconds,
+                mup_post_rate=self.mup_post_rate,
+            )
+
     def close(self) -> None:
         if self._go_bridge is not None:
             self._go_bridge.close()
             self._go_bridge = None
-        seen: set[int] = set()
         for st in self.states.values():
             if st.session is not None:
-                sid = id(st.session)
-                if sid not in seen:
-                    seen.add(sid)
-                    st.session.close()
+                st.session.close()
         self.coord_session.close()
 
     def _run_concurrent(self, fn) -> Dict[str, Any]:
@@ -2306,13 +2442,13 @@ class LiveCoSimulator:
         r_tm = sess.get("/tm")
         r_edev = sess.post_xml("/edev", build_end_device_xml(der))
         loc = r_edev.headers.get("location")
-        if loc:
-            st.edev_href = loc
+        if loc != st.edev_href:
+            raise RuntimeError(f"Unexpected EndDevice location for {der.der_id}: {loc}")
 
         r_rg = sess.post_xml(f"{st.edev_href}/rg", build_registration_xml())
         lsl_status = 0
         if self.scenario != "baseline":
-            lsa_dur = max(self.step_seconds * max(1, self.steps), 3600)
+            lsa_dur = max(self.step_seconds, 3600)
             r_lsl = sess.post_xml(
                 f"{st.edev_href}/lsl",
                 build_load_shed_availability_xml(der.rated_kw, lsa_dur),
@@ -2321,7 +2457,7 @@ class LiveCoSimulator:
         r_der = sess.get(f"{st.edev_href}/der")
         r_mup = sess.post_xml("/mup", build_mup_xml(st.mup_id, der, post_rate=self.mup_post_rate))
 
-        return {
+        statuses = {
             "dcap": r_dcap.status_code,
             "tm": r_tm.status_code,
             "edev": r_edev.status_code,
@@ -2330,6 +2466,9 @@ class LiveCoSimulator:
             "der": r_der.status_code,
             "mup": r_mup.status_code,
         }
+        if any(code and not 200 <= code < 300 for code in statuses.values()):
+            raise RuntimeError(f"Registration failed for {der.der_id}: {statuses}")
+        return statuses
 
     # ── Scenario Power Profile Helper ──
 
@@ -2424,16 +2563,199 @@ class LiveCoSimulator:
                 )
                 if st.model is not None and hasattr(st.model, "clamp_power_kw"):
                     bid_kw = round(st.model.clamp_power_kw(bid_kw, self.step_seconds), 3)  # type: ignore[attr-defined]
-                energy_wh: Optional[int]
-                if abs(bid_kw - flex.bid_kw) <= 1e-6:
-                    energy_wh = flex.energy_wh if abs(bid_kw) > 1e-9 else 0
-                else:
-                    energy_wh = int(round(bid_kw * 1000.0 * (self.step_seconds / 3600.0)))
+                elif bid_kw and (bid_kw * flex.bid_kw <= 0 or abs(bid_kw) > abs(flex.bid_kw)):
+                    raise ValueError(f"Schedule exceeds feasible one-step power for {der_id}")
+                if flex.duration_s != self.step_seconds:
+                    raise ValueError(f"Incompatible reservation interval for {der_id}")
+                energy_wh = reservation_wh(bid_kw, self.step_seconds)
                 bids[der_id] = (bid_kw, energy_wh)
             else:
                 st.last_flex = None
                 bids[der_id] = (self._der_bid_kw(st.config, step_idx, step_epoch), None)
         return bids
+
+    def _set_clock(self, epoch):
+        result = self.coord_session.post_json("/operator/clock", {"epoch_seconds": epoch})
+        if result.status_code != 200 or result.json().get("unix") != epoch:
+            raise RuntimeError(f"Operator clock did not confirm {epoch}: {result.text}")
+
+    def _dispatch(self, path, target, step_iso, topology, awards, warnings):
+        payload = dict(
+            start_time=step_iso, duration_seconds=self.step_seconds, power_kw=target, topology=topology
+        )
+        if self.scenario == "day-ahead" and self.step_seconds >= 3600:
+            payload["window"] = "day_ahead"
+        response = self.coord_session.post_json(path, payload)
+        if response.status_code != 200:
+            raise RuntimeError(f"{path} failed: {response.status_code} {response.text}")
+        result = response.json()
+        events = result.get("events") or []
+        if result["scheduled_count"] != len(events):
+            raise RuntimeError(f"Inconsistent event count from {path}")
+        by_owner = {st.config.lfdi: key for key, st in self.states.items()}
+        field = "dr_mrid" if path == "/operator/dr" else "subject"
+        delivered = 0.0
+        for event in events:
+            key = by_owner.get(event["DeviceLFDI"].upper())
+            mrid = event["Control"]["MRID"]
+            if (
+                key is None
+                or not mrid
+                or awards[key][field]
+                or (field == "subject" and mrid != self.states[key].last_frq_mrid)
+            ):
+                raise RuntimeError(f"Unexpected owner or event from {path}: {mrid}")
+            awards[key][field] = mrid
+            control = event["Control"]
+            if field == "subject":
+                power = control["DERControlBase"]["OpModTargetW"]
+                delivered += power["Value"] * 10 ** power["Multiplier"] / 1000
+            else:
+                reduction = control["TargetReduction"]
+                delivered += reduction["Value"] * {1: 1, 2: 0.001}[reduction["Type"]]
+        if result.get("warning") or not events or math.copysign(1, target) * (target - delivered) > 0.001:
+            reason = result.get("warning") or ("no events scheduled" if not events else "shortfall")
+            message = f"{path} target {target:g} kW, scheduled {delivered:g} kW: {reason}"
+            warnings.append(message)
+            logger.warning("%s", message)
+        return len(events)
+
+    def _schedule(self, step_idx, epoch, step_iso, step_bids, topology, warnings):
+        awards = {key: {"subject": "", "dr_mrid": ""} for key in self.states}
+        duration = self.step_seconds
+        dr = self.scenario in ("blackstart", "reserve")
+        frq = self.scenario in ("day-ahead", "eim", "volt-var", "reserve")
+        bids = {}
+        for key, st in self.states.items():
+            kw = step_bids[key][0]
+            st.last_dr_mrid = None
+            st.last_frq_mrid = normalize_mrid(f"frq-{key}-{epoch}") if frq and abs(kw) > 1e-9 else None
+            bid = dict(
+                power_w=kw * 1000,
+                energy_wh=reservation_wh(kw, duration),
+                duration_sec=duration,
+                skip_frq=not st.last_frq_mrid,
+            )
+            if dr:
+                flex = st.last_flex
+                capacity = (
+                    abs(kw)
+                    if flex is None
+                    else (flex.sheddable_kw if flex.availability_duration_s >= duration else 0.0)
+                )
+                bid.update(shed_kw=capacity, shed_duration_sec=duration)
+            bids[key] = bid
+
+        def publish(availability):
+            if self._go_bridge is not None:
+                payload = {}
+                for key, bid in bids.items():
+                    item = bid.copy()
+                    if availability:
+                        item["skip_frq"] = True
+                    else:
+                        item.pop("shed_kw", None)
+                        item.pop("shed_duration_sec", None)
+                    payload[key] = item
+                result = self._go_bridge.send(
+                    dict(cmd="bid", step=step_idx, epoch=epoch, scenario=self.scenario, bids=payload)
+                )
+                self.tracker.merge_external_stats(result["http_stats"], "Scheduling")
+                for key, pts in result.get("volt_var_curves", {}).items():
+                    if not self.states[key].has_custom_vv_curve:
+                        self.states[key].volt_var_points = pts
+                return
+
+            def post(st):
+                key = st.config.der_id
+                if self.scenario in ("volt-var", "blackstart"):
+                    curve = st.session.get("/derp/1/dc")
+                    if curve.status_code == 200 and not st.has_custom_vv_curve:
+                        st.volt_var_points = parse_volt_var_curve_xml(curve.text)
+                if availability:
+                    path = f"{st.edev_href}/lsl"
+                    xml = build_load_shed_availability_xml(bids[key]["shed_kw"], duration)
+                elif st.last_frq_mrid:
+                    path = f"{st.edev_href}/frq"
+                    xml = build_frq_xml(st.last_frq_mrid, epoch, duration, *step_bids[key])
+                else:
+                    return
+                response = st.session.post_xml(path, xml)
+                if not 200 <= response.status_code < 300:
+                    raise RuntimeError(f"{path} failed: {response.status_code} {response.text}")
+
+            self._run_concurrent(post)
+
+        scheduled = shed = 0
+        if dr:
+            publish(True)
+            target = (
+                abs(self.power_kw_override)
+                if self.power_kw_override is not None
+                else sum(b["shed_kw"] for b in bids.values())
+            )
+            if target > 1e-9:
+                shed = self._dispatch("/operator/dr", target, step_iso, topology, awards, warnings)
+        if frq:
+            publish(False)
+            targets = (
+                [self.power_kw_override]
+                if self.power_kw_override is not None
+                else [sum(kw for kw, _ in step_bids.values() if kw * sign > 1e-9) for sign in (1, -1)]
+            )
+            for target in targets:
+                if abs(target) > 1e-9:
+                    scheduled += self._dispatch(
+                        "/operator/schedule", target, step_iso, topology, awards, warnings
+                    )
+        return awards, scheduled, shed
+
+    def _controls(self, step_idx, epoch, awards):
+        if self.scenario == "baseline":
+            return {key: dict(scheduled_kw=0.0, active_dr_mrid=None) for key in self.states}
+        if self._go_bridge is not None:
+            response = self._go_bridge.send(
+                dict(cmd="poll_controls", step=step_idx, epoch=epoch, scenario=self.scenario, awards=awards)
+            )
+            self.tracker.merge_external_stats(response["http_stats"], "Operation")
+            controls = {}
+            for key, item in response["controls"].items():
+                st = self.states[key]
+                st.last_dr_mrid = item["shed_event"]["mrid"] if item["shed_active"] else None
+                kw = item["power_kw"] if item["has_power"] else 0.0
+                if self.scenario == "blackstart":
+                    kw = item["shed_kw"] if item["shed_active"] else 0.0
+                if item.get("volt_var_curve") and not st.has_custom_vv_curve:
+                    st.volt_var_points = item["volt_var_curve"]
+                controls[key] = dict(
+                    scheduled_kw=kw, active_dr_mrid=st.last_dr_mrid, accepted=item["has_power"]
+                )
+            return controls
+
+        def fetch(st):
+            award = awards[st.config.der_id]
+            owner = st.config.lfdi
+            kw = None
+            if award["subject"]:
+                args = award["subject"], epoch, owner
+                derc = st.session.get("/derp/1/actderc")
+                frp = st.session.get(f"{st.edev_href}/frp")
+                if derc.status_code != 200 or frp.status_code != 200:
+                    raise RuntimeError(f"Control read failed for {owner}")
+                kw = parse_scheduled_kw_from_derc(derc.text, *args)
+                if kw is None:
+                    kw = parse_scheduled_kw_from_frp(frp.text, *args)
+            accepted = kw is not None
+            if award["dr_mrid"]:
+                edc = st.session.get("/dr/1/actedc")
+                if edc.status_code != 200:
+                    raise RuntimeError(f"DR read failed for {owner}")
+                st.last_dr_mrid, shed = parse_active_dr_event(edc.text, epoch, award["dr_mrid"], owner)
+                if self.scenario == "blackstart":
+                    kw = shed
+            return dict(scheduled_kw=kw or 0.0, active_dr_mrid=st.last_dr_mrid, accepted=accepted)
+
+        return self._run_concurrent(fetch)
 
     # ── Main Run Loop ──
 
@@ -2451,32 +2773,20 @@ class LiveCoSimulator:
             self.workers,
         )
 
-        # Pin simulated clock to (start_epoch - step_seconds) so step 0 advances cleanly to start_epoch.
-        boot_epoch = self.start_epoch - self.step_seconds
-        clk_boot = self.coord_session.post_json(
-            "/operator/clock", {"epoch_seconds": boot_epoch}
-        )
-        if clk_boot.status_code != 200:
-            raise RuntimeError(f"POST /operator/clock failed: {clk_boot.status_code} {clk_boot.text}")
+        self._set_clock(self.start_epoch)
 
         # Boot registration across all DERs concurrently.
         if self._go_bridge is not None:
-            lsa_dur = max(self.step_seconds * max(1, self.steps), 3600)
+            lsa_dur = max(self.step_seconds, 3600)
             lsl_map = {
                 der_id: {"shed_kw": st.config.rated_kw, "duration_sec": lsa_dur}
                 for der_id, st in self.states.items()
             }
             reg_resp = self._go_bridge.send({"cmd": "register", "lsl": lsl_map})
-            self.tracker.merge_external_stats(reg_resp.get("http_stats", {}), "Registration")
-            if not reg_resp.get("ok"):
-                logger.warning("Go fleet-worker register warnings: %s", reg_resp.get("first_error"))
-            for der_id, meta in (reg_resp.get("der_meta") or {}).items():
-                if der_id in self.states:
-                    if meta.get("edev_id"):
-                        self.states[der_id].edev_href = f"/edev/{meta['edev_id']}"
-                    if meta.get("mup_id"):
-                        self.states[der_id].mup_id = str(meta["mup_id"])
-            reg_count = int(reg_resp.get("registered", len(self.states)))
+            self.tracker.merge_external_stats(reg_resp["http_stats"], "Registration")
+            for der_id, meta in reg_resp["der_meta"].items():
+                self.states[der_id].mup_id = meta["mup_id"]
+            reg_count = reg_resp["registered"]
         else:
             reg_results = self._run_concurrent(self._register_der)
             reg_count = len(reg_results)
@@ -2492,8 +2802,6 @@ class LiveCoSimulator:
         )
 
         feeder_topo = self.topology.to_operator_feeder_topology()
-        frq_dur = normalize_frq_duration(self.step_seconds)
-        any_physics_models = any(st.model is not None for st in self.states.values())
         step_records: List[Dict[str, Any]] = []
         step_bus_voltages: List[Dict[str, float]] = []
         final_bus_voltages: Dict[str, float] = {}
@@ -2516,12 +2824,9 @@ class LiveCoSimulator:
             is_last_step = step_idx == self.steps - 1
 
             # ── Phase 1: Advance Simulated Clock & Sync /tm ──
-            clk_res = self.coord_session.post_json(
-                "/operator/clock", {"advance_seconds": self.step_seconds}
-            )
-            if clk_res.status_code != 200:
-                raise RuntimeError(f"Clock advance failed on step {step_idx}: {clk_res.text}")
-            step_epoch = int(clk_res.json()["unix"])
+            step_epoch = self.start_epoch + step_idx * self.step_seconds
+            if step_idx:  # Step zero was confirmed before registration.
+                self._set_clock(step_epoch)
             step_iso = datetime.fromtimestamp(step_epoch, tz=timezone.utc).isoformat()
 
             if self._go_bridge is None:
@@ -2533,307 +2838,16 @@ class LiveCoSimulator:
             step_bids = self._prepare_step_flexibility(step_idx, step_epoch)
 
             # ── Phase 2: Scheduling (skipped in zero-dispatch baseline) ──
-            dr_scheduled_count = 0
-            sched_count = 0
-
-            if self._go_bridge is not None:
-                bids_payload: Dict[str, Dict[str, Any]] = {}
-                any_posted = False
-                for der_id, st in self.states.items():
-                    bid_kw, energy_wh_ovr = step_bids[der_id]
-                    e_wh = (
-                        float(energy_wh_ovr)
-                        if energy_wh_ovr is not None
-                        else bid_kw * 1000.0 * (frq_dur / 3600.0)
-                    )
-                    shed_kw = 0.0
-                    shed_dur = frq_dur
-                    if self.scenario in ("blackstart", "reserve") and any_physics_models and st.last_flex is not None:
-                        shed_kw = st.last_flex.sheddable_kw
-                        if self.scenario == "reserve" and shed_kw > 0:
-                            shed_kw = max(shed_kw, abs(bid_kw))
-                        shed_dur = max(frq_dur, st.last_flex.availability_duration_s) if shed_kw > 0 else 0
-                    skip_frq = abs(bid_kw) < 1e-9
-                    if not skip_frq and self.scenario in ("day-ahead", "eim", "volt-var", "reserve"):
-                        st.last_frq_mrid = normalize_mrid(f"frq-{der_id}-{step_epoch}")
-                        any_posted = True
-                    else:
-                        st.last_frq_mrid = None
-                    bids_payload[der_id] = {
-                        "power_w": bid_kw * 1000.0,
-                        "energy_wh": e_wh,
-                        "duration_sec": frq_dur,
-                        "shed_kw": shed_kw,
-                        "shed_duration_sec": shed_dur,
-                        "skip_frq": skip_frq,
-                    }
-
-                if self.scenario != "baseline":
-                    bid_resp = self._go_bridge.send(
-                        {
-                            "cmd": "bid",
-                            "step": step_idx,
-                            "epoch": step_epoch,
-                            "scenario": self.scenario,
-                            "bids": bids_payload,
-                        }
-                    )
-                    self.tracker.merge_external_stats(bid_resp.get("http_stats", {}), "Scheduling")
-                    for der_id, pts in (bid_resp.get("volt_var_curves") or {}).items():
-                        if der_id in self.states and not self.states[der_id].has_custom_vv_curve and pts:
-                            self.states[der_id].volt_var_points = [(float(x), float(y)) for x, y in pts]
-
-                if self.scenario in ("blackstart", "reserve"):
-                    if self.power_kw_override is not None:
-                        dr_target_kw = abs(float(self.power_kw_override))
-                    else:
-                        dr_target_kw = sum(
-                            (
-                                st.last_flex.sheddable_kw
-                                if st.last_flex is not None
-                                else abs(step_bids[d][0])
-                            )
-                            for d, st in self.states.items()
-                        )
-                    if dr_target_kw > 1e-9:
-                        dr_payload = {
-                            "start_time": step_iso,
-                            "duration_seconds": frq_dur,
-                            "power_kw": dr_target_kw,
-                            "topology": feeder_topo,
-                        }
-                        r_dr = self.coord_session.post_json("/operator/dr", dr_payload)
-                        if r_dr.status_code == 200:
-                            dr_scheduled_count = int(r_dr.json().get("scheduled_count", 0))
-                        else:
-                            logger.warning("POST /operator/dr status=%d body=%s", r_dr.status_code, r_dr.text)
-
-                if any_posted and self.scenario in ("day-ahead", "eim", "volt-var", "reserve"):
-                    if self.power_kw_override is not None:
-                        schedule_targets = [float(self.power_kw_override)]
-                    else:
-                        pos_kw = sum(b for b, _ in step_bids.values() if b > 1e-9)
-                        neg_kw = sum(b for b, _ in step_bids.values() if b < -1e-9)
-                        if pos_kw > 1e-9 and neg_kw < -1e-9:
-                            schedule_targets = [pos_kw, neg_kw]
-                        else:
-                            schedule_targets = [pos_kw + neg_kw]
-
-                    for t_kw in schedule_targets:
-                        if abs(t_kw) <= 1e-9:
-                            continue
-                        sched_payload: Dict[str, Any] = {
-                            "start_time": step_iso,
-                            "duration_seconds": frq_dur,
-                            "power_kw": t_kw,
-                            "topology": feeder_topo,
-                        }
-                        if self.scenario == "day-ahead" and frq_dur >= 3600:
-                            sched_payload["window"] = "day_ahead"
-                        r_sched = self.coord_session.post_json("/operator/schedule", sched_payload)
-                        if r_sched.status_code == 200:
-                            sched_count += int(r_sched.json().get("scheduled_count", 0))
-                        else:
-                            logger.warning("POST /operator/schedule status=%d body=%s", r_sched.status_code, r_sched.text)
-            else:
-                if self.scenario in ("blackstart", "reserve") and any_physics_models:
-                    # Refresh /edev/{id}/lsl dynamically from remaining thermal/SoC/cycle headroom.
-                    def _refresh_lsl(st: DERRuntimeState) -> int:
-                        assert st.session is not None
-                        if st.last_flex is None:
-                            return 0
-                        bid_kw = step_bids[st.config.der_id][0]
-                        shed_kw = st.last_flex.sheddable_kw
-                        if self.scenario == "reserve" and shed_kw > 0:
-                            shed_kw = max(shed_kw, abs(bid_kw))
-                        avail_dur = (
-                            max(frq_dur, st.last_flex.availability_duration_s)
-                            if shed_kw > 0
-                            else 0
-                        )
-                        r_lsl = st.session.post_xml(
-                            f"{st.edev_href}/lsl",
-                            build_load_shed_availability_xml(shed_kw, avail_dur),
-                        )
-                        return r_lsl.status_code
-
-                    self._run_concurrent(_refresh_lsl)
-
-                if self.scenario in ("blackstart", "reserve"):
-                    if self.power_kw_override is not None:
-                        dr_target_kw = abs(float(self.power_kw_override))
-                    else:
-                        dr_target_kw = sum(
-                            (
-                                st.last_flex.sheddable_kw
-                                if st.last_flex is not None
-                                else abs(step_bids[d][0])
-                            )
-                            for d, st in self.states.items()
-                        )
-                    if dr_target_kw > 1e-9:
-                        dr_payload = {
-                            "start_time": step_iso,
-                            "duration_seconds": frq_dur,
-                            "power_kw": dr_target_kw,
-                            "topology": feeder_topo,
-                        }
-                        r_dr = self.coord_session.post_json("/operator/dr", dr_payload)
-                        if r_dr.status_code == 200:
-                            dr_scheduled_count = int(r_dr.json().get("scheduled_count", 0))
-                        else:
-                            logger.warning(
-                                "POST /operator/dr status=%d body=%s",
-                                r_dr.status_code,
-                                r_dr.text,
-                            )
-
-                if self.scenario in ("volt-var", "blackstart"):
-                    # Fetch active DERP Volt-Var / DER curves concurrently (preserving per-DER topology curve overrides).
-                    def _fetch_curves(st: DERRuntimeState) -> int:
-                        assert st.session is not None
-                        r_dc = st.session.get("/derp/1/dc")
-                        if r_dc.status_code == 200 and not st.has_custom_vv_curve:
-                            st.volt_var_points = parse_volt_var_curve_xml(r_dc.text)
-                        return r_dc.status_code
-
-                    self._run_concurrent(_fetch_curves)
-
-                if self.scenario in ("day-ahead", "eim", "volt-var", "reserve"):
-                    def _post_frq(st: DERRuntimeState) -> Tuple[Optional[str], int]:
-                        assert st.session is not None
-                        bid_kw, energy_wh_ovr = step_bids[st.config.der_id]
-                        if abs(bid_kw) < 1e-9:
-                            st.last_frq_mrid = None
-                            return None, 0
-                        mrid = normalize_mrid(f"frq-{st.config.der_id}-s{step_idx}")
-                        st.last_frq_mrid = mrid
-                        r = st.session.post_xml(
-                            f"{st.edev_href}/frq",
-                            build_frq_xml(
-                                mrid,
-                                step_epoch,
-                                frq_dur,
-                                bid_kw,
-                                energy_wh_override=energy_wh_ovr,
-                            ),
-                        )
-                        return mrid, r.status_code
-
-                    frq_posts = self._run_concurrent(_post_frq)
-                    any_posted = any(mrid is not None for mrid, _ in frq_posts.values())
-
-                    if any_posted:
-                        if self.power_kw_override is not None:
-                            schedule_targets = [float(self.power_kw_override)]
-                        else:
-                            pos_kw = sum(
-                                b for b, _ in step_bids.values() if b > 1e-9
-                            )
-                            neg_kw = sum(
-                                b for b, _ in step_bids.values() if b < -1e-9
-                            )
-                            if pos_kw > 1e-9 and neg_kw < -1e-9:
-                                schedule_targets = [pos_kw, neg_kw]
-                            else:
-                                schedule_targets = [pos_kw + neg_kw]
-
-                        for t_kw in schedule_targets:
-                            if abs(t_kw) <= 1e-9:
-                                continue
-                            sched_payload = {
-                                "start_time": step_iso,
-                                "duration_seconds": frq_dur,
-                                "power_kw": t_kw,
-                                "topology": feeder_topo,
-                            }
-                            if self.scenario == "day-ahead" and frq_dur >= 3600:
-                                sched_payload["window"] = "day_ahead"
-
-                            r_sched = self.coord_session.post_json(
-                                "/operator/schedule", sched_payload
-                            )
-                            if r_sched.status_code == 200:
-                                sched_count += int(r_sched.json().get("scheduled_count", 0))
-                            else:
-                                logger.warning(
-                                    "POST /operator/schedule status=%d body=%s",
-                                    r_sched.status_code,
-                                    r_sched.text,
-                                )
-
-            # ── Phase 3: Operation (Concurrent Fetch + Single-Threaded Volt-Var & OpenDSS Solve) ──
-            if self.scenario == "baseline":
-                ctrl_by_der = {
-                    der_id: {"scheduled_kw": 0.0, "active_dr_mrid": None}
-                    for der_id in self.states
-                }
-            elif self._go_bridge is not None:
-                poll_resp = self._go_bridge.send(
-                    {
-                        "cmd": "poll_controls",
-                        "step": step_idx,
-                        "epoch": step_epoch,
-                        "scenario": self.scenario,
-                    }
-                )
-                self.tracker.merge_external_stats(poll_resp.get("http_stats", {}), "Operation")
-                raw_ctrls = poll_resp.get("controls") or {}
-                ctrl_by_der = {}
-                for der_id, st in self.states.items():
-                    c = raw_ctrls.get(der_id) or {}
-                    sched_kw = float(c.get("power_kw", 0.0)) if c.get("has_power") else 0.0
-                    dr_active = bool(c.get("shed_active", False))
-                    if self.scenario == "blackstart" and dr_active:
-                        sched_kw = step_bids[der_id][0]
-                    if c.get("volt_var_curve") and not st.has_custom_vv_curve:
-                        st.volt_var_points = [(float(x), float(y)) for x, y in c["volt_var_curve"]]
-                    ctrl_by_der[der_id] = {
-                        "scheduled_kw": sched_kw,
-                        "active_dr_mrid": f"dr-{step_idx}" if dr_active else None,
-                    }
-            else:
-                def _fetch_controls(st: DERRuntimeState) -> Dict[str, Any]:
-                    assert st.session is not None
-                    scheduled_kw = 0.0
-                    active_dr_mrid: Optional[str] = None
-
-                    if (
-                        self.scenario in ("day-ahead", "eim", "volt-var", "reserve")
-                        and st.last_frq_mrid is not None
-                    ):
-                        r_frp = st.session.get(f"{st.edev_href}/frp")
-                        r_derc = st.session.get("/derp/1/actderc")
-                        kw_from_derc = (
-                            parse_scheduled_kw_from_derc(r_derc.text, st.last_frq_mrid, step_epoch)
-                            if r_derc.status_code == 200
-                            else None
-                        )
-                        kw_from_frp = (
-                            parse_scheduled_kw_from_frp(r_frp.text, st.last_frq_mrid, step_epoch)
-                            if r_frp.status_code == 200
-                            else None
-                        )
-                        if kw_from_derc is not None:
-                            scheduled_kw = kw_from_derc
-                        elif kw_from_frp is not None:
-                            scheduled_kw = kw_from_frp
-
-                    if self.scenario in ("blackstart", "reserve"):
-                        r_edc = st.session.get("/dr/1/actedc")
-                        if r_edc.status_code == 200:
-                            active_dr_mrid = parse_active_dr_event(r_edc.text, step_epoch)
-                            st.last_dr_mrid = active_dr_mrid
-                            if self.scenario == "blackstart" and active_dr_mrid is not None:
-                                # Cold-load shed reduces net load by active bid / sheddable kW.
-                                scheduled_kw = step_bids[st.config.der_id][0]
-
-                    return {
-                        "scheduled_kw": scheduled_kw,
-                        "active_dr_mrid": active_dr_mrid,
-                    }
-
-                ctrl_by_der = self._run_concurrent(_fetch_controls)
+            warnings = []
+            awards, sched_count, dr_scheduled_count = self._schedule(
+                step_idx, step_epoch, step_iso, step_bids, feeder_topo, warnings
+            )
+            ctrl_by_der = self._controls(step_idx, step_epoch, awards)
+            accepted = sum(bool(c.get("accepted")) for c in ctrl_by_der.values())
+            accepted_dr = sum(bool(c["active_dr_mrid"]) for c in ctrl_by_der.values())
+            if (accepted, accepted_dr) != (sched_count, dr_scheduled_count):
+                raise RuntimeError(f"Unmatched control awards at {step_epoch}: {accepted}/{sched_count} FRQ, "
+                                   f"{accepted_dr}/{dr_scheduled_count} DR")
 
             # Strictly single-threaded physics state step, Volt-Var evaluation & OpenDSS solve.
             pre_bus_pu = self.circuit.get_bus_voltages_pu()
@@ -2970,10 +2984,10 @@ class LiveCoSimulator:
                         "telemetry": telem_payload,
                     }
                 )
-                self.tracker.merge_external_stats(step_resp.get("http_stats", {}), "Verify")
+                self.tracker.merge_external_stats(step_resp["http_stats"], "Verify")
                 if is_last_step:
                     flush_resp = self._go_bridge.send({"cmd": "flush_mup"})
-                    self.tracker.merge_external_stats(flush_resp.get("http_stats", {}), "Verify")
+                    self.tracker.merge_external_stats(flush_resp["http_stats"], "Verify")
             else:
                 def _post_verify(st: DERRuntimeState) -> Dict[str, Any]:
                     assert st.session is not None
@@ -3018,9 +3032,13 @@ class LiveCoSimulator:
                             if 200 <= r_mr.status_code < 300:
                                 st.mup_buffer.clear()
 
+                    if mr_status and not 200 <= mr_status < 300:
+                        raise RuntimeError(f"MUP upload failed for {st.config.der_id}: {mr_status}")
+                    if is_last_step and st.mup_buffer:
+                        raise RuntimeError(f"Unflushed readings for {st.config.der_id}")
                     rsp_status = 0
-                    if self.scenario != "baseline":
-                        subj = st.last_frq_mrid or st.last_dr_mrid or f"step-{step_idx}"
+                    subj = st.last_dr_mrid or awards[st.config.der_id]["subject"]
+                    if subj:
                         r_rsp = st.session.post_xml(
                             "/rsps/1/rsp",
                             build_response_xml(st.config.lfdi, subj, status=3),
@@ -3050,36 +3068,41 @@ class LiveCoSimulator:
                     for der_id in self.states
                 }
             else:
-                r_settle = self.coord_session.post_json("/operator/settlement", {})
-                settle_by_sfdi: Dict[str, Dict[str, Any]] = {}
-                if r_settle.status_code == 200:
-                    for rec in r_settle.json().get("records", []):
-                        settle_by_sfdi[str(rec.get("device_sfdi", ""))] = rec
-                else:
-                    logger.warning(
-                        "POST /operator/settlement status=%d body=%s",
-                        r_settle.status_code,
-                        r_settle.text,
-                    )
+                r_settle = self.coord_session.post_json("/operator/settlement", {
+                    "step_seconds": self.step_seconds, "interval_rates": self.interval_rates,
+                })
+                if r_settle.status_code != 200:
+                    raise RuntimeError(f"Settlement failed: {r_settle.status_code} {r_settle.text}")
+                owners = {d.sfdi_numeric: d.lfdi for d in self.topology.ders.values()}
+                settle_by_sfdi = {}
+                for rec in r_settle.json()["records"] or []:
+                    sfdi = str(int(rec["device_sfdi"]))
+                    if sfdi not in owners:
+                        continue
+                    if rec["device_lfdi"].upper() != owners[sfdi]:
+                        raise RuntimeError(f"Settlement identity mismatch for {sfdi}")
+                    if sfdi in settle_by_sfdi:
+                        raise RuntimeError(f"Duplicate settlement for {sfdi}")
+                    settle_by_sfdi[sfdi] = rec
 
                 if self._go_bridge is not None:
                     settle_resp = self._go_bridge.send({"cmd": "settle"})
-                    self.tracker.merge_external_stats(settle_resp.get("http_stats", {}), "Settlement")
-                    raw_settle = settle_resp.get("settlement") or {}
+                    self.tracker.merge_external_stats(settle_resp["http_stats"], "Settlement")
+                    raw_settle = settle_resp["settlement"]
                     settle_readbacks = {}
                     for der_id in self.states:
-                        s_item = raw_settle.get(der_id) or {}
+                        s_item = raw_settle[der_id]
                         settle_readbacks[der_id] = {
-                            "bill_status": 200 if settle_resp.get("ok") else 0,
-                            "ver_status": 200 if settle_resp.get("ok") else 0,
-                            "ppy_status": 200 if settle_resp.get("ok") else 0,
-                            "bill_milli_usd": int(round(float(s_item.get("bill_credit_usd", 0.0)) * 1000.0)),
-                            "ppy_milli_usd": int(round(float(s_item.get("ppy_credit_usd", 0.0)) * 1000.0)),
+                            "bill_status": 200,
+                            "ver_status": 200,
+                            "ppy_status": 200,
+                            "bill_milli_usd": int(round(float(s_item["bill_credit_usd"]) * 1000.0)),
+                            "ppy_milli_usd": int(round(float(s_item["ppy_credit_usd"]) * 1000.0)),
                         }
                 else:
                     def _fetch_settlement(st: DERRuntimeState) -> Dict[str, Any]:
                         assert st.session is not None
-                        rec = settle_by_sfdi.get(st.config.sfdi)
+                        rec = settle_by_sfdi.get(st.config.sfdi_numeric)
                         sfdi_num = st.config.sfdi_numeric
                         actbp_href = (
                             rec["active_billing_href"]
@@ -3143,6 +3166,8 @@ class LiveCoSimulator:
                 "scenario": self.scenario,
                 "feeder": self.topology.feeder,
                 "scheduled_events": sched_count,
+                "accepted_events": accepted + accepted_dr,
+                "operator_warnings": warnings,
                 "dr_events": dr_scheduled_count,
                 "bus_min_pu": round(snap.min_pu, 5),
                 "bus_avg_pu": round(snap.avg_pu, 5),
@@ -3249,6 +3274,8 @@ class LiveCoSimulator:
             "traffic_stats_path": traffic_path,
             "bus_voltages_pu": final_bus_voltages,
             "step_bus_voltages_pu": step_bus_voltages,
+            "net_delivered_kwh": round(sum(cum_ver_kwh.values()), 6),
+            "gross_delivered_kwh": round(sum(cum_abs_ver_kwh.values()), 6),
             "der_records": der_records,
             "der_state_trace": der_state_trace,
             "disaggregation": {
@@ -3567,6 +3594,7 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=3600,
         help="Client-side MUP MirrorReadingSet batching interval in seconds (default: 3600 = hourly; supports 300, 900, 3600, 86400).",
     )
+    parser.add_argument("--interval-rates", type=json.loads, default=[], help="JSON array of settlement interval rate overrides")
     return parser.parse_args(argv)
 
 
@@ -3596,6 +3624,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         circuit=circuit,
         server_url=args.server,
         operator_url=args.operator_url,
+        interval_rates=args.interval_rates,
         ca_path=args.ca,
         scenario=args.scenario,
         step_seconds=args.step_seconds,

@@ -2,6 +2,7 @@ package egotclient
 
 import (
 	"context"
+	"math"
 	"sync"
 	"time"
 
@@ -12,6 +13,8 @@ import (
 // IEEE 2030.5-2023 (FlowReservationResponse, DERControl, EndDeviceControl, and
 // active Volt-Var DERCurve points) to be applied by a physical or simulated DER.
 type ControlCommand struct {
+	PowerEvent        *EventIdentity
+	ShedEvent         *EventIdentity
 	PowerKW           float64
 	HasPower          bool
 	ReactiveKvar      float64
@@ -114,4 +117,82 @@ func (d *MockDriver) LastCommand() ControlCommand {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.lastCmd
+}
+
+// EventIdentity identifies the accepted control on the authenticated client's resource.
+type EventIdentity struct {
+	MRID          string `json:"mrid"`
+	Subject       string `json:"subject"`
+	CurrentStatus uint8  `json:"current_status"`
+	Start         int64  `json:"start"`
+	DurationSec   uint32 `json:"duration_sec"`
+}
+
+func activeIdentity(e *sep.Event, epoch int64) *EventIdentity {
+	if e == nil || e.RespondableSubscribableIdentifiedObject == nil || e.MRID == nil ||
+		e.MRID.HexBinary128 == nil || *e.MRID.HexBinary128 == "" || e.EventStatus == nil ||
+		e.EventStatus.CurrentStatus >= 2 || e.Interval == nil || e.Interval.Start == nil {
+		return nil
+	}
+	start := int64(*e.Interval.Start)
+	if start < 0 || epoch < start || epoch-start >= int64(e.Interval.Duration) {
+		return nil
+	}
+	id := *e.MRID.HexBinary128
+	return &EventIdentity{id, id, e.EventStatus.CurrentStatus, start, e.Interval.Duration}
+}
+
+// ExtractFleetControl matches only the current operator awards for this DER.
+// A missing award means that a prior event must not be reused.
+func ExtractFleetControl(frps *sep.FlowReservationResponseList, dercs *sep.DERControlList,
+	edcs *sep.EndDeviceControlList, curves *sep.DERCurveList, epoch int64, subject, drID string) ControlCommand {
+	cmd := ExtractControlCommand(nil, nil, nil, curves)
+	setPower := func(id *EventIdentity, power *sep.ActivePower) {
+		if power == nil || id == nil || id.Subject != subject {
+			return
+		}
+		cmd.HasPower = true
+		cmd.PowerEvent = id
+		cmd.PowerKW = float64(power.Value) * math.Pow10(int(power.Multiplier)) / 1000
+	}
+	if frps != nil && subject != "" {
+		for _, r := range frps.FlowReservationResponse {
+			if r == nil || r.Subject == nil || r.Subject.HexBinary128 == nil {
+				continue
+			}
+			if id := activeIdentity(r.Event, epoch); id != nil {
+				id.Subject = *r.Subject.HexBinary128
+				setPower(id, r.PowerAvailable)
+			}
+		}
+	}
+	if dercs != nil && subject != "" {
+		for _, c := range dercs.DERControl {
+			if c != nil && c.RandomizableEvent != nil && c.DERControlBase != nil && c.DERControlBase.OpModTargetW != nil {
+				setPower(activeIdentity(c.Event, epoch), c.DERControlBase.OpModTargetW.ActivePower)
+			}
+		}
+	}
+	if edcs != nil && drID != "" {
+		for _, c := range edcs.EndDeviceControl {
+			if c == nil || c.RandomizableEvent == nil || c.TargetReduction == nil ||
+				c.TargetReduction.Type == nil || c.TargetReduction.Value == 0 {
+				continue
+			}
+			id := activeIdentity(c.Event, epoch)
+			if id == nil || id.MRID != drID {
+				continue
+			}
+			kw := float64(c.TargetReduction.Value)
+			switch *c.TargetReduction.Type {
+			case 1:
+			case 2:
+				kw /= 1000
+			default:
+				continue
+			}
+			cmd.ShedActive, cmd.ShedKW, cmd.ShedEvent = true, kw, id
+		}
+	}
+	return cmd
 }

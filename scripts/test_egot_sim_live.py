@@ -213,6 +213,7 @@ class TestLiveMTLSClosedLoop(unittest.TestCase):
         step_seconds: int = 300,
         mup_post_rate: int = 300,
         client_backend: str = "python",
+        rates=None,
     ) -> dict:
         run_dir = tempfile.mkdtemp(prefix=f"run_{scenario}_", dir=self.tmpdir)
         ssl_dir = os.path.join(run_dir, "ssl")
@@ -286,6 +287,7 @@ class TestLiveMTLSClosedLoop(unittest.TestCase):
                     str(step_seconds),
                     "--mup-post-rate",
                     str(mup_post_rate),
+                    "--interval-rates", json.dumps(rates or []),
                     "--client-backend",
                     client_backend,
                     "--steps",
@@ -339,13 +341,15 @@ class TestLiveMTLSClosedLoop(unittest.TestCase):
         self.assertEqual(s0["http_errors"], 0)
         self.assertEqual(s1["http_errors"], 0)
         # Step 0 injects (+2.0 kWh, FlowDirection=19 Reverse -> $0.300).
-        # Step 1 absorbs (-1.5 kWh, FlowDirection=1 Forward -> net +0.5 kWh -> $0.075).
+        # Step 1 absorbs (-1.5 kWh, FlowDirection=1 Forward -> gross 3.5 kWh -> $0.525).
         self.assertEqual(s0["scheduled_events"], 3)
         self.assertEqual(s1["scheduled_events"], 3)
         self.assertAlmostEqual(s0["verified_kwh"], 2.0, places=4)
         self.assertAlmostEqual(s1["verified_kwh"], -1.5, places=4)
         self.assertAlmostEqual(s0["cumulative_bill_credit_usd"], 0.300, places=3)
-        self.assertAlmostEqual(s1["cumulative_bill_credit_usd"], 0.075, places=3)
+        self.assertAlmostEqual(summary["net_delivered_kwh"], 0.5, places=5)
+        self.assertAlmostEqual(summary["gross_delivered_kwh"], 3.5, places=5)
+        self.assertAlmostEqual(s1["cumulative_bill_credit_usd"], 0.525, places=3)
         self.assertEqual(s1["cumulative_bill_credit_usd"], s1["cumulative_ppy_credit_usd"])
 
     def test_go_fleet_worker_hourly_mup_batching(self) -> None:
@@ -363,9 +367,63 @@ class TestLiveMTLSClosedLoop(unittest.TestCase):
         self.assertEqual(s1["scheduled_events"], 3)
         self.assertAlmostEqual(s0["verified_kwh"], 2.0, places=4)
         self.assertAlmostEqual(s1["verified_kwh"], -1.5, places=4)
-        # Final pre-settlement flush transmits the hourly <MirrorReadingSet>, settling net +0.5 kWh ($0.075).
-        self.assertAlmostEqual(s1["cumulative_bill_credit_usd"], 0.075, places=3)
+        # Final pre-settlement flush transmits the hourly <MirrorReadingSet>, settling both intervals ($0.525).
+        self.assertAlmostEqual(summary["net_delivered_kwh"], 0.5, places=5)
+        self.assertAlmostEqual(summary["gross_delivered_kwh"], 3.5, places=5)
+        self.assertAlmostEqual(s1["cumulative_bill_credit_usd"], 0.525, places=3)
         self.assertEqual(s1["cumulative_bill_credit_usd"], s1["cumulative_ppy_credit_usd"])
+
+    def test_two_rate_settlement_and_backend_parity(self):
+        rates = [
+            {"start": 1735128000, "duration": 300, "rate_usd_per_kwh": 0.12},
+            {"start": 1735128300, "duration": 300, "rate_usd_per_kwh": 0.30},
+        ]
+        for scenario in ("eim", "reserve", "blackstart"):
+            with self.subTest(scenario=scenario):
+                summaries = [
+                    self._run_scenario(scenario, client_backend=backend, rates=rates)
+                    for backend in ("python", "go")
+                ]
+
+                def results(run):
+                    return [(row["accepted_events"], row["verified_kwh"]) for row in run["step_records"]]
+
+                self.assertEqual(results(summaries[0]), results(summaries[1]))
+                for summary in summaries:
+                    self.assertTrue(all(n > 0 for n, _ in results(summary)))
+                    if scenario == "eim":
+                        final = summary["step_records"][-1]
+                        self.assertAlmostEqual(final["cumulative_bill_credit_usd"], 2 * 0.12 + 1.5 * 0.30)
+                        self.assertEqual(
+                            final["cumulative_bill_credit_usd"], final["cumulative_ppy_credit_usd"]
+                        )
+
+    def test_duplicate_leaf_rejected_by_both_backends(self):
+        folder = tempfile.mkdtemp(dir=self.tmpdir)
+        generate_ephemeral_pki(folder, num_clients=1)
+        cert = os.path.join(folder, "client-0001.crt")
+        spec = {"cert": cert, "key": cert[:-3] + "key", "bus": "sec.1"}
+        manifest = os.path.join(folder, "fleet.json")
+        with open(manifest, "w") as f:
+            json.dump({"ders": {"a": spec, "b": spec}}, f)
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            egot_sim.load_topology(manifest)
+        proc = subprocess.run(
+            [
+                self.client_binary,
+                "--mode=fleet-worker",
+                "--manifest",
+                manifest,
+                "--ca",
+                os.path.join(folder, "ca.crt"),
+            ],
+            input="",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("duplicate", proc.stderr)
 
     def test_volt_var_closed_loop_curve_dispatch(self) -> None:
         summary = self._run_scenario("volt-var", steps=2, step_seconds=300)

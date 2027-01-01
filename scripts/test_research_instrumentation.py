@@ -42,7 +42,7 @@ class TestPhysicsDERModels(unittest.TestCase):
                 "t_min_c": 50.0,
                 "t_max_c": 54.0,
                 "t_amb_c": 20.0,
-                "t_init_c": 50.8,
+                "t_init_c": 51.3,
                 "water_draw_kw_th": 0.65,
                 "thermostat_on": True,
             },
@@ -172,7 +172,8 @@ class TestPhysicsDERModels(unittest.TestCase):
         dt_s = 900  # 15-min stages -> total energy = (0.6 + 2.4 + 1.2) * 0.25 = 1.05 kWh = 1050 Wh
         f0 = app.compute_flexibility(0, 1735128000, dt_s, "day-ahead")
         self.assertAlmostEqual(f0.bid_kw, -0.6, places=3)
-        self.assertEqual(f0.energy_wh, -1050)
+        self.assertEqual(f0.energy_wh, -150)
+        self.assertEqual(f0.duration_s, dt_s)
 
         # Active DR shed pauses cycle without advancing index
         s_pause = app.step(dt_s, 1735128000, "day-ahead", scheduled_kw=-0.6, dr_shed_active=True)
