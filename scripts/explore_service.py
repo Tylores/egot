@@ -2,7 +2,7 @@
 """Headless OpenDSS + dhw-event-gen Grid Service Algorithm Explorer CLI.
 
 Bypasses IEEE 2030.5 HTTP/mTLS and SQLite so individual grid service algorithms
-and socially concave multi-service deconfliction can be evaluated, tuned via
+and the uncalibrated deconfliction prototype can be evaluated, tuned via
 schema-driven parameters, and inspected directly on the full SMART-DS / OpenDSS
 feeder.
 
@@ -55,15 +55,18 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default="{}",
         help="JSON object of parameter overrides matching the algorithm's PARAM_SCHEMA.",
     )
-    parser.add_argument(
+    backend = parser.add_mutually_exclusive_group()
+    backend.add_argument("--synthetic", action="store_true", help="Use the synthetic residential feeder.")
+    parser.add_argument("--start-epoch", type=int, default=1750032000, help="Simulation start as Unix seconds.")
+    backend.add_argument(
         "--feeder",
         default="",
-        help="Optional path to OpenDSS Master .dss circuit file (uses graceful synthetic fallback if omitted).",
+        help="Path to the OpenDSS master .dss file.",
     )
     parser.add_argument(
         "--fleet-config",
         default="",
-        help="Optional path to DER topology / fleet distributor JSON.",
+        help="Optional generated fleet topology JSON. Supply an empty ders mapping for zero adoption.",
     )
     parser.add_argument(
         "--steps",
@@ -82,11 +85,13 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 def _load_fleet_config(path: str) -> Optional[Dict[str, Any]]:
     cleaned = (path or "").strip()
-    if not cleaned or not os.path.isfile(cleaned):
+    if not cleaned:
         return None
     with open(cleaned, "r", encoding="utf-8") as f:
         data = json.load(f)
-    return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        raise ValueError("Fleet configuration must be an object")
+    return data
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -111,17 +116,21 @@ def main(argv: Optional[List[str]] = None) -> int:
         sys.stderr.write(f"{exc}\n")
         return 2
 
-    feeder_path = args.feeder.strip() or None
-    fleet_cfg = _load_fleet_config(args.fleet_config)
-
-    ctx = build_feeder_context(
-        feeder_path=feeder_path,
-        fleet_config=fleet_cfg,
-        steps=max(4, int(args.steps)),
-        step_seconds=max(60, int(args.step_seconds)),
-    )
-    result = algo.run(ctx, raw_params)
-    sys.stdout.write(json.dumps(result, allow_nan=False) + "\n")
+    try:
+        if not args.synthetic and not args.feeder.strip():
+            raise ValueError("Choose --feeder PATH or --synthetic")
+        ctx = build_feeder_context(
+            feeder_path=args.feeder.strip() or None,
+            fleet_config=_load_fleet_config(args.fleet_config),
+            steps=args.steps,
+            step_seconds=args.step_seconds,
+            start_epoch=args.start_epoch,
+        )
+        result = algo.run(ctx, raw_params)
+        sys.stdout.write(json.dumps(result, allow_nan=False) + "\n")
+    except (ValueError, OSError, TypeError, KeyError, RuntimeError) as exc:
+        sys.stderr.write(f"Service evaluation failed: {exc}\n")
+        return 2
     return 0
 
 

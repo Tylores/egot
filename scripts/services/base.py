@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import math
+import json
+import tempfile
 import os
 import statistics
 import sys
@@ -22,8 +24,7 @@ from egot_sim import (  # noqa: E402
     TopologyConfig,
     _compile_circuit,
     _load_services,
-    _PHYSICS_PARAM_KEYS,
-    _DEFAULT_RATED_KW_BY_TYPE,
+    load_topology,
 )
 from der_models import (  # noqa: E402
     BatteryStorageModel,
@@ -43,8 +44,7 @@ from dhw_coupling import (  # noqa: E402
     attach_house_dhw_to_model,
     build_house_dhw_bundle,
     compute_house_uncoordinated_kw,
-    effective_appliance_role,
-    effective_house_id_for_der,
+
 )
 
 
@@ -169,7 +169,7 @@ class _HeadlessDSSBackend:
                 frac = (idx + 1) / max(1, len(self._buses))
                 self._bus_impedances[b] = 0.00045 + 0.0018 * frac
             # Smooth residential feeder diurnal load curve (kW) scaled by home count
-            n_homes = max(4, len(houses) or len(all_buses))
+            n_homes = max(4, len(houses))
             for t in range(self.steps):
                 hour = self.local_hour(t)
                 # Morning bump (~8h) + evening peak (~18.5h)
@@ -187,6 +187,7 @@ class _HeadlessDSSBackend:
             self._path, self._topology, self.step_seconds, self._epoch, compiled=compiled,
         )
         self._dss = self._electrical._dss
+        self._pickup_active = False
         for name in self._prepared:
             self._electrical.prepare_disaggregated_load(name)
 
@@ -219,8 +220,24 @@ class _HeadlessDSSBackend:
         der_q_kvar: Dict[str, float],
         assets_by_id: Dict[str, DERAsset],
         load_kw_updates: Optional[Dict[str, float]] = None,
+        *,
+        pickup_multiplier: float = 1.0,
     ) -> StepSnapshot:
+        if not all(math.isfinite(v) for v in (*der_p_kw.values(), *der_q_kvar.values(), pickup_multiplier)):
+            raise ValueError("Non-finite feeder input")
         if self.is_opendss:
+            if pickup_multiplier != 1 or self._pickup_active:
+                # Explicit replay also covers fixed and UseActual loads, which can ignore LoadMult.
+                for name, profile in self._electrical._load_profiles.items():
+                    if not self._pickup_active and name not in self._prepared:
+                        self._electrical.prepare_disaggregated_load(name)
+                    p, q = profile.power_at(step_idx, self.step_seconds,
+                                            offset_s=self._electrical._profile_offset(step_idx))
+                    residual = (load_kw_updates or {}).get(name, p)
+                    self._electrical.set_load_kw(name, residual * pickup_multiplier,
+                                                 q * pickup_multiplier, step_idx=step_idx)
+                self._pickup_active = True
+                load_kw_updates = {}
             for name, kw in (load_kw_updates or {}).items():
                 self._electrical.set_load_kw(name, kw, step_idx=step_idx)
             for der_id, p_kw in der_p_kw.items():
@@ -235,10 +252,10 @@ class _HeadlessDSSBackend:
                 measured=snap.measured,
             )
 
-        # Graceful LinDistFlow synthetic feeder fallback when no OpenDSS DSS is available
+        # Synthetic LinDistFlow feeder with a fixed background-demand profile.
         base_kw = self._synthetic_base_kw[step_idx % len(self._synthetic_base_kw)]
         net_der_inject_kw = sum(der_p_kw.values())
-        substation_kw = max(0.0, base_kw - net_der_inject_kw)
+        substation_kw = base_kw * pickup_multiplier - net_der_inject_kw
 
         bus_p: Dict[str, float] = {b: 0.0 for b in self._buses}
         bus_q: Dict[str, float] = {b: 0.0 for b in self._buses}
@@ -261,6 +278,7 @@ class _HeadlessDSSBackend:
             r_eff = self._bus_impedances.get(b, 0.0012)
             x_eff = r_eff * 2.1
             v = 1.005 + depth * (solar_rise + peak_sag) + r_eff * bus_p.get(b, 0.0) + x_eff * bus_q.get(b, 0.0)
+            v -= r_eff * base_kw * (pickup_multiplier - 1) / n_b
             bus_pu[b] = round(max(0.86, min(1.12, v)), 5)
 
         vals = list(bus_pu.values()) or [1.0]
@@ -345,7 +363,8 @@ class FeederContext:
             params["step_seconds"] = self.step_seconds
             params["timezone"] = self.backend.zone.key
             eff_type = "appliance" if app_role in ("cw", "dw", "dryer") else der_type
-            model = create_der_model(eff_type, params)
+            params.setdefault("rated_kvar", spec["rated_kvar"])
+            model = create_der_model(eff_type, params) if spec["rated_kw"] > 0 else None
             house_id = str(spec["house_id"])
             bundle = self.house_bundles.get(house_id)
             if bundle is not None and model is not None:
@@ -358,6 +377,9 @@ class FeederContext:
                     step_seconds=self.step_seconds,
                     disaggregated=house_id in confirmed, events=events[house_id],
                 )
+            if not self.backend.is_opendss and isinstance(model, (ETPThermalModel, CycleApplianceModel)):
+                # The synthetic base profile contains only background demand.
+                model.disaggregated = True
             assets.append(
                 DERAsset(
                     der_id=str(spec["der_id"]),
@@ -387,10 +409,12 @@ class FeederContext:
     def compute_flex_bounds(self, asset: DERAsset, step_idx: int, epoch_s: int) -> Tuple[float, float]:
         """Return feasible (flex_min_kw, flex_max_kw) in OpenDSS sign (+inject, -load)."""
         m = asset.model
+        if m is None:
+            return 0.0, 0.0
         if isinstance(m, EVModel):
             return m.bounds(epoch_s, self.step_seconds)
         if isinstance(m, BatteryStorageModel):
-            return (-round(m.max_charge_kw(self.step_seconds), 3), round(m.max_discharge_kw(self.step_seconds), 3))
+            return (-min(m.s_rated_kva, m.max_charge_kw(self.step_seconds)), min(m.s_rated_kva, m.max_discharge_kw(self.step_seconds)))
         if isinstance(m, SolarPVModel):
             p_avail, _ = m.available_power_kw(epoch_s)
             return (0.0, round(p_avail, 3))
@@ -467,7 +491,7 @@ class FeederContext:
                     if row_status == "ok":
                         row_status = "warn"
                     priority += 100.0
-                s_lim = max(a.rated_kw, math.hypot(a.rated_kw, a.rated_kvar))
+                s_lim = m.s_rated_kva
                 if s_lim > 0 and math.hypot(p_kw, q_kvar) >= 0.98 * s_lim and abs(q_kvar) > 0.05:
                     c_sev = max(c_sev, 2)
                     if row_status != "violation":
@@ -529,10 +553,17 @@ class FeederContext:
         solve_sec: float,
         deconfliction_breakdown: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        clamped_obj = [round(max(0.0, min(100.0, float(x))), 2) for x in obj_pct]
-        mean_obj = round(sum(clamped_obj) / max(1, len(clamped_obj)), 2)
-        worst_obj = round(min(clamped_obj) if clamped_obj else 0.0, 2)
-        worst_step = clamped_obj.index(min(clamped_obj)) if clamped_obj else 0
+        def clean(values, digits=3):
+            return [round(x, digits) if math.isfinite(x) else None for x in values]
+
+        valid = [all(map(math.isfinite, row)) for row in
+                 zip(self.base_kw, algo_kw, target_kw, v_min_pu, v_med_pu, v_max_pu)]
+        scored = {i: clip_score(score) for i, score in enumerate(obj_pct)
+                  if valid[i] and score is not None and math.isfinite(score)}
+        clamped_obj = [round(scored[i], 2) if i in scored else None for i in range(self.steps)]
+        mean_obj = round(statistics.fmean(scored.values()), 2) if scored else None
+        worst_step = min(scored, key=scored.get) if scored else None
+        worst_obj = clamped_obj[worst_step] if scored else None
 
         res: Dict[str, Any] = {
             "algorithm": {
@@ -555,6 +586,10 @@ class FeederContext:
                 "step_seconds": self.step_seconds,
                 "solve_sec": round(solve_sec, 4),
                 "mean_attainment_pct": mean_obj,
+                "scored_intervals": len(scored),
+                "invalid_intervals": [i for i, ok in enumerate(valid) if not ok],
+                "counterfactual": "no_service",
+                "synthetic_feeder": not self.backend.is_opendss,
                 "worst_attainment_pct": worst_obj,
                 "worst_step": worst_step,
                 "voltage_violation_steps": sum(1 for s in v_sev if s == 2),
@@ -564,12 +599,12 @@ class FeederContext:
             },
             "series": {
                 "timestamps": list(self.timestamps),
-                "base_kw": [round(float(x), 3) for x in self.base_kw],
-                "algo_kw": [round(float(x), 3) for x in algo_kw],
-                "target_kw": [round(float(x), 3) for x in target_kw],
-                "v_min_pu": [round(float(x), 5) for x in v_min_pu],
-                "v_med_pu": [round(float(x), 5) for x in v_med_pu],
-                "v_max_pu": [round(float(x), 5) for x in v_max_pu],
+                "base_kw": clean(self.base_kw),
+                "algo_kw": clean(algo_kw),
+                "target_kw": clean(target_kw),
+                "v_min_pu": clean(v_min_pu, 5),
+                "v_med_pu": clean(v_med_pu, 5),
+                "v_max_pu": clean(v_max_pu, 5),
                 "obj_pct": clamped_obj,
             },
             "violations": {
@@ -601,15 +636,19 @@ class GridServiceAlgorithm:
 
     def resolve_params(self, raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         resolved = self.default_params()
-        if not isinstance(raw, dict):
+        if raw is None:
             return resolved
+        if not isinstance(raw, dict):
+            raise ValueError("Expected a service parameter object")
+        unknown = set(raw) - resolved.keys()
+        if unknown:
+            raise ValueError(f"Unknown service parameters: {sorted(unknown)}")
         for p in self.PARAM_SCHEMA:
             if p.key not in raw or raw[p.key] is None:
                 continue
-            try:
-                val = float(raw[p.key])
-            except (TypeError, ValueError):
-                continue
+            val = float(raw[p.key])
+            if isinstance(raw[p.key], bool) or not math.isfinite(val):
+                raise ValueError(f"Invalid {p.key}")
             val = max(float(p.min), min(float(p.max), val))
             resolved[p.key] = int(round(val)) if p.type == "int" else round(val, 6)
         return resolved
@@ -627,6 +666,56 @@ class GridServiceAlgorithm:
         raise NotImplementedError
 
 
+def clip_score(value):
+    if not math.isfinite(value):
+        raise ValueError("Non-finite attainment")
+    return max(0.0, min(100.0, value))
+
+
+def natural_step(model, seconds, epoch):
+    """The live model's zero-command PV mode suppresses available sunlight."""
+    if isinstance(model, SolarPVModel):
+        available, _ = model.available_power_kw(epoch)
+        return model.step(seconds, epoch, "volt-var", min(available, model.s_rated_kva), False)
+    return model.step(seconds, epoch, "baseline", 0.0, False)
+
+
+def explorer_topology(raw):
+    """Use the live simulator's topology reader without requiring client certificates."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("ders", {}), dict):
+        raise ValueError("Expected a topology object with a DER mapping")
+    if "ders" not in raw and raw and "houses" not in raw:
+        raise ValueError("Supply a generated topology with a ders mapping")
+    aliases = {"wh": "water_heater", "bess": "battery", "appliances": "appliance"}
+    devices = {}
+    if not isinstance(raw.get("houses", {}), dict):
+        raise ValueError("Expected a houses mapping")
+    houses = {}
+    for key, house in raw.get("houses", {}).items():
+        if not isinstance(house, dict):
+            raise ValueError(f"Invalid house {key}")
+        houses[key] = dict(house)
+    for key, device in raw.get("ders", {}).items():
+        if not isinstance(device, dict) or not isinstance(device.get("model_params", {}), dict):
+            raise ValueError(f"Invalid DER configuration for {key}")
+        dtype = str(device.get("der_type") or device.get("appliance_role") or "battery").lower()
+        params = device.get("model_params", {})
+        entry = dict(device, der_type=aliases.get(dtype, dtype))
+        if "rated_kvar" in params:
+            entry.setdefault("rated_kvar", params["rated_kvar"])
+        devices[key] = entry
+        hid = device.get("house_id") or device.get("bus")
+        if hid:
+            house = houses.setdefault(hid, {"bus": device["bus"]})
+            house.setdefault("dhw_profile", {"enabled": True})
+    # load_topology is path-based. Store just the input document in a private,
+    # short-lived file, including for programmatically constructed test fleets.
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json") as file:
+        json.dump(dict(raw, houses=houses, ders=devices), file, allow_nan=False)
+        file.flush()
+        return load_topology(file.name, require_certs=False)
+
+
 def build_feeder_context(
     feeder_path: Optional[str] = None,
     fleet_config: Optional[Dict[str, Any]] = None,
@@ -634,9 +723,16 @@ def build_feeder_context(
     step_seconds: int = 300,
     start_epoch: int = 1750032000,  # 2025-06-16T00:00:00Z
 ) -> FeederContext:
-    """Construct a headless OpenDSS + 100% dhw-event-gen FeederContext with baseline pre-solve."""
-    n_steps = max(4, int(steps))
-    dt_s = max(60, int(step_seconds))
+    """Build a common physical baseline. None selects the in-process synthetic feeder."""
+    if feeder_path is not None:
+        feeder_path = os.fspath(feeder_path)
+    if feeder_path is not None and not os.path.isfile(feeder_path):
+        raise FileNotFoundError(f"Invalid feeder path: {feeder_path}")
+    if fleet_config is not None and not isinstance(fleet_config, dict):
+        raise ValueError("Expected a fleet configuration object")
+    n_steps, dt_s = int(steps), int(step_seconds)
+    if n_steps <= 0 or dt_s <= 0:
+        raise ValueError("Steps and step duration must be positive")
 
     zone = ZoneInfo((fleet_config or {}).get("timezone", "UTC"))
     timestamps = [datetime.fromtimestamp(start_epoch + i * dt_s, zone).strftime("%H:%M") for i in range(n_steps)]
@@ -644,69 +740,24 @@ def build_feeder_context(
     houses: Dict[str, HouseConfig] = {}
     asset_specs: List[Dict[str, Any]] = []
 
-    raw_houses = (fleet_config or {}).get("houses") if isinstance(fleet_config, dict) else None
-    raw_ders = (fleet_config or {}).get("ders") if isinstance(fleet_config, dict) else None
-    default_kv = float((fleet_config or {}).get("default_kv", 0.0 if feeder_path else 0.24))
     compiled = None
-
-    if isinstance(raw_houses, dict):
-        for hid, hdata in sorted(raw_houses.items()):
-            if not isinstance(hdata, dict):
-                continue
-            bus = str(hdata.get("bus") or hid).strip()
-            load_name = str(hdata.get("load_name") or bus).strip()
-            dhw_cfg = DHWProfileConfig.from_dict(hdata.get("dhw_profile"), enabled_default=True)
-            dhw_cfg.enabled = True  # Enforce 100% dhw-event-gen across all residential homes
-            houses[hid] = HouseConfig(house_id=hid, bus=bus, load_name=load_name, dhw_profile=dhw_cfg)
-
-    if isinstance(raw_ders, dict) and raw_ders:
-        for der_id, ddata in sorted(raw_ders.items()):
-            if not isinstance(ddata, dict):
-                continue
-            bus = str(ddata.get("bus") or "").strip()
-            if not bus:
-                raise ValueError(f"Missing bus for DER {der_id}")
-            hid = effective_house_id_for_der(bus, str(ddata.get("house_id") or ""))
-            dtype = str(ddata.get("der_type") or "battery").strip().lower()
-            original_type = dtype
-            if dtype == "bess":
-                dtype = "battery"
-            elif dtype == "wh":
-                dtype = "water_heater"
-            elif dtype in ("appliances", "cw", "dw", "dryer"):
-                dtype = "appliance"
-            role = effective_appliance_role(original_type if original_type in ("cw", "dw", "dryer") else dtype, str(ddata.get("appliance_role") or ""))
-            default_kw = _DEFAULT_RATED_KW_BY_TYPE.get(role or dtype, 5.0)
-            rated_kw = float(ddata.get("rated_kw", (ddata.get("model_params") or {}).get("rated_kw", default_kw)))
-            rated_kvar = float(ddata.get("rated_kvar") or round(rated_kw * 0.44, 3))
-            mparams = dict(ddata.get("model_params") or {})
-            mparams.update({k: ddata[k] for k in _PHYSICS_PARAM_KEYS if ddata.get(k) is not None})
-            mparams.setdefault("rated_kw", rated_kw)
-            if dtype == "pv":
-                mparams.setdefault("s_rated_kva", max(rated_kw * 1.1, math.hypot(rated_kw, rated_kvar)))
-            asset_specs.append(
-                {
-                    "der_id": str(der_id),
-                    "bus": bus,
-                    "house_id": hid,
-                    "der_type": dtype,
-                    "appliance_role": role,
-                    "kv": float(ddata.get("kv", default_kv)),
-                    "conn": str(ddata.get("conn") or ddata.get("connection") or ""),
-                    "phases": int(ddata.get("phases") or 1),
-                    "rated_kw": rated_kw,
-                    "rated_kvar": rated_kvar,
-                    "model_params": mparams,
-                }
-            )
-            if hid not in houses:
-                seed_val = 42 + (abs(hash(hid)) % 10000)
-                houses[hid] = HouseConfig(
-                    house_id=hid,
-                    bus=bus,
-                    load_name=bus,
-                    dhw_profile=DHWProfileConfig(enabled=True, seed=seed_val),
-                )
+    default_kv = 0.0 if feeder_path else 0.24
+    if fleet_config is not None:
+        topology = explorer_topology(fleet_config)
+        houses = topology.houses
+        for key, device in sorted(topology.ders.items()):
+            params = device.model_params
+            if device.volt_var_curve:
+                params["volt_var_curve"] = device.volt_var_curve
+            for rating in ("rated_kw", "rated_kvar", "s_rated_kva", "capacity_kwh"):
+                if rating in params and (not math.isfinite(float(params[rating])) or float(params[rating]) < 0):
+                    raise ValueError(f"Invalid {rating} for {key}")
+            asset_specs.append(dict(
+                der_id=key, bus=device.bus, house_id=device.effective_house_id,
+                der_type=device.der_type, appliance_role=device.appliance_role,
+                kv=device.kv, conn=device.conn, phases=device.phases,
+                rated_kw=device.rated_kw, rated_kvar=device.rated_kvar, model_params=params,
+            ))
     else:
         # Synthesize a balanced multi-home residential fleet when no fleet config is passed
         synth_kv = 0.0 if feeder_path else default_kv
@@ -812,7 +863,7 @@ def build_feeder_context(
                     }
                 )
 
-    # Instantiate headless OpenDSS backend (or synthetic fallback if no DSS file)
+    # Resolve electrical terminals before constructing the baseline.
     dummy_assets = [
         DERAsset(
             der_id=s["der_id"],
@@ -835,16 +886,20 @@ def build_feeder_context(
         spec["bus"] = da.bus
         spec["kv"] = da.kv
 
-    # Generate 100% dhw-event-gen bundles & Option B uncoordinated load per house
+    # Generate Option B shadow trajectories for houses that enable DHW.
     house_bundles: Dict[str, HouseDHWBundle] = {}
     house_uncoord_kw: Dict[str, List[float]] = {}
     disaggregated_houses: List[HouseConfig] = []
 
     specs_by_house = {}
     for spec in asset_specs:
+        if not spec["rated_kw"]:
+            continue
         specs_by_house.setdefault(spec["house_id"], []).append(
             (spec["der_type"], spec["appliance_role"], spec["model_params"]))
     for hid, hcfg in sorted(houses.items()):
+        if not hcfg.dhw_profile.enabled:
+            continue
         bundle = build_house_dhw_bundle(
             house_id=hid,
             dhw_cfg=hcfg.dhw_profile,
@@ -890,7 +945,7 @@ def build_feeder_context(
         for a in base_assets:
             if a.model is not None:
                 a.model.compute_flexibility(step_idx, epoch_s, dt_s, "baseline")
-                out = a.model.step(dt_s, epoch_s, "baseline", scheduled_kw=0.0, dr_shed_active=False)
+                out = natural_step(a.model, dt_s, epoch_s)
                 der_p[a.der_id] = float(out.actual_kw)
                 der_q[a.der_id] = float(out.actual_kvar)
             else:
