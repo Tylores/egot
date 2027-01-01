@@ -38,6 +38,8 @@
 
 ## Scoped guidance
 
+- For an audit ID or a change to previously reviewed behavior, use the
+  [audit regression checklist](docs/audit-regressions.md) to locate relevant tests.
 - For SEP models, handlers and operator payloads, follow
   [sep2-xsd-conformance](.agents/skills/sep2-xsd-conformance/SKILL.md)
   and run `make validate-xsd`.
