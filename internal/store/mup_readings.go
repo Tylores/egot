@@ -415,7 +415,11 @@ func ExtractMUPReadingRows(ownerID, mupID string, incoming []*sep.MirrorMeterRea
 		var mult int8
 		hasRT := false
 		var metadata string
+		var interval uint32
 		if mmr.ReadingType != nil {
+			if mmr.ReadingType.IntervalLength != nil {
+				interval = *mmr.ReadingType.IntervalLength
+			}
 			data, _ := json.Marshal(mmr.ReadingType)
 			metadata = string(data)
 			hasRT = true
@@ -444,6 +448,9 @@ func ExtractMUPReadingRows(ownerID, mupID string, incoming []*sep.MirrorMeterRea
 					startTime = int64(*mmr.Reading.TimePeriod.Start)
 				}
 				duration = mmr.Reading.TimePeriod.Duration
+			}
+			if duration == 0 {
+				duration = interval
 			}
 			out = append(out, MUPReadingRow{
 				OwnerID:         ownerID,
@@ -489,12 +496,19 @@ func ExtractMUPReadingRows(ownerID, mupID string, incoming []*sep.MirrorMeterRea
 			}
 			rsMRID := sep.NormalizeMRID(rawRSMRID)
 
+			// The set duration covers all samples. Infer each omitted period
+			// from the channel cadence or an evenly divided set interval.
+			step := interval
+			if step == 0 && len(rs.Reading) > 0 {
+				step = rsDur / uint32(len(rs.Reading))
+			}
+			cursor := rsStart
 			for _, r := range rs.Reading {
 				if r == nil || r.ReadingBase == nil {
 					continue
 				}
-				startTime := rsStart
-				duration := rsDur
+				startTime := cursor
+				duration := step
 				if r.TimePeriod != nil {
 					if r.TimePeriod.Start != nil {
 						startTime = int64(*r.TimePeriod.Start)
@@ -503,6 +517,7 @@ func ExtractMUPReadingRows(ownerID, mupID string, incoming []*sep.MirrorMeterRea
 						duration = r.TimePeriod.Duration
 					}
 				}
+				cursor = startTime + int64(duration)
 				out = append(out, MUPReadingRow{
 					OwnerID:         ownerID,
 					MUPID:           mupID,

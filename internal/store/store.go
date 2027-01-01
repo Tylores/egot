@@ -166,6 +166,7 @@ func initSchema(db *sql.DB) error {
 	}
 	if legacy {
 		if _, err := tx.Exec(`ALTER TABLE mup_readings RENAME TO mup_readings_legacy;
+			DROP INDEX IF EXISTS idx_mup_energy;
 			DROP INDEX IF EXISTS idx_mup_readings_owner;
 			DROP INDEX IF EXISTS idx_mup_readings_unique;`); err != nil {
 			return err
@@ -198,6 +199,8 @@ func initSchema(db *sql.DB) error {
 	DROP INDEX IF EXISTS idx_mup_readings_mup_start;
 	CREATE UNIQUE INDEX IF NOT EXISTS idx_mup_readings_unique ON mup_readings
 		(owner_id, mup_id, mmr_mrid, start_time, duration, uom, flow_direction);
+	CREATE INDEX IF NOT EXISTS idx_mup_energy ON mup_readings
+		(owner_id, mup_id, start_time, duration, uom, flow_direction, multiplier, value) WHERE uom IN (0,38,72);
 	CREATE INDEX IF NOT EXISTS idx_mup_readings_owner ON mup_readings(owner_id, mup_id, start_time);`
 
 	if _, err := tx.Exec(schema); err != nil {
@@ -304,7 +307,40 @@ type sepRecord struct {
 
 func init() { gob.Register(sepRecord{}) }
 
+// Dispatch and settlement touch these resources in large batches. Storing a
+// type name and JSON directly avoids writing and decoding a complete gob
+// type dictionary per device. A zero length is not a valid gob message.
+// Keep the legacy decoder for existing databases and other resource types.
+const compactSEP = "\x00SEP1:"
+
+var operationalTypes = func() map[string]reflect.Type {
+	types := make(map[string]reflect.Type)
+	for _, v := range []any{
+		sep.FlowReservationRequest{}, sep.FlowReservationResponse{}, sep.DERControl{},
+		sep.LoadShedAvailability{}, sep.EndDeviceControl{}, sep.MirrorUsagePoint{},
+		sep.CustomerAccount{}, sep.CustomerAgreement{}, sep.BillingPeriod{},
+		sep.HistoricalReading{}, sep.Prepayment{}, sep.AccountBalance{}, sep.CreditRegister{},
+	} {
+		t := reflect.TypeOf(v)
+		types[t.Name()] = t
+	}
+	return types
+}()
+
 func decodeValue(data []byte, dest *any) error {
+	if bytes.HasPrefix(data, []byte(compactSEP)) {
+		name, payload, ok := bytes.Cut(data[len(compactSEP):], []byte{':'})
+		t := operationalTypes[string(name)]
+		if !ok || t == nil {
+			return fmt.Errorf("store: invalid SEP type")
+		}
+		v := reflect.New(t).Interface()
+		if err := json.Unmarshal(payload, v); err != nil {
+			return err
+		}
+		*dest = v
+		return nil
+	}
 	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(dest); err != nil {
 		return err
 	}
@@ -353,47 +389,104 @@ func (s *Store) SetWithOwner(key string, val any, ownerID string) error {
 		return fmt.Errorf("store: database not loaded")
 	}
 
+	data, err := encodeValue(val)
+	if err != nil {
+		return err
+	}
+	_, err = s.writeDB.Exec(writeKV, key, data, ownerID)
+	return err
+}
+
+const writeKV = "INSERT OR REPLACE INTO kv (key, val, owner_id) VALUES (?, ?, ?)"
+
+func encodeValue(val any) ([]byte, error) {
 	if t := reflect.TypeOf(val); t != nil && t.Kind() == reflect.Pointer && t.Elem().PkgPath() == reflect.TypeFor[sep.Resource]().PkgPath() {
 		data, err := json.Marshal(val)
 		if err != nil {
-			return fmt.Errorf("store: encode SEP: %w", err)
+			return nil, fmt.Errorf("store: encode SEP: %w", err)
+		}
+		if name := t.Elem().Name(); operationalTypes[name] == t.Elem() {
+			return append([]byte(compactSEP+name+":"), data...), nil
 		}
 		val = sepRecord{Prototype: reflect.New(t.Elem()).Interface(), Data: data}
 	}
 	var buf bytes.Buffer
 	if err := gob.NewEncoder(&buf).Encode(&val); err != nil {
-		return fmt.Errorf("store: gob encode: %w", err)
+		return nil, fmt.Errorf("store: gob encode: %w", err)
 	}
 
-	_, err := s.writeDB.Exec("INSERT OR REPLACE INTO kv (key, val, owner_id) VALUES (?, ?, ?)", key, buf.Bytes(), ownerID)
-	if err != nil {
-		return fmt.Errorf("store: database execute: %w", err)
+	return buf.Bytes(), nil
+}
+
+// WriteBatch publishes a complete set of related resources in a single commit.
+func (s *Store) WriteBatch(ctx context.Context, entries []Entry) error {
+	if s.writeDB == nil {
+		return fmt.Errorf("store: database not loaded")
 	}
-	return nil
+	tx, err := s.writeDB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, writeKV)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for _, e := range entries {
+		data, err := encodeValue(e.Value)
+		if err != nil {
+			return err
+		}
+		if _, err = stmt.ExecContext(ctx, e.Key, data, e.OwnerID); err != nil {
+			return fmt.Errorf("store: write %s: %w", e.Key, err)
+		}
+	}
+	return tx.Commit()
+}
+
+// GetByPrefixWithError reads a single resource family in key order.
+func (s *Store) GetByPrefixWithError(prefix string) ([]Entry, error) {
+	return s.prefixEntries(prefix, nil)
 }
 
 func (s *Store) entries(query string, args ...any) ([]Entry, error) {
-	if s.readDB == nil {
-		return nil, fmt.Errorf("store: database not loaded")
-	}
-	rows, err := s.readDB.Query(query, args...)
+	var result []Entry
+	err := s.visitEntries(context.Background(), func(e Entry) { result = append(result, e) }, query, args...)
 	if err != nil {
 		return nil, err
 	}
+	return result, nil
+}
+
+// VisitPrefix streams a resource family in key order. The callback holds
+// a reader connection and must not re-enter the store.
+func (s *Store) VisitPrefix(ctx context.Context, prefix string, visit func(Entry)) error {
+	query, args := prefixQuery(prefix, nil)
+	return s.visitEntries(ctx, visit, query, args...)
+}
+
+func (s *Store) visitEntries(ctx context.Context, visit func(Entry), query string, args ...any) error {
+	if s.readDB == nil {
+		return fmt.Errorf("store: database not loaded")
+	}
+	rows, err := s.readDB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
 	defer rows.Close()
-	var entries []Entry
 	for rows.Next() {
 		var entry Entry
 		var data []byte
 		if err := rows.Scan(&entry.Key, &entry.OwnerID, &data); err != nil {
-			return nil, err
+			return err
 		}
 		if err := decodeValue(data, &entry.Value); err != nil {
-			return nil, fmt.Errorf("store: decode %q: %w", entry.Key, err)
+			return fmt.Errorf("store: decode %q: %w", entry.Key, err)
 		}
-		entries = append(entries, entry)
+		visit(entry)
 	}
-	return entries, rows.Err()
+	return rows.Err()
 }
 
 func logRead(entries []Entry, err error) []Entry {
@@ -433,6 +526,11 @@ func prefixEnd(prefix string) string {
 }
 
 func (s *Store) prefixEntries(prefix string, owner *string) ([]Entry, error) {
+	query, args := prefixQuery(prefix, owner)
+	return s.entries(query, args...)
+}
+
+func prefixQuery(prefix string, owner *string) (string, []any) {
 	query := "SELECT key,COALESCE(owner_id,''),val FROM kv WHERE "
 	var args []any
 	if owner != nil {
@@ -445,7 +543,7 @@ func (s *Store) prefixEntries(prefix string, owner *string) ([]Entry, error) {
 		query += " AND key < ?"
 		args = append(args, end)
 	}
-	return s.entries(query+" ORDER BY key", args...)
+	return query + " ORDER BY key", args
 }
 
 // GetByPrefix returns entries with a literal, case-sensitive key prefix.

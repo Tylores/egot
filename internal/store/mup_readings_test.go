@@ -373,3 +373,23 @@ func TestReadingTypePersistence(t *testing.T) {
 		t.Fatalf("metadata changed: %+v", got)
 	}
 }
+
+func TestExtractMUPReadingPeriods(t *testing.T) {
+	start := int64(100)
+	set := &sep.MirrorReadingSet{
+		ReadingSetBase: &sep.ReadingSetBase{TimePeriod: &sep.DateTimeInterval{Start: &start, Duration: 600}},
+		Reading:        []*sep.Reading{{ReadingBase: &sep.ReadingBase{}}, {ReadingBase: &sep.ReadingBase{}}},
+	}
+	meter := &sep.MirrorMeterReading{MirrorReadingSet: []*sep.MirrorReadingSet{set}}
+	rows := store.ExtractMUPReadingRows("1", "1", []*sep.MirrorMeterReading{meter})
+	if len(rows) != 2 || rows[0].StartTime != 100 || rows[1].StartTime != 400 || rows[0].Duration != 300 || rows[1].Duration != 300 {
+		t.Fatal(rows)
+	}
+	step := uint32(60)
+	meter.ReadingType = &sep.ReadingType{IntervalLength: &step}
+	meter.Reading = &sep.Reading{ReadingBase: &sep.ReadingBase{}}
+	rows = store.ExtractMUPReadingRows("1", "1", []*sep.MirrorMeterReading{meter})
+	if len(rows) != 3 || rows[0].Duration != 60 || rows[2].StartTime != 160 || rows[2].Duration != 60 {
+		t.Fatal(rows)
+	}
+}
