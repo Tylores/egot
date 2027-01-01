@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -202,8 +203,8 @@ func TestMUPRepeatedPOSTAndPUT(t *testing.T) {
 	send(http.MethodPost, 1, 201)
 	send(http.MethodPost, 1, 201)
 	send(http.MethodPost, 2, 201)
-	send(http.MethodPut, 3, 200)
-	send(http.MethodPut, 3, 200)
+	send(http.MethodPut, 3, 204)
+	send(http.MethodPut, 3, 204)
 	if _, err := s.DB().Exec(`CREATE TRIGGER reject_update BEFORE UPDATE ON mup_readings BEGIN SELECT RAISE(ABORT,'failed update'); END`); err != nil {
 		t.Fatal(err)
 	}
@@ -314,6 +315,10 @@ func TestMUPLegacyMigration(t *testing.T) {
 	if _, err := s.DB().Exec("DROP TABLE mup_readings;" + strings.Replace(ddl, "INTEGER PRIMARY KEY", "INTEGER PRIMARY KEY AUTOINCREMENT", 1)); err != nil {
 		t.Fatal(err)
 	}
+	// Pre-migration databases had neither reading_type nor the unique index.
+	if _, err := s.DB().Exec("ALTER TABLE mup_readings DROP COLUMN reading_type"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s.DB().Exec(`INSERT INTO mup_readings(owner_id,mup_id,mmr_mrid,start_time,duration,value)
  VALUES('o','m','r',1,300,1),('o','m','r',1,300,2),('o','m','r',2,300,3)`); err != nil {
 		t.Fatal(err)
@@ -327,5 +332,44 @@ func TestMUPLegacyMigration(t *testing.T) {
 	rows, err := s.GetMUPReadings("o", "m")
 	if err != nil || len(rows) != 2 || rows[0].Value != 2 || rows[1].Value != 3 {
 		t.Fatalf("migrated rows=%+v err=%v", rows, err)
+	}
+}
+
+func TestReadingTypePersistence(t *testing.T) {
+	s := store.New(filepath.Join(t.TempDir(), "metadata.db"))
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	rt := &sep.ReadingType{
+		Resource:              sep.NewResource("/rt/1"),
+		AccumulationBehaviour: new(sep.AccumulationBehaviourType),
+		CalorificValue:        &sep.UnitValueType{Unit: new(sep.UomType), Value: 12},
+		Commodity:             new(sep.CommodityType), ConversionFactor: &sep.UnitValueType{Unit: new(sep.UomType), Value: 5},
+		DataQualifier: new(sep.DataQualifierType), FlowDirection: new(sep.FlowDirectionType),
+		IntervalLength: new(uint32), Kind: new(sep.KindType), MaxNumberOfIntervals: new(uint8),
+		NumberOfConsumptionBlocks: new(uint8), NumberOfTouTiers: new(uint8), Phase: new(sep.PhaseCode),
+		PowerOfTenMultiplier: new(sep.PowerOfTenMultiplierType), SubIntervalLength: new(uint32),
+		SupplyLimit: new(uint64), TieredConsumptionBlocks: sep.Bool(false), Uom: new(sep.UomType),
+	}
+	reading := &sep.Reading{ReadingBase: &sep.ReadingBase{Value: 13}}
+	mmr := &sep.MirrorMeterReading{ReadingType: rt, Reading: reading}
+	rows := store.ExtractMUPReadingRows("o", "m", []*sep.MirrorMeterReading{mmr})
+	if err := s.AppendMUPReadings(context.Background(), rows); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Load(); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := s.GetMUPReadings("o", "m")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := store.ReconstructMirrorMeterReadings(saved)
+	if len(got) != 1 || !reflect.DeepEqual(got[0].ReadingType, rt) {
+		t.Fatalf("metadata changed: %+v", got)
 	}
 }

@@ -36,8 +36,8 @@ func TestDERCurveStorage(t *testing.T) {
 	lfdi := fmt.Sprintf("%X", sha256.Sum256(cert.Raw))[0:40]
 	reg.RegisterLFDI(lfdi, "123", "Test Device")
 
-	mrid := "test-curve"
-	curve := &sep.DERCurve{
+	mrid := "AA02"
+	curve := &sep.DERCurve{YRefType: new(sep.DERUnitRefType), CreationTime: new(sep.TimeType),
 		IdentifiedObject: &sep.IdentifiedObject{
 			MRID: &sep.MRIDType{HexBinary128: &mrid},
 		},
@@ -62,10 +62,10 @@ func TestDERCurveStorage(t *testing.T) {
 	}
 
 	// Verify retrieval
-	reqGet := httptest.NewRequest("GET", "/derp/1/dc/test-curve", nil)
+	reqGet := httptest.NewRequest("GET", "/derp/1/dc/AA02", nil)
 	reqGet.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}}
 	reqGet.SetPathValue("id1", "1")
-	reqGet.SetPathValue("id2", "test-curve")
+	reqGet.SetPathValue("id2", "AA02")
 
 	wGet := httptest.NewRecorder()
 	identity.Authenticate(reg, http.HandlerFunc(h.GETDERCurve)).ServeHTTP(wGet, reqGet)

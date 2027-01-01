@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/Tylores/egot/internal/egotserver/identity"
+	"github.com/Tylores/egot/internal/operator"
 	"github.com/Tylores/egot/internal/registry"
+	"github.com/Tylores/egot/internal/simclock"
 	"github.com/Tylores/egot/sep"
 )
 
@@ -51,4 +54,31 @@ func TestGETTimeCSIP(t *testing.T) {
 	if int64(resp.CurrentTime) < now-5 || int64(resp.CurrentTime) > now+5 {
 		t.Errorf("Expected CurrentTime close to %d, got %d", now, resp.CurrentTime)
 	}
+}
+
+func TestConcurrentClockSwap(t *testing.T) {
+	h := NewHandler()
+	service := operator.NewService(nil, nil)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				c := simclock.New()
+				c.SetUnix(int64(j))
+				h.SetClock(c)
+				service.SetClock(c)
+				w := httptest.NewRecorder()
+				h.GETTime(w, httptest.NewRequest("GET", "/tm", nil))
+				if w.Code != 200 {
+					t.Errorf("GET /tm returned %d", w.Code)
+				}
+				if _, sim := service.Clock().Snapshot(); !sim {
+					t.Error("expected simulated clock")
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

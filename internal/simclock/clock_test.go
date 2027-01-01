@@ -75,3 +75,26 @@ func TestClock_ConcurrentAccess(t *testing.T) {
 		t.Fatalf("expected Unix() == 1700000050 after 50x1s advances, got %d", c.Unix())
 	}
 }
+
+func TestSnapshotAndInvalidUpdates(t *testing.T) {
+	var nilClock *Clock
+	nilClock.Reset()
+	nilClock.SetUnix(42)
+	nilClock.Advance(time.Second)
+	if nilClock.AdvanceSeconds(1) || nilClock.IsSimulated() {
+		t.Fatal("nil clock changed")
+	}
+	c := New()
+	c.SetUnix(42)
+	c.SetUnix(-1)
+	c.Advance(-43 * time.Second)
+	if c.AdvanceSeconds(-43) || c.AdvanceSeconds(1<<63-1) {
+		t.Fatal("accepted timestamp outside int64 range")
+	}
+	if now, sim := c.Snapshot(); !sim || now.Unix() != 42 {
+		t.Fatalf("clock changed to %v sim=%v", now, sim)
+	}
+	if !c.AdvanceSeconds(10000000000) || c.Unix() != 10000000042 {
+		t.Fatal("large advance overflowed time.Duration")
+	}
+}

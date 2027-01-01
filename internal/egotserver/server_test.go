@@ -309,7 +309,7 @@ func TestEndToEndMTLSClosedLoopSmoke(t *testing.T) {
 	edevPayload, _ := xml.Marshal(&sep.EndDevice{
 		ExternalDevice: &sep.ExternalDevice{
 			AbstractDevice: &sep.AbstractDevice{
-				LFDI: lfdi,
+				LFDI: sep.HexBinary160(lfdi),
 				SFDI: &sfdiVal,
 			},
 		},
@@ -340,7 +340,7 @@ func TestEndToEndMTLSClosedLoopSmoke(t *testing.T) {
 	// ── Phase 2: Scheduling (POST /frq -> POST /operator/schedule -> GET /frp & /derp/1/actderc) ──
 	now := time.Now().Truncate(time.Minute)
 	startUnix := sep.TimeType(now.Unix())
-	frqMRID := "frq-smoke-001"
+	frqMRID := sep.NormalizeMRID("frq-smoke-001")
 	frqPayload, _ := xml.Marshal(&sep.FlowReservationRequest{
 		IdentifiedObject: &sep.IdentifiedObject{
 			MRID: &sep.MRIDType{HexBinary128: &frqMRID},
@@ -416,7 +416,7 @@ func TestEndToEndMTLSClosedLoopSmoke(t *testing.T) {
 
 	// ── Phase 3 & 4: Operation & Verify (POST /rsps/1/rsp + POST /mup + POST /mup/{id}/mr) ──
 	rspPayload, _ := xml.Marshal(&sep.Response{
-		EndDeviceLFDI: lfdi,
+		EndDeviceLFDI: sep.HexBinary160(lfdi),
 		Status:        3, // Completed
 		Subject:       &sep.MRIDType{HexBinary128: &frqMRID},
 	})
@@ -429,7 +429,7 @@ func TestEndToEndMTLSClosedLoopSmoke(t *testing.T) {
 		t.Fatalf("POST /rsps/1/rsp status=%d, want 201", resp.StatusCode)
 	}
 
-	mupMRID := "mup-smoke-1"
+	mupMRID := sep.NormalizeMRID("mup-smoke-1")
 	mupPayload, _ := xml.Marshal(&sep.MirrorUsagePoint{
 		UsagePointBase: &sep.UsagePointBase{
 			IdentifiedObject: &sep.IdentifiedObject{
@@ -437,7 +437,7 @@ func TestEndToEndMTLSClosedLoopSmoke(t *testing.T) {
 				Description: "Smoke Test DER Meter",
 			},
 		},
-		DeviceLFDI: lfdi,
+		DeviceLFDI: sep.HexBinary160(lfdi),
 	})
 	resp, err = client.Post(baseURL+"/mup", sep.ContentType, bytes.NewReader(mupPayload))
 	if err != nil {
@@ -800,7 +800,7 @@ func TestSEPAccessBoundaries(t *testing.T) {
 	if blocked.Code != http.StatusForbidden {
 		t.Errorf("cross-site operator request status = %d", blocked.Code)
 	}
-	check(mux, bob, local, "POST", "/edev", "", 201)
+	check(mux, bob, local, "POST", "/edev", "<EndDevice/>", 201)
 	check(mux, bob, local, "GET", "/edev/"+other, "", 200)
 	for _, path := range []string{"/edev/" + other, "/edev/" + other + "/rg", "/edev/" + other + "/der", "/edev/" + other + "/frq", "/edev/" + other + "/frp", "/bill/" + other, "/bill/" + other + "/ca/1/ver", "/ppy/" + other, "/ppy/" + other + "/ab", "/edev/0" + own} {
 		for _, method := range []string{"GET", "PUT", "HEAD", "POST", "DELETE"} {
@@ -867,5 +867,100 @@ func TestShutdownWithOpenSSE(t *testing.T) {
 		if _, err := io.Copy(io.Discard, stream); err != nil {
 			t.Errorf("SSE stream failed to close cleanly: %v", err)
 		}
+	}
+}
+
+func TestCSIPResourceLifecycle(t *testing.T) {
+	repo := store.New(":memory:")
+	if err := repo.Load(); err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	reg := registry.NewWithDB(repo.DB(), repo.ReadDB())
+	if err := reg.Load(); err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	cert := &x509.Certificate{Raw: []byte("csip fixture")}
+	lfdi := sep.ComputeLFDI(cert.Raw)
+	sfdi, err := sep.ToSFDI(lfdi)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := fmt.Sprint(sfdi)
+	if err := reg.RegisterLFDI(lfdi, id, "csip"); err != nil {
+		t.Fatal(err)
+	}
+	mux, _, err := egotserver.NewMux(repo, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(method, path, body string, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("%s %s got %d, want %d: %s", method, path, w.Code, status, w.Body)
+		}
+		if status >= 400 && (w.Header().Get("Content-Type") != sep.ContentType || !strings.Contains(w.Body.String(), "<reasonCode>")) {
+			t.Errorf("%s %s missing SEP error: %s", method, path, w.Body)
+		}
+		if (status == 204 || method == "HEAD") && w.Body.Len() != 0 {
+			t.Errorf("%s %s unexpected payload %s", method, path, w.Body)
+		}
+		return w
+	}
+	edev := "/edev/" + id
+	for _, path := range []string{"/ntfy", "/rsps", "/rsps/1/rsp", "/edev", edev + "/rg", edev + "/lsl"} {
+		for _, body := range []string{"", "<bad", "<Wrong/>"} {
+			send("POST", path, body, 400)
+		}
+	}
+	send("POST", edev+"/rg", "<Registration/>", 400)
+	send("POST", edev+"/rg", "<Registration><pIN>111111</pIN></Registration>", 403)
+	send("POST", "/edev", "<EndDevice/>", 201)
+	if got := send("PUT", edev, "", 405).Header().Get("Allow"); got != "GET, HEAD" {
+		t.Fatalf("Allow = %q", got)
+	}
+	send("UNKNOWN", "/tm", "", 501)
+	send("GET", edev+"/dstat", "", 501)
+	send("POST", edev+"/lsl", `<LoadShedAvailability><sheddablePower><multiplier>2</multiplier><value>50</value></sheddablePower></LoadShedAvailability>`, 201)
+	w := send("GET", edev+"/lsl?l=0", "", 200)
+	if !strings.Contains(w.Body.String(), `all="1" results="0"`) {
+		t.Fatal(w.Body)
+	}
+	send("GET", edev+"/lsl?l=-1", "", 400)
+	const request = `<FlowReservationRequest><mRID>ABCD</mRID><durationRequested>300</durationRequested><intervalRequested><duration>300</duration><start>10</start></intervalRequested><powerRequested><multiplier>3</multiplier><value>5</value></powerRequested></FlowReservationRequest>`
+	tooLarge := strings.Replace(request, ">5<", ">6<", 1)
+	send("POST", "/frq", tooLarge, 400)
+	send("POST", "/frq", request, 201)
+	send("PUT", "/frq/ABCD", tooLarge, 400)
+	send("PUT", "/frq/ABCD", request, 204)
+	send("POST", "/frq", strings.Replace(request, "ABCD", "ABC", 1), 400)
+	send("POST", "/mup", "<MirrorUsagePoint><roleFlags>GG</roleFlags></MirrorUsagePoint>", 400)
+	const curve = `<DERCurve><mRID>ABCD</mRID><creationTime>0</creationTime><CurveData><xvalue>0</xvalue><yvalue>1</yvalue></CurveData><curveType>0</curveType><yRefType>0</yRefType></DERCurve>`
+	for _, bad := range []string{strings.Replace(curve, "<curveType>0", "<curveType>15", 1), strings.Replace(curve, "<CurveData>", strings.Repeat("<CurveData/>", 10)+"<CurveData>", 1), strings.Replace(curve, "<creationTime>0</creationTime>", "", 1), strings.Replace(curve, "<yRefType>0</yRefType>", "", 1)} {
+		send("POST", "/derp/1/dc", bad, 400)
+	}
+	send("POST", "/derp/1/dc", curve, 201)
+	send("POST", "/derp/1/derc", `<DERControl><mRID>ABCD</mRID><DERControlBase><opModConnect>false</opModConnect></DERControlBase></DERControl>`, 201)
+	send("HEAD", "/derp/1/dc/ABCD", "", 200)
+	send("DELETE", "/derp/1/dc/ABCD", "", 204)
+	send("GET", "/derp/1/dc/ABCD", "", 404)
+	send("GET", "/frq/ABCD", "", 200)
+	if !strings.Contains(send("GET", "/derp/1/derc/ABCD", "", 200).Body.String(), "<opModConnect>false</opModConnect>") {
+		t.Fatal("disconnect lost")
+	}
+	// Sparse controls must not panic while populating the embedded event.
+	prev := ""
+	for i := 0; i < 2; i++ {
+		loc := send("POST", "/dr/1/edc", "<EndDeviceControl/>", 201).Header().Get("Location")
+		if loc == prev || !strings.HasPrefix(loc, "/dr/1/edc/") {
+			t.Fatal(loc)
+		}
+		send("GET", loc, "", 200)
+		prev = loc
 	}
 }

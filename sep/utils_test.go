@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestFormatSFDI_IEEE2030_5_Section6_3_3(t *testing.T) {
@@ -220,3 +221,77 @@ func TestMarshalXML_RootNamespaceAndMRIDAndZeroMultipliers(t *testing.T) {
 	}
 }
 
+func TestControlSimpleContent(t *testing.T) {
+	const payload = `<DERControlBase><opModConnect>false</opModConnect><opModEnergize>false</opModEnergize><opModFixedW disabled="false">-500</opModFixedW><opModMaxLimW>8000</opModMaxLimW></DERControlBase>`
+	var b DERControlBase
+	if err := DecodeXML(strings.NewReader(payload), &b); err != nil {
+		t.Fatal(err)
+	}
+	data, err := xml.Marshal(b)
+	if err != nil || string(data) != payload {
+		t.Fatalf("control round trip %s, %v", data, err)
+	}
+}
+
+func TestStrictXML(t *testing.T) {
+	for _, body := range []string{"", "text", "<Other/>", "<DERCurve/><DERCurve/>", "<DERCurve/>trailing", "<DERCurve><mRID>000</mRID></DERCurve>", "<DERCurve><mRID>XX</mRID></DERCurve>", "<DERCurve><mRID>" + strings.Repeat("00", 17) + "</mRID></DERCurve>"} {
+		if DecodeXML(strings.NewReader(body), &DERCurve{}) == nil {
+			t.Errorf("accepted %q", body)
+		}
+	}
+	for _, dest := range []any{new(HexBinary8), new(HexBinary16), new(HexBinary32), new(HexBinary48), new(HexBinary64), new(HexBinary128), new(HexBinary160)} {
+		for _, invalid := range []string{"GG", "ABC"} {
+			if xml.Unmarshal([]byte("<x>"+invalid+"</x>"), dest) == nil {
+				t.Errorf("%T accepted %s", dest, invalid)
+			}
+		}
+	}
+}
+
+func TestRootNamespace(t *testing.T) {
+	for _, prefix := range []string{"\ufeff", `<?xml version="1.0"?><!-- <root> -->`, `<!DOCTYPE Time [<!ELEMENT Time ANY>]>`} {
+		in := prefix + `<Time name="a > b" xmlns:p="urn:p"><x xmlns="urn:child"/></Time>`
+		want := prefix + `<Time xmlns="` + Namespace + `" name="a > b" xmlns:p="urn:p"><x xmlns="urn:child"/></Time>`
+		got := string(injectRootNamespace([]byte(in)))
+		if got != want || string(injectRootNamespace([]byte(got))) != want {
+			t.Errorf("unexpected namespace insertion %q", got)
+		}
+	}
+}
+func TestWriteXMLFailure(t *testing.T) {
+	w := httptest.NewRecorder()
+	if err := WriteXML(w, make(chan int)); err == nil || w.Code != 500 || !strings.Contains(w.Body.String(), "<reasonCode>0</reasonCode>") {
+		t.Fatalf("%d %s %v", w.Code, w.Body, err)
+	}
+}
+func TestApplyListQuery(t *testing.T) {
+	var items []*BillingPeriod
+	for i := int64(0); i < 5; i++ {
+		start := i
+		items = append(items, &BillingPeriod{Interval: &DateTimeInterval{Start: &start}})
+	}
+	page, err := ApplyListQuery(httptest.NewRequest("GET", "/?a=1&s=1&l=1", nil), items)
+	if err != nil || len(page) != 1 || page[0] != items[3] {
+		t.Fatalf("page=%v err=%v", page, err)
+	}
+	for _, query := range []string{"s=-1", "l=bad", "a=9223372036854775808", "s=1&s=2"} {
+		if _, err := ApplyListQuery(httptest.NewRequest("GET", "/?"+query, nil), items); err == nil {
+			t.Errorf("accepted %s", query)
+		}
+	}
+}
+
+func TestTimeZoneOffsets(t *testing.T) {
+	zone, err := time.LoadLocation("Australia/Lord_Howe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, month := range []time.Month{time.January, time.July} {
+		instant := time.Date(2025, month, 15, 12, 0, 0, 0, zone)
+		got := NewTimeAt(NewResource("/tm"), instant)
+		_, offset := instant.Zone()
+		if got.CurrentTime != instant.Unix() || got.LocalTime != instant.Unix()+int64(offset) || got.Quality != 7 || got.TzOffset != 37800 || int(got.DstOffset) != offset-37800 {
+			t.Fatalf("%v: %+v", instant, got)
+		}
+	}
+}

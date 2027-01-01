@@ -74,8 +74,8 @@ func TestGMLCGridServices_FullFlow(t *testing.T) {
 
 	// 5. Grid Service Emulation: DER Curves (Volt-Var)
 	// ... (rest of the code remains similar)
-	curveMRID := "volt-var-curve-1"
-	vvCurve := &sep.DERCurve{
+	curveMRID := sep.NormalizeMRID("volt-var-curve-1")
+	vvCurve := &sep.DERCurve{YRefType: new(sep.DERUnitRefType), CreationTime: new(sep.TimeType),
 		IdentifiedObject: &sep.IdentifiedObject{
 			MRID: &sep.MRIDType{HexBinary128: &curveMRID},
 		},
@@ -98,7 +98,7 @@ func TestGMLCGridServices_FullFlow(t *testing.T) {
 	now := time.Now().Truncate(time.Minute)
 	nowUnix := sep.TimeType(now.Unix())
 
-	edcMRID := "dr-signal-001"
+	edcMRID := sep.NormalizeMRID("dr-signal-001")
 	edc := &sep.EndDeviceControl{
 		RandomizableEvent: &sep.RandomizableEvent{
 			Event: &sep.Event{

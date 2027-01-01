@@ -77,7 +77,7 @@ func TestGreedyScheduler_Schedule_NonUniform(t *testing.T) {
 		mridSet[string(*ev.Control.MRID.HexBinary128)] = true
 	}
 
-	if !mridSet[mrid1] || !mridSet[mrid2] || !mridSet[mrid3] {
+	if !mridSet[sep.NormalizeMRID(mrid1)] || !mridSet[sep.NormalizeMRID(mrid2)] || !mridSet[sep.NormalizeMRID(mrid3)] {
 		t.Errorf("One or more MRIDs missing from scheduled events: %v", mridSet)
 	}
 }
@@ -99,7 +99,6 @@ func TestGreedyScheduler_Schedule_Unsatisfied(t *testing.T) {
 			},
 		},
 	}
-
 
 	scheduler := NewScheduler(requests)
 
@@ -131,17 +130,17 @@ func TestGreedyScheduler_DayAhead(t *testing.T) {
 	requests := []*sep.FlowReservationRequest{
 		{
 			IdentifiedObject:  &sep.IdentifiedObject{MRID: &sep.MRIDType{HexBinary128: &mrid1}},
-			PowerRequested:    &sep.ActivePower{Value: 15000}, // 15kW
+			PowerRequested:    &sep.ActivePower{Value: 15000},                       // 15kW
 			IntervalRequested: &sep.DateTimeInterval{Start: &t8am, Duration: 36000}, // 10h
 		},
 		{
 			IdentifiedObject:  &sep.IdentifiedObject{MRID: &sep.MRIDType{HexBinary128: &mrid2}},
-			PowerRequested:    &sep.ActivePower{Value: 8000}, // 8kW
+			PowerRequested:    &sep.ActivePower{Value: 8000},                        // 8kW
 			IntervalRequested: &sep.DateTimeInterval{Start: &t6pm, Duration: 14400}, // 4h
 		},
 		{
 			IdentifiedObject:  &sep.IdentifiedObject{MRID: &sep.MRIDType{HexBinary128: &mrid3}},
-			PowerRequested:    &sep.ActivePower{Value: 5000}, // 5kW
+			PowerRequested:    &sep.ActivePower{Value: 5000},                        // 5kW
 			IntervalRequested: &sep.DateTimeInterval{Start: &tmid, Duration: 28800}, // 8h
 		},
 	}
@@ -162,7 +161,7 @@ func TestGreedyScheduler_DayAhead(t *testing.T) {
 		mridSet[string(*ev.Control.MRID.HexBinary128)] = true
 	}
 	for _, m := range []string{mrid1, mrid2, mrid3} {
-		if !mridSet[m] {
+		if !mridSet[sep.NormalizeMRID(m)] {
 			t.Errorf("Expected MRID %s in day-ahead schedule, not found", m)
 		}
 	}
@@ -180,12 +179,12 @@ func TestGreedyScheduler_EIMWindow(t *testing.T) {
 	requests := []*sep.FlowReservationRequest{
 		{
 			IdentifiedObject:  &sep.IdentifiedObject{MRID: &sep.MRIDType{HexBinary128: &mrid1}},
-			PowerRequested:    &sep.ActivePower{Value: 8000}, // 8kW
+			PowerRequested:    &sep.ActivePower{Value: 8000},                         // 8kW
 			IntervalRequested: &sep.DateTimeInterval{Start: &nowUnix, Duration: 300}, // 5 min
 		},
 		{
 			IdentifiedObject:  &sep.IdentifiedObject{MRID: &sep.MRIDType{HexBinary128: &mrid2}},
-			PowerRequested:    &sep.ActivePower{Value: 7000}, // 7kW
+			PowerRequested:    &sep.ActivePower{Value: 7000},                         // 7kW
 			IntervalRequested: &sep.DateTimeInterval{Start: &nowUnix, Duration: 300}, // 5 min
 		},
 	}
@@ -273,5 +272,3 @@ func TestGreedyScheduler_Schedule_NegativeLoadShed(t *testing.T) {
 		t.Errorf("Expected -15.0kW scheduled, got %.2fkW", totalPower)
 	}
 }
-
-

@@ -238,11 +238,18 @@ def test_egot_server_live_xml_validation_and_2023_schema_audit() -> None:
                     f"/edev/{sfdi_num}/lsl",
                     egot_sim.build_load_shed_availability_xml(5.0, 3600),
                 ).status_code in (200, 201)
-                assert sess.post_xml("/mup", egot_sim.build_mup_xml("mup-der_0001", der)).status_code in (200, 201)
+                assert sess.post_xml("/mup", egot_sim.build_mup_xml("0022", der)).status_code in (200, 201)
+                # Exercise the server's fallback when the DER omits energyRequested.
+                request = etree.fromstring(
+                    egot_sim.build_frq_xml("0123456789ABCDEF0123456789ABCDEF", 1735128000, 300, 5.0).encode()
+                )
+                request.remove(request.find("energyRequested"))
                 assert sess.post_xml(
-                    f"/edev/{sfdi_num}/frq",
-                    egot_sim.build_frq_xml("0123456789ABCDEF0123456789ABCDEF", 1735128000, 300, 5.0),
-                ).status_code in (200, 201)
+                    f"/edev/{sfdi_num}/frq", etree.tostring(request, encoding="unicode")
+                ).status_code == 201
+                assert sess.post_xml(
+                    "/dr", "<DemandResponseProgram><mRID>001A</mRID><primacy>1</primacy></DemandResponseProgram>"
+                ).status_code == 201
                 assert admin.post_json(
                     "/operator/schedule",
                     {"start_time": "2024-12-25T12:00:00Z", "duration_seconds": 300, "power_kw": 5.0},
@@ -252,7 +259,7 @@ def test_egot_server_live_xml_validation_and_2023_schema_audit() -> None:
                     {"start_time": "2024-12-25T12:00:00Z", "duration_seconds": 300, "power_kw": 5.0},
                 ).status_code == 200
                 assert sess.post_xml(
-                    "/mup/mup-der_0001/mr",
+                    "/mup/0022/mr",
                     egot_sim.build_mup_readings_xml(1735128000, 300, 5.0, 1.0, 1.0, 0.24),
                 ).status_code in (200, 201)
 
@@ -270,19 +277,39 @@ def test_egot_server_live_xml_validation_and_2023_schema_audit() -> None:
                     for i in range(12)
                 ]
                 batch_xml = egot_sim.build_mup_reading_set_xml(
-                    "mup-batch-0001", hourly_samples, batch_seq=1
+                    "0011", hourly_samples, batch_seq=1
                 )
                 assert sess.post_xml(
-                    "/mup", egot_sim.build_mup_xml("mup-batch-0001", der, post_rate=3600)
+                    "/mup", egot_sim.build_mup_xml("0011", der, post_rate=3600)
                 ).status_code in (200, 201)
-                assert sess.post_xml("/mup/mup-batch-0001/mr", batch_xml).status_code in (200, 201)
+                assert sess.post_xml("/mup/0011/mr", batch_xml).status_code in (200, 201)
 
                 assert admin.post_json("/operator/settlement", {}).status_code == 200
 
                 # Strictly validate all live egot-server endpoints (including batched
                 # MirrorReadingSet reconstruction on /mup, /mup/{id}, and /mup/{id}/mr)
                 # directly against IEEE 2030.5-2023 sep.xsd with zero warnings.
+                control = f"""<DERControl xmlns="{SEP_NS}">
+                    <mRID>ABCD</mRID><creationTime>1735128000</creationTime>
+                    <EventStatus><currentStatus>0</currentStatus><dateTime>1735128000</dateTime>
+                    <potentiallySuperseded>false</potentiallySuperseded></EventStatus>
+                    <interval><duration>300</duration><start>1735128000</start></interval>
+                    <DERControlBase><opModConnect>false</opModConnect>
+                    <opModEnergize>false</opModEnergize><opModMaxLimW>8000</opModMaxLimW>
+                    </DERControlBase></DERControl>"""
+                schema.assertValid(etree.fromstring(control.encode()))
+                assert sess.post_xml("/derp/1/derc", control).status_code == 201
                 strict_paths = [
+                    "/derp",
+                    "/der",
+                    "/derp/1/derc/ABCD",
+                    "/dr",
+                    "/dr/001A",
+                    "/dr/1/edc",
+                    "/frp/0123456789ABCDEF0123456789ABCDEF",
+                    "/tp/1/rc/1/tti/1/cti",
+                    f"/ppy/{sfdi_num}",
+                    f"/bill/{sfdi_num}",
                     "/dcap",
                     "/tm",
                     f"/edev/{sfdi_num}",
@@ -294,8 +321,8 @@ def test_egot_server_live_xml_validation_and_2023_schema_audit() -> None:
                     f"/edev/{sfdi_num}/frq",
                     f"/edev/{sfdi_num}/frp",
                     "/mup",
-                    "/mup/mup-batch-0001",
-                    "/mup/mup-batch-0001/mr",
+                    "/mup/0011",
+                    "/mup/0011/mr",
                     "/tp",
                     f"/bill/{sfdi_num}/ca/1/actbp",
                     f"/bill/{sfdi_num}/ca/1/ver",
@@ -312,7 +339,12 @@ def test_egot_server_live_xml_validation_and_2023_schema_audit() -> None:
                         f"GET {path} failed IEEE 2030.5-2023 XSD validation: {schema.error_log}\n"
                         f"Payload:\n{resp.content.decode('utf-8', errors='replace')}"
                     )
-                    if path == "/mup/mup-batch-0001/mr":
+                    if path == "/derp/1/derc/ABCD":
+                        for field, value in [("opModConnect", "false"), ("opModEnergize", "false"), ("opModMaxLimW", "8000")]:
+                            assert doc.findtext(f".//{{{SEP_NS}}}{field}") == value
+                    if path == "/dr/1/edc":
+                        assert doc.find(f"{{{SEP_NS}}}EndDeviceControl") is not None
+                    if path == "/mup/0011/mr":
                         rsets = doc.findall(f".//{{{SEP_NS}}}MirrorReadingSet")
                         readings = doc.findall(f".//{{{SEP_NS}}}MirrorReadingSet/{{{SEP_NS}}}Reading")
                         assert len(rsets) >= 3, f"expected >=3 MirrorReadingSets, got {len(rsets)}"

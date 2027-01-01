@@ -39,7 +39,7 @@ func TestMUPPersistenceAcrossRestart(t *testing.T) {
 
 	h1 := NewHandler(repo1)
 
-	mrid := "mup-meter-1"
+	mrid := "AA01"
 	mupPayload := &sep.MirrorUsagePoint{
 		UsagePointBase: &sep.UsagePointBase{
 			IdentifiedObject: &sep.IdentifiedObject{
@@ -56,8 +56,8 @@ func TestMUPPersistenceAcrossRestart(t *testing.T) {
 	if wCreate.Code != http.StatusCreated {
 		t.Fatalf("POST /mup status = %d, want 201", wCreate.Code)
 	}
-	if loc := wCreate.Header().Get("Location"); loc != "/mup/mup-meter-1" {
-		t.Fatalf("Location = %q, want /mup/mup-meter-1", loc)
+	if loc := wCreate.Header().Get("Location"); loc != "/mup/AA01" {
+		t.Fatalf("Location = %q, want /mup/AA01", loc)
 	}
 
 	// Post a MirrorMeterReading via /mup/{id}/mr
@@ -74,13 +74,13 @@ func TestMUPPersistenceAcrossRestart(t *testing.T) {
 		},
 	}
 	mmrBody, _ := xml.Marshal(mmr)
-	reqMR := httptest.NewRequest(http.MethodPost, "/mup/mup-meter-1/mr", bytes.NewReader(mmrBody))
+	reqMR := httptest.NewRequest(http.MethodPost, "/mup/AA01/mr", bytes.NewReader(mmrBody))
 	reqMR.TLS = tlsState
-	reqMR.SetPathValue("id1", "mup-meter-1")
+	reqMR.SetPathValue("id1", "AA01")
 	wMR := httptest.NewRecorder()
 	identity.Authenticate(reg1, http.HandlerFunc(h1.POSTMirrorMeterReadingList)).ServeHTTP(wMR, reqMR)
 	if wMR.Code != http.StatusCreated {
-		t.Fatalf("POST /mup/mup-meter-1/mr status = %d, want 201", wMR.Code)
+		t.Fatalf("POST /mup/AA01/mr status = %d, want 201", wMR.Code)
 	}
 
 	if err := repo1.Close(); err != nil {
@@ -100,13 +100,13 @@ func TestMUPPersistenceAcrossRestart(t *testing.T) {
 
 	h2 := NewHandler(repo2)
 
-	reqGet := httptest.NewRequest(http.MethodGet, "/mup/mup-meter-1", nil)
+	reqGet := httptest.NewRequest(http.MethodGet, "/mup/AA01", nil)
 	reqGet.TLS = tlsState
-	reqGet.SetPathValue("id1", "mup-meter-1")
+	reqGet.SetPathValue("id1", "AA01")
 	wGet := httptest.NewRecorder()
 	identity.Authenticate(reg2, http.HandlerFunc(h2.GETMirrorUsagePoint)).ServeHTTP(wGet, reqGet)
 	if wGet.Code != http.StatusOK {
-		t.Fatalf("GET /mup/mup-meter-1 after restart status = %d, want 200", wGet.Code)
+		t.Fatalf("GET /mup/AA01 after restart status = %d, want 200", wGet.Code)
 	}
 
 	var gotMUP sep.MirrorUsagePoint
@@ -121,13 +121,13 @@ func TestMUPPersistenceAcrossRestart(t *testing.T) {
 	}
 
 	// Also verify GET /mup/{id}/mr
-	reqGetMR := httptest.NewRequest(http.MethodGet, "/mup/mup-meter-1/mr", nil)
+	reqGetMR := httptest.NewRequest(http.MethodGet, "/mup/AA01/mr", nil)
 	reqGetMR.TLS = tlsState
-	reqGetMR.SetPathValue("id1", "mup-meter-1")
+	reqGetMR.SetPathValue("id1", "AA01")
 	wGetMR := httptest.NewRecorder()
 	identity.Authenticate(reg2, http.HandlerFunc(h2.GETMirrorMeterReadingList)).ServeHTTP(wGetMR, reqGetMR)
 	if wGetMR.Code != http.StatusOK {
-		t.Fatalf("GET /mup/mup-meter-1/mr status = %d, want 200", wGetMR.Code)
+		t.Fatalf("GET /mup/AA01/mr status = %d, want 200", wGetMR.Code)
 	}
 	var gotList sep.MirrorMeterReadingList
 	if err := xml.NewDecoder(wGetMR.Body).Decode(&gotList); err != nil {
