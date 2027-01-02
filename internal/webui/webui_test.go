@@ -27,6 +27,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -1406,6 +1407,7 @@ func TestExplorerPageAndConfigAPIs(t *testing.T) {
 						"subtitle": "Socially concave game multi-service solver",
 						"objective_label": "Balance Volt-Var, EIM, Reserve, and Thermal Comfort",
 						"params": [
+							{"key":"w_eim","type":"float","min":0,"max":2,"step":0.05,"default":1},
 							{"key": "w_volt_var", "label": "Volt-Var Weight", "group": "Service Weights", "type": "float", "min": 0.0, "max": 5.0, "step": 0.1, "default": 1.0, "unit": ""}
 						]
 					}
@@ -1414,11 +1416,14 @@ func TestExplorerPageAndConfigAPIs(t *testing.T) {
 		}
 		lastRunArgs = append([]string(nil), args...)
 		return []byte(`{
-			"meta": {"algorithm": "deconfliction", "feeder": "IEEE13Nodeckt", "homes": 6, "ders": 12, "steps": 24, "solve_sec": 0.12},
+			"algorithm":{"id":"deconfliction","name":"Deconfliction"},
+			"meta": {"backend":"opendss","step_seconds":300,"mean_attainment_pct":92.5,"worst_attainment_pct":92.5,"worst_step":0,
+			 "voltage_violation_steps":0,"voltage_warn_steps":0,"thermal_violation_steps":0,"clamp_steps":0,
+			 "feeder": "IEEE13Nodeckt", "homes": 6, "ders": 12, "steps": 1, "solve_sec": 0.12},
 			"series": {"timestamps": ["00:00"], "base_kw": [100.0], "algo_kw": [95.0], "target_kw": [94.0], "v_min_pu": [0.98], "v_med_pu": [1.00], "v_max_pu": [1.02], "obj_pct": [92.5]},
 			"violations": {"voltage": [0], "thermal": [0], "clamp": [0]},
 			"der_snapshots": [[]],
-			"deconfliction_breakdown": {"services": [{"id": "volt_var", "name": "Volt-Var", "achieved_pct": 94.0, "loss_pct": 6.0}], "mean_retention_pct": 94.0, "services_above_85": 1, "max_single_service_loss_pct": 6.0, "nash_residual": 0.012}
+			"deconfliction_breakdown": {"services": [{"id": "volt_var", "name": "Volt-Var", "achieved_pct": 94.0,"retention_pct":94.0, "loss_pct": 6.0}], "total_services":1,"mean_retention_pct": 94.0, "services_above_85": 1, "max_single_service_loss_pct": 6.0, "nash_residual": 0.012}
 		}`), nil
 	})
 
@@ -1541,7 +1546,7 @@ func TestExplorerPageAndConfigAPIs(t *testing.T) {
 	runReq := httptest.NewRequest(
 		http.MethodPost,
 		"/ui/api/explorer/run",
-		strings.NewReader(`{"algorithm":"deconfliction","params":{"w_volt_var":2.2},"feeder_dss":"model/IEEE13Nodeckt.dss","steps":24}`),
+		strings.NewReader(`{"algorithm":"deconfliction","params":{"w_volt_var":2.2},"feeder_dss":"model/IEEE13Nodeckt.dss","steps":1}`),
 	)
 	runReq.Header.Set("Content-Type", "application/json")
 	runRec := httptest.NewRecorder()
@@ -1557,7 +1562,7 @@ func TestExplorerPageAndConfigAPIs(t *testing.T) {
 		t.Errorf("expected deconfliction_breakdown in run response")
 	}
 	joinedArgs := strings.Join(lastRunArgs, " ")
-	for _, wantArg := range []string{"--run", "--algorithm deconfliction", "--steps 24", "--feeder"} {
+	for _, wantArg := range []string{"--run", "--algorithm deconfliction", "--steps 1", "--feeder"} {
 		if !strings.Contains(joinedArgs, wantArg) {
 			t.Errorf("expected runner args %q to contain %q", joinedArgs, wantArg)
 		}
@@ -2486,6 +2491,156 @@ sleep 0.1`)
 	wg.Wait()
 	if _, err := os.Stat(filepath.Join(root, "data/runs/service/latex_figures")); !os.IsNotExist(err) {
 		t.Fatal("figures written to shared run directory")
+	}
+}
+
+// G9: one discovery per version, no poisoned cache, and snapping relative to min.
+func TestExplorerSchemaGate(t *testing.T) {
+	root := t.TempDir()
+	em := webui.NewExplorerManager(root, nil)
+	const param = `{"key":"gain","type":"float","min":0.1,"max":1,"step":0.2,"default":0.3}`
+	const algo = `{"id":"eim","name":"EIM","params":[` + param + `]}`
+	envelope := func(a string) []byte { return []byte(`{"algorithms":[` + a + `]}`) }
+	for _, bad := range []string{
+		algo + "," + algo, strings.Replace(algo, param, param+","+param, 1),
+		strings.Replace(algo, `"step":0.2`, `"step":0`, 1),
+		strings.Replace(algo, `"min":0.1`, `"min":2`, 1),
+		strings.Replace(algo, `"max":1`, `"max":1e500`, 1),
+		strings.Replace(algo, `"default":0.3`, `"default":null`, 1),
+		strings.Replace(algo, `"default":0.3`, `"default":2`, 1),
+		strings.Replace(algo, "float", "select", 1), strings.Replace(algo, "eim", "bad id", 1),
+	} {
+		calls := 0
+		em.SetRunner(func(context.Context, []string) ([]byte, error) {
+			calls++
+			if calls == 1 {
+				return envelope(bad), nil
+			}
+			return envelope(algo), nil
+		})
+		if _, err := em.GetSchemas(t.Context(), false); err == nil {
+			t.Fatalf("accepted %s", bad)
+		}
+		if _, err := em.GetSchemas(t.Context(), false); err != nil || calls != 2 {
+			t.Fatalf("bad cache: %v", err)
+		}
+	}
+	var calls atomic.Int32
+	em.SetRunner(func(context.Context, []string) ([]byte, error) {
+		calls.Add(1)
+		time.Sleep(10 * time.Millisecond)
+		return envelope(algo), nil
+	})
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			schemas, err := em.GetSchemas(t.Context(), false)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			schemas[0].Params[0].Min = 100
+		})
+	}
+	wg.Wait()
+	if calls.Load() != 1 {
+		t.Fatalf("cold discovery ran %d times", calls.Load())
+	}
+	path := filepath.Join(root, "scripts", "services")
+	if err := os.MkdirAll(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "eim.py"), []byte("# updated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := em.GetSchemas(t.Context(), false); err != nil || calls.Load() != 2 {
+		t.Fatal("schema version did not invalidate cache", err)
+	}
+	cfg := webui.ExplorerSavedConfig{Name: "test", AlgorithmID: "eim", Params: map[string]float64{"gain": 0.4}}
+	saved, err := em.SaveConfig(cfg)
+	if err != nil || saved.Version != 1 || saved.Params["gain"] != 0.5 {
+		t.Fatalf("quantization/version: %+v %v", saved, err)
+	}
+	for _, params := range []map[string]float64{{"bad": 0.3}, {"gain": math.NaN()}, {"gain": 1.1}} {
+		cfg.Params = params
+		if _, err := em.SaveConfig(cfg); err == nil {
+			t.Fatalf("accepted %v", params)
+		}
+	}
+	saved.Version = 2
+	if _, err := em.SaveConfig(*saved); err == nil {
+		t.Fatal("accepted unknown configuration version")
+	}
+	em.SetRunner(func(context.Context, []string) ([]byte, error) {
+		return envelope(strings.Replace(algo, "gain", "other", 1)), nil
+	})
+	if _, err := em.ListConfigs(""); err == nil {
+		t.Fatal("loaded stale configuration for changed schema")
+	}
+}
+
+func TestExplorerSelectionAndTraceContract(t *testing.T) {
+	root, wb, req := simulationFixture(t, "exit 0")
+	h := wb.Handler()
+	const trace = `{"algorithm":{"id":"eim","name":"EIM"},"meta":{"backend":"synthetic_lindistflow","ramp_limit_kw_per_step":2,"ramp_violation_steps":[],"feeder":"synthetic","homes":2,"ders":1,"steps":1,"step_seconds":300,"solve_sec":0.1,"mean_attainment_pct":null,"worst_attainment_pct":null,"worst_step":null,"voltage_violation_steps":0,"voltage_warn_steps":0,"thermal_violation_steps":0,"clamp_steps":0},"series":{"timestamps":["00:00"],"base_kw":[1],"algo_kw":[2],"target_kw":[2],"v_min_pu":[null],"v_med_pu":[null],"v_max_pu":[null],"obj_pct":[null]},"violations":{"voltage":[0],"thermal":[0],"clamp":[0]},"der_snapshots":[[]]}`
+	output := trace
+	var args string
+	wb.Explorer.SetRunner(func(_ context.Context, a []string) ([]byte, error) {
+		if a[0] == "--list-schema" {
+			return []byte(`{"algorithms":[{"id":"eim","name":"EIM","params":[{"key":"gain","type":"float","min":0.1,"max":1,"step":0.2,"default":0.3}]}]}`), nil
+		}
+		args = strings.Join(a, " ")
+		return []byte(output), nil
+	})
+	post := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", "/ui/api/explorer/run", strings.NewReader(body)))
+		return rec
+	}
+	for _, body := range []string{
+		`{"algorithm":"eim","feeder_dss":"model/absent.dss"}`,
+		`{"algorithm":"eim","feeder_dss":"synthetic","fleet_config":"data/topologies/missing.json"}`,
+		`{"algorithm":"missing","feeder_dss":"synthetic"}`,
+		`{"algorithm":"eim","feeder_dss":"synthetic","params":{"gain":null}}`,
+		`{"algorithm":"eim","feeder_dss":"synthetic","steps":1009}`,
+		`{"algorithm":"eim","feeder_dss":"synthetic","step_seconds":0}`,
+	} {
+		rec := post(body)
+		if (rec.Code != 400 && rec.Code != 422) || !strings.Contains(rec.Body.String(), "error") || args != "" {
+			t.Fatalf("selection %s: %d %s args %s", body, rec.Code, rec.Body, args)
+		}
+	}
+	doc, _, err := wb.Configs.LoadTopology(req.TopologyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := webui.DefaultDHWProfileSpec()
+	profile.Enabled = false
+	doc.Houses = map[string]webui.HouseSpec{"extra": {Bus: "611", DHWProfile: &profile}}
+	if _, err := wb.Configs.SaveTopology(req.TopologyPath, doc); err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"algorithm":"eim","feeder_dss":"synthetic","fleet_config":%q,"steps":1,"params":{"gain":0.44}}`, req.TopologyPath)
+	rec := post(body)
+	if rec.Code != 200 || !strings.Contains(args, "--synthetic --fleet-config "+filepath.Join(root, req.TopologyPath)) ||
+		!strings.Contains(args, `"gain":0.5`) || !strings.Contains(rec.Body.String(), `"dhw_participation_pct":50`) || !strings.Contains(rec.Body.String(), `"mean_attainment_pct":null`) {
+		t.Fatalf("run %d %s args %s", rec.Code, rec.Body, args)
+	}
+	for _, output = range []string{"null", "{}", strings.Replace(trace, `"eim"`, `"reserve"`, 1), strings.Replace(trace, "[null]", "[]", 1), strings.Replace(trace, "[2]", "[1e400]", 1), strings.Replace(trace, "[[]]", "[null]", 1), strings.Replace(trace, `"ramp_violation_steps":[]`, `"ramp_violation_steps":[1]`, 1)} {
+		if rec := post(body); rec.Code != 502 {
+			t.Fatalf("malformed result: %d %s", rec.Code, rec.Body)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(root, "data/explorer"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "data/explorer/configs.json"), []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/ui/api/explorer/schema", nil))
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "config_error") || !strings.Contains(rec.Body.String(), "eim") {
+		t.Fatalf("schema unavailable: %s", rec.Body)
 	}
 }
 

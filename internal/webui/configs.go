@@ -1098,7 +1098,7 @@ func (cs *ConfigStore) ResolveFeederDSS(dssRelOrAbs string) (string, string, err
 		!strings.HasSuffix(strings.ToLower(relSlash), ".dss") {
 		return "", "", fmt.Errorf("feeder path %q must be a .dss file under model/ or feeders/", dssRelOrAbs)
 	}
-	if _, err := os.Stat(absTarget); err != nil {
+	if info, err := os.Stat(absTarget); err != nil || !info.Mode().IsRegular() {
 		return "", "", fmt.Errorf("feeder file not found: %s", relSlash)
 	}
 	return absTarget, relSlash, nil

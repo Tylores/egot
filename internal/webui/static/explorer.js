@@ -6,23 +6,46 @@
     schemas: [],
     savedConfigs: [],
     activeAlgoId: "",
-    paramsByAlgo: {},
+    paramsByAlgo: Object.create(null),
     result: null,
     stepIdx: 0,
     playTimer: null,
-    isRunning: false,
+    generation: 0,
+    controller: null,
   };
 
   function el(id) {
     return document.getElementById(id);
   }
 
-  function escapeHtml(s) {
-    return String(s == null ? "" : s)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+  function node(tag, className, text) {
+    const n = document.createElement(tag);
+    n.className = className;
+    if (text != null) n.textContent = text;
+    return n;
+  }
+
+  function snap(p, raw) {
+    const v = Math.max(p.min, Math.min(p.max, raw));
+    const last = Math.floor((p.max - p.min) / p.step + 1e-10);
+    const n = Math.min(last, Math.floor((v - p.min) / p.step + 0.5 + 1e-10));
+    return Math.max(p.min, Math.min(p.max, Number((p.min + n * p.step).toPrecision(15))));
+  }
+
+  function showResults(visible) {
+    document.querySelectorAll("[data-result]").forEach(n => n.style.display = visible ? "" : "none");
+  }
+
+  function invalidate() {
+    ++state.generation;
+    state.controller?.abort();
+    state.controller = null;
+    state.result = null;
+    stopPlayback();
+    showResults(false);
+    el("exp-status").textContent = "Run the evaluation to see results for these settings.";
+    el("btn-exp-run").disabled = !state.schemas.length;
+    el("btn-exp-run").textContent = "Run OpenDSS";
   }
 
   function activeSchema() {
@@ -34,7 +57,7 @@
     if (!state.paramsByAlgo[schema.id]) {
       const defaults = {};
       (schema.params || []).forEach((p) => {
-        defaults[p.key] = p.default;
+        defaults[p.key] = snap(p, p.default);
       });
       state.paramsByAlgo[schema.id] = defaults;
     }
@@ -53,39 +76,57 @@
   // ── Schema Loading & Auto-Rendered UI ──
 
   async function loadSchemas(refresh) {
-    const url = refresh ? "/ui/api/explorer/schema?refresh=1" : "/ui/api/explorer/schema";
-    const resp = await fetch(url);
-    if (!resp.ok) {
-      throw new Error("Failed to load Python algorithm schema (" + resp.status + ")");
+    const button = el("btn-exp-refresh");
+    if (button.disabled) return;
+    button.disabled = true;
+    state.schemas = [];
+    state.savedConfigs = [];
+    state.paramsByAlgo = Object.create(null);
+    invalidate();
+    renderSavedConfigsDropdown();
+    el("exp-algo-tabs").textContent = "Loading schemas…";
+    el("exp-params-container").replaceChildren();
+    el("exp-status").textContent = "";
+    el("btn-exp-save-open").disabled = true;
+    const schemaError = el("exp-schema-error"), configError = el("exp-config-error");
+    schemaError.hidden = configError.hidden = true;
+    try {
+      const resp = await fetch("/ui/api/explorer/schema" + (refresh ? "?refresh=1" : ""), {cache: "no-store"});
+      const payload = await resp.json();
+      if (!resp.ok || !payload.algorithms?.length) throw new Error(payload.error || "No algorithms returned");
+      state.schemas = payload.algorithms;
+      state.savedConfigs = payload.configs || [];
+      if (payload.config_error) {
+        configError.hidden = false;
+        configError.textContent = "Saved configurations unavailable — " + payload.config_error;
+      }
+      if (!state.schemas.some(a => a.id === state.activeAlgoId)) {
+        state.activeAlgoId = (state.schemas.find(a => a.id === "deconfliction") || state.schemas[0]).id;
+      }
+      el("btn-exp-save-open").disabled = false;
+      renderAlgoTabs();
+      selectAlgorithm(state.activeAlgoId, true);
+    } catch (err) {
+      el("exp-algo-tabs").replaceChildren();
+      schemaError.hidden = false;
+      schemaError.textContent = "Schema discovery failed — " + err.message;
+    } finally {
+      button.disabled = false;
     }
-    const payload = await resp.json();
-    state.schemas = payload.algorithms || [];
-    state.savedConfigs = payload.configs || [];
-
-    if (!state.activeAlgoId && state.schemas.length > 0) {
-      const deconf = state.schemas.find((a) => a.id === "deconfliction");
-      state.activeAlgoId = deconf ? deconf.id : state.schemas[0].id;
-    }
-
-    renderAlgoTabs();
-    selectAlgorithm(state.activeAlgoId, true);
   }
 
   function renderAlgoTabs() {
     const bar = el("exp-algo-tabs");
     if (!bar) return;
-    bar.innerHTML = "";
+    bar.replaceChildren();
     state.schemas.forEach((algo) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.role = "tab";
       btn.className = "exp-tab-btn" + (algo.id === state.activeAlgoId ? " active" : "");
       btn.dataset.algoId = algo.id;
-      btn.innerHTML =
-        '<span class="exp-tab-name">' +
-        escapeHtml(algo.name) +
-        "</span>" +
-        (algo.id === "deconfliction" ? '<span class="badge badge-accent" style="font-size:10px;">Game</span>' : "");
+      btn.append(node("span", "exp-tab-name", algo.name));
+      if (algo.id === "deconfliction") btn.append(node("span", "badge badge-accent", "Prototype"));
       btn.addEventListener("click", () => selectAlgorithm(algo.id, true));
       bar.appendChild(btn);
     });
@@ -95,7 +136,7 @@
     const sel = el("exp-saved-config");
     if (!sel) return;
     const matching = state.savedConfigs.filter((c) => c.algorithm_id === state.activeAlgoId);
-    sel.innerHTML = '<option value="">Saved Configurations (' + matching.length + ")…</option>";
+    sel.replaceChildren(new Option("Saved Configurations (" + matching.length + ")…", ""));
     matching.forEach((cfg) => {
       const opt = document.createElement("option");
       opt.value = cfg.id;
@@ -119,7 +160,7 @@
 
     // Group parameters dynamically by PARAM_SCHEMA `group`
     const groups = [];
-    const byGroup = {};
+    const byGroup = Object.create(null);
     (schema.params || []).forEach((p) => {
       const g = p.group || "Parameters";
       if (!byGroup[g]) {
@@ -129,7 +170,7 @@
       byGroup[g].push(p);
     });
 
-    container.innerHTML = "";
+    container.replaceChildren();
     groups.forEach((gName) => {
       const sec = document.createElement("div");
       sec.className = "exp-param-group";
@@ -145,15 +186,9 @@
 
         const top = document.createElement("div");
         top.className = "exp-param-header";
-        top.innerHTML =
-          '<label class="exp-param-label" for="param-num-' +
-          escapeHtml(p.key) +
-          '">' +
-          escapeHtml(p.label) +
-          "</label>" +
-          '<span class="exp-param-unit mono">' +
-          escapeHtml(p.unit || "") +
-          "</span>";
+        const label = node("label", "exp-param-label", p.label || p.key);
+        label.htmlFor = "param-num-" + p.key;
+        top.append(label, node("span", "exp-param-unit mono", p.unit || ""));
 
         const ctrl = document.createElement("div");
         ctrl.className = "exp-param-inputs";
@@ -176,15 +211,15 @@
         num.className = "inline-input exp-num-input mono";
 
         const syncVal = (raw) => {
-          let v = parseFloat(raw);
-          if (isNaN(v)) return;
-          v = Math.max(p.min, Math.min(p.max, v));
-          if (p.type === "int") v = Math.round(v);
+          invalidate();
+          el("exp-saved-config").value = "";
+          const v = raw === "" || !Number.isFinite(Number(raw)) ? params[p.key] : snap(p, Number(raw));
           params[p.key] = v;
           slider.value = String(v);
           num.value = String(v);
         };
         slider.addEventListener("input", () => syncVal(slider.value));
+        num.addEventListener("input", invalidate);
         num.addEventListener("change", () => syncVal(num.value));
 
         ctrl.appendChild(slider);
@@ -206,7 +241,7 @@
   }
 
   function selectAlgorithm(algoId, autoRun) {
-    stopPlayback();
+    invalidate();
     state.activeAlgoId = algoId;
     document.querySelectorAll(".exp-tab-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.algoId === algoId);
@@ -222,9 +257,12 @@
 
   async function runExplorer() {
     const schema = activeSchema();
-    if (!schema || state.isRunning) return;
-    stopPlayback();
-    state.isRunning = true;
+    if (!schema) return;
+    invalidate();
+    const generation = state.generation;
+    const controller = new AbortController();
+    state.controller = controller;
+    el("exp-status").textContent = "Evaluating " + schema.name + "…";
 
     const btn = el("btn-exp-run");
     const badge = el("exp-solve-badge");
@@ -248,14 +286,21 @@
       };
       const resp = await fetch("/ui/api/explorer/run", {
         method: "POST",
+        signal: controller.signal,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(reqBody),
       });
       const data = await resp.json();
+      if (generation !== state.generation) return;
       if (!resp.ok) {
         throw new Error(data.error || "Explorer run failed (" + resp.status + ")");
       }
+      const m = data.meta;
+      if (m.algorithm !== schema.id) throw new Error("Unexpected result algorithm");
+      el("exp-status").textContent = [data.algorithm.name, m.fleet_config, m.feeder_dss, m.backend,
+        "DHW participation " + metric(m.dhw_participation_pct, 1, "%") + " (" + m.dhw_homes + "/" + m.homes + " homes)"].join(" · ");
       state.result = data;
+      showResults(true);
       const nSteps = (data.series && data.series.timestamps ? data.series.timestamps.length : 1);
       state.stepIdx = Math.min(state.stepIdx, Math.max(0, nSteps - 1));
       const rangeEl = el("exp-scrubber-range");
@@ -269,14 +314,13 @@
         badge.textContent = (data.meta ? data.meta.solve_sec.toFixed(2) : "0.00") + "s · " + (data.meta ? data.meta.backend : "");
       }
     } catch (err) {
-      if (badge) {
-        badge.className = "badge badge-danger mono";
-        badge.textContent = "error";
-      }
-      el("exp-inspector-tbody").innerHTML =
-        '<tr><td colspan="6" style="color:var(--danger);padding:14px;">' + escapeHtml(err.message) + "</td></tr>";
+      if (generation !== state.generation || err.name === "AbortError") return;
+      state.result = null;
+      showResults(false);
+      el("exp-status").textContent = "Evaluation failed — " + err.message;
     } finally {
-      state.isRunning = false;
+      if (generation !== state.generation) return;
+      state.controller = null;
       if (btn) {
         btn.disabled = false;
         btn.textContent = "Run OpenDSS";
@@ -294,29 +338,36 @@
     renderStepState();
   }
 
+  function metric(value, digits = 0, suffix = "") {
+    return Number.isFinite(value) ? value.toFixed(digits) + suffix : "N/A";
+  }
+
   function renderKPIs(r) {
     const m = r.meta || {};
     const s = r.series || {};
     el("kpi-feeder-main").textContent = m.feeder || "Feeder";
     el("kpi-feeder-sub").textContent =
-      (m.homes || 0) + " homes (100% DHW) · " + (m.ders || 0) + " DERs · " + (m.solve_sec || 0).toFixed(2) + "s";
+      metric(m.homes) + " homes · " + metric(m.ders) + " DERs · " + metric(m.solve_sec, 2, "s");
 
-    const vViols = m.voltage_violation_steps || 0;
-    const vWarns = m.voltage_warn_steps || 0;
-    const minV = s.v_min_pu && s.v_min_pu.length ? Math.min.apply(null, s.v_min_pu) : 1.0;
-    const maxV = s.v_max_pu && s.v_max_pu.length ? Math.max.apply(null, s.v_max_pu) : 1.0;
-    el("kpi-volt-main").textContent = vViols + " viol · " + vWarns + " warn";
-    el("kpi-volt-sub").textContent = "Range: " + minV.toFixed(4) + " – " + maxV.toFixed(4) + " pu";
-
-    const tViols = m.thermal_violation_steps || 0;
-    const cSteps = m.clamp_steps || 0;
-    el("kpi-clamp-main").textContent = tViols + " ETP · " + cSteps + " clamp";
+    const lows = [], highs = [];
+    (s.v_min_pu || []).forEach((low, t) => {
+      const high = s.v_max_pu?.[t];
+      if (Number.isFinite(low) && Number.isFinite(high) && low > 0 && high >= low) {
+        lows.push(low);
+        highs.push(high);
+      }
+    });
+    el("kpi-volt-main").textContent = lows.length
+      ? metric(m.voltage_violation_steps) + " viol · " + metric(m.voltage_warn_steps) + " warn"
+      : "N/A";
+    el("kpi-volt-sub").textContent = lows.length
+      ? metric(Math.min(...lows), 4) + " – " + metric(Math.max(...highs), 4) + " pu · " + lows.length + " observations"
+      : "No voltage observations";
+    el("kpi-clamp-main").textContent = metric(m.thermal_violation_steps) + " ETP · " + metric(m.clamp_steps) + " clamp";
     el("kpi-clamp-sub").textContent = "Steps with thermal drift or BESS/Qmax clamp";
-
-    const meanAtt = m.mean_attainment_pct != null ? m.mean_attainment_pct : 0;
-    const worstAtt = m.worst_attainment_pct != null ? m.worst_attainment_pct : 0;
-    el("kpi-obj-main").textContent = meanAtt.toFixed(1) + "%";
-    el("kpi-obj-sub").textContent = "Worst step: " + worstAtt.toFixed(1) + "% (step " + (m.worst_step || 0) + ")";
+    el("kpi-obj-main").textContent = metric(m.mean_attainment_pct, 1, "%");
+    el("kpi-obj-sub").textContent = "Worst step " + metric(m.worst_attainment_pct, 1, "%") +
+      (Number.isFinite(m.worst_step) ? " (step " + m.worst_step + ")" : "");
   }
 
   function renderObjectivePanel(r) {
@@ -330,53 +381,48 @@
         "Standalone uncontested ideal (100% dashed marker) vs. deconflicted service retention and loss.";
       const bd = r.deconfliction_breakdown;
       const bars = el("exp-deconf-bars");
-      bars.innerHTML = "";
+      bars.replaceChildren();
       (bd.services || []).forEach((svc) => {
-        const pct = Math.max(0, Math.min(100, svc.achieved_pct || 0));
-        const loss = Math.max(0, svc.loss_pct || 0);
+        if (!Number.isFinite(svc.retention_pct) || !Number.isFinite(svc.loss_pct)) {
+          const missing = document.createElement("div");
+          missing.textContent = svc.name + " · N/A";
+          bars.appendChild(missing);
+          return;
+        }
+        const pct = Math.max(0, Math.min(100, svc.retention_pct));
+        const loss = Math.max(0, svc.loss_pct);
         const tone = pct >= 85 ? "bar-ok" : pct >= 70 ? "bar-warn" : "bar-danger";
         const row = document.createElement("div");
         row.className = "exp-deconf-row";
-        row.innerHTML =
-          '<div class="exp-deconf-name">' +
-          escapeHtml(svc.name) +
-          "</div>" +
-          '<div class="exp-deconf-track">' +
-          '<div class="exp-deconf-fill ' +
-          tone +
-          '" style="width:' +
-          pct.toFixed(1) +
-          '%;"></div>' +
-          '<div class="exp-deconf-ideal-mark" title="Standalone uncontested ideal (100%)"></div>' +
-          "</div>" +
-          '<div class="exp-deconf-nums mono">' +
-          "<strong>" +
-          pct.toFixed(1) +
-          "%</strong>" +
-          ' <span class="exp-loss-txt">(-' +
-          loss.toFixed(1) +
-          "%)</span>" +
-          "</div>";
+        const track = node("div", "exp-deconf-track");
+        const fill = node("div", "exp-deconf-fill " + tone);
+        fill.style.width = pct.toFixed(1) + "%";
+        track.append(fill, node("div", "exp-deconf-ideal-mark"));
+        const stats = node("div", "exp-deconf-nums mono");
+        stats.append(node("strong", "", pct.toFixed(1) + "%"), node("span", "exp-loss-txt", " (-" + loss.toFixed(1) + "%)"));
+        row.append(node("div", "exp-deconf-name", svc.name), track, stats);
         bars.appendChild(row);
       });
-      el("stat-deconf-mean").textContent = (bd.mean_retention_pct || 0).toFixed(1) + "%";
-      el("stat-deconf-above85").textContent = (bd.services_above_85 || 0) + " / " + (bd.total_services || 4);
-      el("stat-deconf-maxloss").textContent = "-" + (bd.max_single_service_loss_pct || 0).toFixed(1) + "%";
-      el("stat-deconf-nash").textContent = (bd.nash_residual || 0).toFixed(4);
+      el("stat-deconf-mean").textContent = metric(bd.mean_retention_pct, 1, "%");
+      el("stat-deconf-above85").textContent = metric(bd.services_above_85) + " / " + metric(bd.total_services);
+      el("stat-deconf-maxloss").textContent = metric(bd.max_single_service_loss_pct, 1, "%");
+      el("stat-deconf-nash").textContent = metric(bd.nash_residual, 4);
     } else {
-      el("exp-attain-title").textContent = (r.algorithm ? r.algorithm.name : "Service") + " Objective Attainment (24h)";
+      el("exp-attain-title").textContent = (r.algorithm ? r.algorithm.name : "Service") + " Objective Attainment";
       el("exp-attain-subtitle").textContent = "Desired (100%) vs. achieved attainment (%) with shaded shortfall gap.";
-      const meanAtt = r.meta ? r.meta.mean_attainment_pct : 0;
-      const worstAtt = r.meta ? r.meta.worst_attainment_pct : 0;
-      el("stat-single-mean").textContent = meanAtt.toFixed(1) + "%";
-      el("stat-single-worst").textContent = worstAtt.toFixed(1) + "%";
-      el("stat-single-gap").textContent = "-" + Math.max(0, 100 - meanAtt).toFixed(1) + "%";
+      const mean = r.meta?.mean_attainment_pct;
+      el("stat-single-mean").textContent = metric(mean, 1, "%");
+      el("stat-single-worst").textContent = metric(r.meta?.worst_attainment_pct, 1, "%");
+      el("stat-single-gap").textContent = Number.isFinite(mean) ? metric(Math.max(0, 100 - mean), 1, "%") : "N/A";
     }
   }
 
   function sevPill(elNode, label, sev) {
     if (!elNode) return;
-    if (sev === 2) {
+    if (!Number.isFinite(sev)) {
+      elNode.className = "badge";
+      elNode.textContent = label + " · N/A";
+    } else if (sev === 2) {
       elNode.className = "badge badge-danger";
       elNode.textContent = label + ": Violation";
     } else if (sev === 1) {
@@ -403,15 +449,17 @@
     if (rangeEl) rangeEl.value = String(t);
 
     el("exp-step-badge").textContent = (s.timestamps[t] || "00:00") + " · Step " + (t + 1) + " / " + n;
-    sevPill(el("exp-pill-volt"), "Volt", (v.voltage || [])[t] || 0);
-    sevPill(el("exp-pill-therm"), "Thermal", (v.thermal || [])[t] || 0);
-    sevPill(el("exp-pill-clamp"), "Clamp", (v.clamp || [])[t] || 0);
+    const voltages = (v.voltage || []).map((value, i) =>
+      s.v_min_pu?.[i] > 0 && s.v_max_pu?.[i] >= s.v_min_pu[i] ? value : null);
+    sevPill(el("exp-pill-volt"), "Volt", voltages[t]);
+    sevPill(el("exp-pill-therm"), "Thermal", v.thermal?.[t]);
+    sevPill(el("exp-pill-clamp"), "Clamp", v.clamp?.[t]);
 
-    if (el("stat-single-step") && s.obj_pct && s.obj_pct[t] !== undefined) {
-      el("stat-single-step").textContent = Number(s.obj_pct[t]).toFixed(1) + "%";
+    if (el("stat-single-step")) {
+      el("stat-single-step").textContent = metric(s.obj_pct?.[t], 1, "%");
     }
 
-    drawViolationStrip(el("strip-voltage"), v.voltage || [], t);
+    drawViolationStrip(el("strip-voltage"), voltages, t);
     drawViolationStrip(el("strip-thermal"), v.thermal || [], t);
     drawViolationStrip(el("strip-clamp"), v.clamp || [], t);
 
@@ -428,67 +476,39 @@
     const ts = (r.series && r.series.timestamps && r.series.timestamps[t]) || "00:00";
     el("exp-inspector-title").textContent = "Step " + (t + 1) + " (" + ts + ") Bus & DER Dispatch Inspector";
     const rows = (r.der_snapshots && r.der_snapshots[t]) || [];
+    tbody.replaceChildren();
     if (!rows.length) {
-      tbody.innerHTML = '<tr><td colspan="6" class="muted" style="text-align:center;padding:14px;">No DER snapshots available for this step.</td></tr>';
-      return;
+      const cell = tbody.insertRow().insertCell();
+      cell.colSpan = 6;
+      cell.textContent = "No DER snapshots available for this step.";
     }
-    tbody.innerHTML = rows
-      .map((row) => {
-        const stCls =
-          row.status === "violation"
-            ? "badge-danger"
-            : row.status === "clamped" || row.status === "warn"
-            ? "badge-warn"
-            : "badge-ok";
-        const pSign = row.p_kw > 0 ? "+" : "";
-        const qSign = row.q_kvar > 0 ? "+" : "";
-        return (
-          "<tr>" +
-          '<td class="mono">' +
-          escapeHtml(row.bus) +
-          "</td>" +
-          '<td><strong>' +
-          escapeHtml(row.der) +
-          '</strong> <span class="muted" style="font-size:11px;">' +
-          escapeHtml(row.der_type || "") +
-          "</span></td>" +
-          '<td class="mono">[' +
-          Number(row.flex_min_kw).toFixed(2) +
-          ", " +
-          Number(row.flex_max_kw).toFixed(2) +
-          "]</td>" +
-          '<td class="mono">' +
-          pSign +
-          Number(row.p_kw).toFixed(2) +
-          " kW / " +
-          qSign +
-          Number(row.q_kvar).toFixed(2) +
-          " kvar</td>" +
-          '<td class="mono">' +
-          Number(row.v_pu).toFixed(4) +
-          " pu</td>" +
-          '<td><span class="badge ' +
-          stCls +
-          '">' +
-          escapeHtml(row.status) +
-          "</span></td>" +
-          "</tr>"
-        );
-      })
-      .join("");
+    for (const row of rows) {
+      const tr = tbody.insertRow();
+      const tone = row.status === "violation" ? "danger" : ["clamped", "warn"].includes(row.status) ? "warn" : "ok";
+      const signed = v => (v > 0 ? "+" : "") + metric(v, 2);
+      tr.insertCell().textContent = row.bus;
+      tr.insertCell().append(node("strong", "", row.der), node("span", "muted", " " + (row.der_type || "")));
+      tr.insertCell().textContent = "[" + metric(row.flex_min_kw, 2) + ", " + metric(row.flex_max_kw, 2) + "]";
+      tr.insertCell().textContent = signed(row.p_kw) + " kW / " + signed(row.q_kvar) + " kvar";
+      tr.insertCell().textContent = metric(row.v_pu, 4, " pu");
+      tr.insertCell().append(node("span", "badge badge-" + tone, row.status));
+    }
   }
-
-  // ── Canvas Renderers (HiDPI, Click-to-Scrub) ──
 
   function prepCanvas(canvas) {
     if (!canvas) return null;
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
     const w = Math.max(240, Math.floor(rect.width || 600));
-    const h = Math.max(20, Math.floor(canvas.getAttribute("height") || 180));
-    if (canvas.width !== w * dpr || canvas.height !== h * dpr) {
-      canvas.width = w * dpr;
-      canvas.height = h * dpr;
+    // Setting canvas.height also changes the HTML attribute. Keep the
+    // original logical size across repeated solves and scrubber redraws.
+    canvas.dataset.logicalHeight ??= canvas.getAttribute("height") || "180";
+    const h = Math.max(20, Math.floor(canvas.dataset.logicalHeight));
+    canvas.style.height = h + "px";
+    const width = Math.round(w * dpr), height = Math.round(h * dpr);
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
     }
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -505,7 +525,7 @@
 
     for (let i = 0; i < n; i++) {
       const s = sevArr[i];
-      ctx.fillStyle = s === 2 ? "#dc2626" : s === 1 ? "#f59e0b" : "#bbf7d0";
+      ctx.fillStyle = !Number.isFinite(s) ? "#cbd5e1" : s === 2 ? "#dc2626" : s === 1 ? "#f59e0b" : "#bbf7d0";
       ctx.fillRect(i * cellW, 2, Math.max(1, cellW - (n > 140 ? 0.2 : 0.8)), h - 4);
     }
     // Active scrubber marker
@@ -577,12 +597,17 @@
     // Shaded shortfall gap between 100% ideal and achieved curve
     ctx.save();
     ctx.fillStyle = "rgba(239, 68, 68, 0.12)";
-    ctx.beginPath();
-    ctx.moveTo(xAt(0), yAt(100));
-    for (let i = 0; i < n; i++) ctx.lineTo(xAt(i), yAt(objPct[i]));
-    ctx.lineTo(xAt(n - 1), yAt(100));
-    ctx.closePath();
-    ctx.fill();
+    for (let i = 1; i < n; i++) {
+      const values = [100, 100, objPct[i], objPct[i - 1]];
+      if (!values.every(Number.isFinite)) continue;
+      ctx.beginPath();
+      ctx.moveTo(xAt(i - 1), yAt(values[0]));
+      ctx.lineTo(xAt(i), yAt(values[1]));
+      ctx.lineTo(xAt(i), yAt(values[2]));
+      ctx.lineTo(xAt(i - 1), yAt(values[3]));
+      ctx.closePath();
+      ctx.fill();
+    }
     ctx.restore();
 
     // 100% desired ideal dashed line
@@ -602,8 +627,9 @@
     ctx.beginPath();
     for (let i = 0; i < n; i++) {
       const x = xAt(i);
+      if (!Number.isFinite(objPct[i])) continue;
       const y = yAt(objPct[i]);
-      if (i === 0) ctx.moveTo(x, y);
+      if (!Number.isFinite(objPct[i - 1])) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
     ctx.stroke();
@@ -620,11 +646,12 @@
     const ph = h - pad.t - pad.b;
     const n = algoKw.length;
 
-    const allVals = baseKw.concat(algoKw, targetKw);
+    const allVals = baseKw.concat(algoKw, targetKw).filter(Number.isFinite);
+    if (!allVals.length) return;
     let yMin = Math.min.apply(null, allVals);
     let yMax = Math.max.apply(null, allVals);
     const span = Math.max(1, yMax - yMin);
-    yMin = Math.max(0, yMin - 0.1 * span);
+    yMin -= 0.1 * span;
     yMax = yMax + 0.12 * span;
 
     const xAt = (i) => pad.l + (n > 1 ? (pw * i) / (n - 1) : 0);
@@ -640,8 +667,9 @@
       ctx.beginPath();
       for (let i = 0; i < arr.length; i++) {
         const x = xAt(i);
+        if (!Number.isFinite(arr[i])) continue;
         const y = yAt(arr[i]);
-        if (i === 0) ctx.moveTo(x, y);
+        if (!Number.isFinite(arr[i - 1])) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       }
       ctx.stroke();
@@ -681,8 +709,11 @@
     const ph = h - pad.t - pad.b;
     const n = vMedArr.length;
 
-    const yMin = Math.min(0.93, Math.min.apply(null, vMinArr) - 0.008);
-    const yMax = Math.max(1.07, Math.max.apply(null, vMaxArr) + 0.008);
+    const lows = vMinArr.filter(Number.isFinite);
+    const highs = vMaxArr.filter(Number.isFinite);
+    if (!lows.length || !highs.length) return;
+    const yMin = Math.min(0.93, Math.min(...lows) - 0.008);
+    const yMax = Math.max(1.07, Math.max(...highs) + 0.008);
     const xAt = (i) => pad.l + (n > 1 ? (pw * i) / (n - 1) : 0);
     const yAt = (v) => pad.t + ph * (1 - (v - yMin) / Math.max(1e-6, yMax - yMin));
 
@@ -691,18 +722,17 @@
     // Min-Max shaded envelope
     ctx.save();
     ctx.fillStyle = "rgba(14, 165, 233, 0.16)";
-    ctx.beginPath();
-    for (let i = 0; i < n; i++) {
-      const x = xAt(i);
-      const y = yAt(vMaxArr[i]);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+    for (let i = 1; i < n; i++) {
+      const values = [vMaxArr[i - 1], vMaxArr[i], vMinArr[i], vMinArr[i - 1]];
+      if (!values.every(Number.isFinite)) continue;
+      ctx.beginPath();
+      ctx.moveTo(xAt(i - 1), yAt(values[0]));
+      ctx.lineTo(xAt(i), yAt(values[1]));
+      ctx.lineTo(xAt(i), yAt(values[2]));
+      ctx.lineTo(xAt(i - 1), yAt(values[3]));
+      ctx.closePath();
+      ctx.fill();
     }
-    for (let i = n - 1; i >= 0; i--) {
-      ctx.lineTo(xAt(i), yAt(vMinArr[i]));
-    }
-    ctx.closePath();
-    ctx.fill();
     ctx.restore();
 
     // ANSI ±5% dashed lines (0.95 & 1.05 pu)
@@ -725,8 +755,9 @@
     ctx.beginPath();
     for (let i = 0; i < n; i++) {
       const x = xAt(i);
+      if (!Number.isFinite(vMedArr[i])) continue;
       const y = yAt(vMedArr[i]);
-      if (i === 0) ctx.moveTo(x, y);
+      if (!Number.isFinite(vMedArr[i - 1])) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
     ctx.stroke();
@@ -796,6 +827,7 @@
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        version: 1,
         algorithm_id: schema.id,
         name: name,
         params: ensureDefaultParams(schema),
@@ -820,11 +852,18 @@
   // ── Initialization & Event Bindings ──
 
   function init() {
+    el("btn-exp-refresh").addEventListener("click", () => loadSchemas(true));
+    for (const id of ["exp-feeder-dss", "exp-fleet-config", "exp-steps"]) {
+      el(id).addEventListener("change", invalidate);
+    }
+    window.addEventListener("pagehide", () => state.controller?.abort());
     el("btn-exp-run").addEventListener("click", runExplorer);
 
     el("btn-exp-reset-params").addEventListener("click", () => {
       const schema = activeSchema();
       if (!schema) return;
+      invalidate();
+      el("exp-saved-config").value = "";
       delete state.paramsByAlgo[schema.id];
       ensureDefaultParams(schema);
       renderParamsPanel();
@@ -832,7 +871,7 @@
 
     el("exp-saved-config").addEventListener("change", (ev) => {
       const id = ev.target.value;
-      const cfg = state.savedConfigs.find((c) => c.id === id);
+      const cfg = state.savedConfigs.find((c) => c.id === id && c.algorithm_id === state.activeAlgoId);
       if (!cfg) return;
       state.paramsByAlgo[cfg.algorithm_id] = Object.assign({}, cfg.params || {});
       renderParamsPanel();
@@ -842,7 +881,10 @@
     el("btn-exp-save-open").addEventListener("click", openSaveModal);
     el("btn-exp-save-close").addEventListener("click", closeSaveModal);
     el("btn-exp-save-cancel").addEventListener("click", closeSaveModal);
-    el("btn-exp-save-confirm").addEventListener("click", saveCurrentConfig);
+    el("btn-exp-save-confirm").addEventListener("click", () => saveCurrentConfig().catch(err => {
+      el("exp-modal-error").textContent = err.message;
+      el("exp-modal-error").style.display = "block";
+    }));
 
     el("exp-scrubber-range").addEventListener("input", (ev) => {
       stopPlayback();
@@ -888,10 +930,7 @@
       if (state.result) renderStepState();
     });
 
-    loadSchemas(false).catch((err) => {
-      const bar = el("exp-algo-tabs");
-      if (bar) bar.innerHTML = '<span style="color:var(--danger);">' + escapeHtml(err.message) + "</span>";
-    });
+    loadSchemas(false);
   }
 
   document.addEventListener("DOMContentLoaded", init);

@@ -2,9 +2,10 @@
 <header class="page-header">
   <div>
     <h1>Grid Service Algorithm Explorer</h1>
-    <p class="page-subtitle" id="exp-header-subtitle">Headless OpenDSS + 100% <code>dhw-event-gen</code> algorithm sandbox — tune schema-driven weights and inspect 24h constraint trade-offs directly on the feeder.</p>
+    <p class="page-subtitle" id="exp-header-subtitle">Tune service parameters and inspect performance on the selected feeder and fleet.</p>
   </div>
   <div class="header-actions" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+    <button type="button" id="btn-exp-refresh" class="btn btn-sm">Refresh / Retry Schemas</button>
     <select id="exp-saved-config" class="inline-input" style="min-width:190px;" aria-label="Saved configuration">
       <option value="">Saved Configurations…</option>
     </select>
@@ -17,6 +18,8 @@
   <!-- Algorithm Tabs & Feeder/Fleet Context Bar -->
   <section class="panel" aria-label="Algorithm selector and feeder context">
     <div class="panel-body" style="display:flex;flex-direction:column;gap:12px;">
+      <div id="exp-schema-error" role="alert" hidden></div>
+      <div id="exp-config-error" role="alert" hidden></div>
       <div id="exp-algo-tabs" class="exp-tab-bar" role="tablist" aria-label="Grid service algorithms">
         <span class="muted">Loading Python algorithm schemas…</span>
       </div>
@@ -28,13 +31,13 @@
             {{range .Feeders}}
               <option value="{{.RelPath}}" {{if eq .RelPath $.DefaultFeeder}}selected{{end}}>{{.Name}} ({{.RelPath}})</option>
             {{end}}
-            <option value="">Synthetic Residential Feeder (Fallback)</option>
+            <option value="synthetic">Synthetic Residential Feeder</option>
           </select>
         </div>
         <div class="exp-context-field">
           <label for="exp-fleet-config">DER Fleet Topology</label>
           <select id="exp-fleet-config" class="inline-input">
-            <option value="auto" selected>Auto Residential Fleet (100% dhw-event-gen)</option>
+            <option value="auto" selected>Automatic residential fleet</option>
             {{range .TopologyFiles}}
               <option value="{{.}}">{{.}}</option>
             {{end}}
@@ -56,8 +59,9 @@
     </div>
   </section>
 
+  <div id="exp-status" role="status" aria-live="polite"></div>
   <!-- 4-Card KPI Strip -->
-  <section class="kpi-grid" aria-label="Explorer KPIs">
+  <section data-result class="kpi-grid" aria-label="Explorer KPIs">
     <div class="kpi-card">
       <div class="kpi-label">Feeder &amp; Fleet Context</div>
       <div class="kpi-value" id="kpi-feeder-main">—</div>
@@ -76,15 +80,15 @@
     <div class="kpi-card">
       <div class="kpi-label">Objective Attainment</div>
       <div class="kpi-value" id="kpi-obj-main">—</div>
-      <div class="kpi-sub" id="kpi-obj-sub">24h mean vs. worst timestep</div>
+      <div class="kpi-sub" id="kpi-obj-sub">Horizon mean vs. worst timestep</div>
     </div>
   </section>
 
   <!-- Constraint Violation Strip (24h Clickable Timelines) -->
-  <section class="panel" aria-label="24-hour constraint violation strip">
+  <section data-result class="panel" aria-label="Constraint violation strip">
     <div class="panel-header">
       <div>
-        <h2 class="panel-title">Constraint Violation Strip (24h Horizon)</h2>
+        <h2 class="panel-title">Constraint Violation Strip</h2>
         <span style="font-size:12px;color:var(--text-secondary);">Click any tick to jump the scrubber straight to that timestep.</span>
       </div>
       <div style="display:flex;gap:10px;align-items:center;font-size:11.5px;color:var(--text-secondary);">
@@ -135,7 +139,7 @@
     </aside>
 
     <!-- Right Column: Scrubber + Attainment + Charts + Step Inspector -->
-    <div class="exp-right-stack">
+    <div data-result class="exp-right-stack">
       <!-- Step-by-Step Scrubber -->
       <section class="panel" aria-label="Step-by-step timestep scrubber">
         <div class="panel-body exp-scrubber-bar">
@@ -194,7 +198,7 @@
             </div>
             <div class="exp-summary-grid">
               <div class="exp-mini-stat">
-                <div class="exp-mini-label">24h Mean Attainment</div>
+                <div class="exp-mini-label">Horizon Mean Attainment</div>
                 <div class="exp-mini-val mono" id="stat-single-mean">—</div>
               </div>
               <div class="exp-mini-stat">

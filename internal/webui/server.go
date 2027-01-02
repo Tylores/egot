@@ -29,6 +29,26 @@ import (
 //go:embed static/* static/vendor/* templates/*.html
 var embeddedAssets embed.FS
 
+// Marshal before committing the status so unsupported numbers never produce
+// a successful response with an empty or partial payload.
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		slog.Error("encode Workbench JSON", "error", err)
+		status = http.StatusInternalServerError
+		data = []byte(`{"error":"Could not encode Workbench response"}`)
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if _, err := w.Write(append(data, '\n')); err != nil {
+		slog.Debug("write Workbench JSON", "error", err)
+	}
+}
+
+func writeJSONError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
 // Options configures a Workbench server instance.
 type Options struct {
 	RepoRoot       string
@@ -328,9 +348,8 @@ func (wb *Workbench) registerRoutes() {
 	mux.HandleFunc("POST /ui/api/ders/regen-certs", wb.topologyEdit(wb.handleDERRegenCerts))
 	mux.HandleFunc("GET /ui/api/ders/cert-progress", func(w http.ResponseWriter, r *http.Request) {
 		done, total := wb.Configs.CertificateProgress()
-		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(map[string]int64{"done": done, "total": total})
+		writeJSON(w, http.StatusOK, map[string]int64{"done": done, "total": total})
 	})
 	mux.HandleFunc("POST /ui/api/ders/houses/upsert", wb.topologyEdit(wb.handleHouseUpsert))
 	mux.HandleFunc("POST /ui/api/ders/houses/delete", wb.topologyEdit(wb.handleHouseDelete))
@@ -942,8 +961,7 @@ func (wb *Workbench) handleDERDistribute(w http.ResponseWriter, r *http.Request)
 	}
 
 	if wantsJSON {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(distributeResponsePayload{
+		writeJSON(w, http.StatusOK, distributeResponsePayload{
 			TopologyPath: savedRel,
 			Summary:      summary,
 			Distribution: *doc.Distribution,
