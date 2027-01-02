@@ -16,6 +16,7 @@ dependencies = [
 ]
 
 [dependency-groups]
+browser = ["pytest-playwright>=0.6.2"]
 dev = [
     "lxml>=5.0.0",
     "pytest>=8.3.0",

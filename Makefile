@@ -1,5 +1,5 @@
 .PHONY: build-server build-client run-server test test-unit test-integration \
-	uv-sync test-python lint-python fetch-ieee-schemas validate-xsd \
+	uv-sync test-python test-webui-browser lint-python fetch-ieee-schemas validate-xsd \
 	ssl-refresh help
 
 BIN_DIR      := ./bin
@@ -46,6 +46,9 @@ test-integration:
 uv-sync:
 	@$(UV) sync
 
+test-webui-browser:
+	@$(UV) run --group browser pytest -v -s scripts/test_webui_browser.py
+
 test-python:
 	@$(UV) run pytest
 
@@ -85,6 +88,7 @@ help:
 	@echo "Python (uv) & IEEE 2030.5-2023 XSD Validation:"
 	@echo "  make uv-sync             - Sync Python environment from pyproject.toml / uv.lock"
 	@echo "  make test-python         - Run Python pytest suite via uv"
+	@echo "  make test-webui-browser  - Run headless Workbench regressions (requires Chromium)"
 	@echo "  make lint-python         - Lint scripts/ with ruff via uv"
 	@echo "  make fetch-ieee-schemas  - Download IEEE 2030.5-2023 sep.xsd & sep_wadl.xml into .cache/"
 	@echo "  make validate-xsd        - Fetch IEEE 2030.5-2023 schemas and run CGO-free lxml XSD tests"
