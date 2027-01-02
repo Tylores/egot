@@ -3684,6 +3684,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         default=3600,
         help="Client-side MUP MirrorReadingSet batching interval in seconds (default: 3600 = hourly; supports 300, 900, 3600, 86400).",
     )
+    parser.add_argument(
+        "--defer-privacy", action="store_true",
+        help="Leave privacy analysis to the caller after exporting live run artifacts.",
+    )
     parser.add_argument("--interval-rates", type=json.loads, default=[], help="JSON array of settlement interval rate overrides")
     return parser.parse_args(argv)
 
@@ -3737,7 +3741,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     del sim, topology, circuit
     from dhw_coupling import clear_dhw_schedule_cache
     clear_dhw_schedule_cache()
-    postprocess_privacy(summary)
+    if not args.defer_privacy:
+        postprocess_privacy(summary)
     return 0
 
 

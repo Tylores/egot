@@ -26,6 +26,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -484,11 +485,14 @@ func TestPreRunCleanSlateReset(t *testing.T) {
 	}
 }
 
+func floatPtr(v float64) *float64 { return &v }
+
 func TestCompareRunsDeltaMathAndCSV(t *testing.T) {
 	baseRun := &webui.RunDetail{
 		Meta: webui.RunMeta{RunID: "run-base", Label: "Baseline", Scenario: "baseline", Status: "completed"},
 		Summary: &webui.RunSummary{
 			Scenario:    "baseline",
+			DERRecords:  []webui.DERRecord{{DERID: "der_0001"}},
 			StepSeconds: 300,
 			StepRecords: []webui.StepRecord{
 				{Step: 0, ISOTime: "2026-12-25T12:00:00Z", BusMinPU: 1.0535, BusAvgPU: 1.0542, BusMaxPU: 1.0550, LossesKW: 10.82, HTTPP95Ms: 3.0},
@@ -502,7 +506,7 @@ func TestCompareRunsDeltaMathAndCSV(t *testing.T) {
 			Scenario:    "volt-var",
 			StepSeconds: 300,
 			DERRecords: []webui.DERRecord{
-				{DERID: "der_0001", ScheduledKWh: 1.25, VerifiedKWh: 1.25, VerifiedKVarh: 0.32, ComplianceRatio: 1.0, BillCreditUSD: 0.375, PPYCreditUSD: 0.375},
+				{DERID: "der_0001", ScheduledKWh: 1.25, VerifiedKWh: 1.25, VerifiedKVarh: 0.32, ComplianceRatio: floatPtr(1.0), BillCreditUSD: 0.375, PPYCreditUSD: 0.375},
 			},
 			StepRecords: []webui.StepRecord{
 				{Step: 0, ISOTime: "2026-12-25T12:00:00Z", BusMinPU: 1.0440, BusAvgPU: 1.0460, BusMaxPU: 1.0480, LossesKW: 8.66, ScheduledKWh: 1.25, VerifiedKWh: 1.25, VerifiedKVarh: -0.32, HTTPP95Ms: 5.5, CumulativeBillCreditUSD: 0.186, CumulativePPYCreditUSD: 0.186},
@@ -515,17 +519,17 @@ func TestCompareRunsDeltaMathAndCSV(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompareRuns: %v", err)
 	}
-	if rep.ExcursionStepsA != 2 || rep.ExcursionStepsB != 0 {
-		t.Errorf("ExcursionSteps A->B = %d->%d, want 2->0", rep.ExcursionStepsA, rep.ExcursionStepsB)
+	if *rep.ExcursionStepsA != 2 || *rep.ExcursionStepsB != 0 {
+		t.Errorf("ExcursionSteps A->B = %d->%d, want 2->0", *rep.ExcursionStepsA, *rep.ExcursionStepsB)
 	}
-	if math.Abs(rep.DeltaMinPU-(0.9560-0.9435)) > 1e-4 {
-		t.Errorf("DeltaMinPU = %f, want +0.0125", rep.DeltaMinPU)
+	if math.Abs(*rep.DeltaMinPU-(0.9560-0.9435)) > 1e-4 {
+		t.Errorf("DeltaMinPU = %f, want +0.0125", *rep.DeltaMinPU)
 	}
-	if rep.MeanLossReductionPct <= 20.0 {
-		t.Errorf("MeanLossReductionPct = %f, expected > 20%%", rep.MeanLossReductionPct)
+	if *rep.MeanLossReductionPct <= 20.0 {
+		t.Errorf("MeanLossReductionPct = %f, expected > 20%%", *rep.MeanLossReductionPct)
 	}
-	if rep.SettledCreditUSDB != 0.375 || rep.ComplianceRatioB != 1.0 {
-		t.Errorf("unexpected settlement/compliance: credit=%f comp=%f", rep.SettledCreditUSDB, rep.ComplianceRatioB)
+	if *rep.SettledCreditUSDB != 0.375 || *rep.ComplianceRatioB != 1.0 {
+		t.Errorf("unexpected settlement/compliance: credit=%f comp=%f", *rep.SettledCreditUSDB, *rep.ComplianceRatioB)
 	}
 
 	csvBytes, err := webui.ExportComparisonCSV(rep)
@@ -614,7 +618,7 @@ func TestWorkbenchAllSixViewsHTTP200(t *testing.T) {
 			StepSeconds:   300,
 			BusVoltagesPU: map[string]float64{"671": 1.005, "632": 1.002},
 			DERRecords: []webui.DERRecord{
-				{DERID: "der_0001", LFDI: lfdi, SFDI: sfdi, Bus: "671", DERType: "pv", KV: 0.24, RatedKW: 6.0, ComplianceRatio: 1.0, BillCreditUSD: credit, PPYCreditUSD: credit},
+				{DERID: "der_0001", LFDI: lfdi, SFDI: sfdi, Bus: "671", DERType: "pv", KV: 0.24, RatedKW: 6.0, ComplianceRatio: floatPtr(1.0), BillCreditUSD: credit, PPYCreditUSD: credit},
 			},
 			StepRecords: []webui.StepRecord{
 				{Step: 0, ISOTime: "2026-12-25T12:00:00Z", BusMinPU: 0.995, BusAvgPU: 1.001, BusMaxPU: 1.005, LossesKW: 9.2, ScheduledKWh: 0.5, VerifiedKWh: 0.5, HTTPP50Ms: 1.8, HTTPP95Ms: 3.4, CumulativeBillCreditUSD: credit / 2, CumulativePPYCreditUSD: credit / 2},
@@ -623,6 +627,9 @@ func TestWorkbenchAllSixViewsHTTP200(t *testing.T) {
 		}
 		sb, _ := json.Marshal(sum)
 		_ = os.WriteFile(filepath.Join(rdir, scenario+"_summary.json"), sb, 0o644)
+		if err := os.WriteFile(filepath.Join(rdir, "traffic_stats.json"), []byte(`{"total_requests":17}`), 0644); err != nil {
+			t.Fatal(err)
+		}
 		_ = os.WriteFile(
 			filepath.Join(rdir, scenario+"_steps.csv"),
 			[]byte("step,bus_min_pu,bus_avg_pu,bus_max_pu,losses_kw,scheduled_kwh,verified_kwh,verified_kvarh,cumulative_bill_credit_usd,cumulative_ppy_credit_usd\n0,0.995,1.001,1.005,9.2,0.5,0.5,0.1,0.18,0.18\n1,0.996,1.002,1.006,9.1,0.5,0.5,0.1,0.375,0.375\n"),
@@ -659,6 +666,12 @@ func TestWorkbenchAllSixViewsHTTP200(t *testing.T) {
 		t.Fatalf("webui.New: %v", err)
 	}
 
+	t.Cleanup(wb.Runs.Close)
+	for _, id := range []string{"20261225-120000-baseline-aa11", "20261225-120500-volt-var-bb22"} {
+		retryPrivacy(t, wb, id)
+		awaitPrivacy(t, wb, id, "completed")
+	}
+
 	wb.Traffic.Record(webui.TrafficEntry{
 		Timestamp: time.Now().UTC(),
 		Method:    "POST",
@@ -689,6 +702,9 @@ func TestWorkbenchAllSixViewsHTTP200(t *testing.T) {
 		{"/ui/static/workbench.css", "--bg-rail"},
 		{"/ui/static/feeder_canvas.js", "EGoTFeederCanvas"},
 		{"/ui/static/charts.js", "EGoTCharts"},
+		{"/ui/api/runs/20261225-120500-volt-var-bb22/steps.csv", "step,bus_min_pu"},
+		{"/ui/api/runs/20261225-120500-volt-var-bb22/summary.json", "volt-var"},
+		{"/ui/api/runs/20261225-120500-volt-var-bb22/traffic_stats.json", `"total_requests":17`},
 		{"/ui/api/runs/20261225-120500-volt-var-bb22/privacy_report.json", `"esi_crowd_blending"`},
 		{"/ui/api/runs/20261225-120500-volt-var-bb22/privacy_table.tex", `\begin{tabular}`},
 		{"/ui/api/compare/export.csv?runA=20261225-120000-baseline-aa11&runB=20261225-120500-volt-var-bb22", "delta_losses_kw"},
@@ -2219,6 +2235,257 @@ func TestExplorerBoundedDiagnostics(t *testing.T) {
 	_, err := em.GetSchemas(t.Context(), true)
 	if err == nil || !strings.Contains(err.Error(), "exit status 7") || len(err.Error()) > 66000 {
 		t.Fatal("missing failure or unbounded diagnostic output")
+	}
+}
+
+func retryPrivacy(t *testing.T, wb *webui.Workbench, id string) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	wb.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/ui/api/runs/"+id+"/privacy/retry", nil))
+	if rec.Code != 303 {
+		t.Errorf("retry privacy: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func awaitPrivacy(t *testing.T, wb *webui.Workbench, id, want string) *webui.RunDetail {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		d, err := wb.Runs.LoadRun(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.PrivacyStatus.Status == want {
+			return d
+		}
+		if time.Now().After(deadline) || d.PrivacyStatus.Status == "failed" {
+			t.Fatalf("want %s, got %+v", want, d.PrivacyStatus)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestCompareCohortAlignmentAndHistograms(t *testing.T) {
+	run := func(seconds int) *webui.RunDetail {
+		return &webui.RunDetail{Meta: webui.RunMeta{Status: "completed", Feeder: "feeder", TopologyPath: "one"},
+			Summary: &webui.RunSummary{StepSeconds: seconds, ClientBackend: "go", DERRecords: []webui.DERRecord{{DERID: "d", HouseID: "h", LFDI: "AB"}},
+				StepRecords: []webui.StepRecord{{Epoch: 120, LossesKW: 60}}}}
+	}
+	for _, seconds := range []int{60, 120} {
+		report, err := webui.CompareRuns(run(seconds), run(seconds))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if report.TotalLossKWhA != float64(seconds)/60 || report.ComplianceRatioB != nil || report.MinPUA != nil || report.ExcursionStepsB != nil || report.LatencyA.P95Ms != nil {
+			t.Fatalf("unexpected integration or invented metrics: %+v", report)
+		}
+	}
+	for reason, change := range map[string]func(*webui.RunDetail){
+		"feeder":    func(d *webui.RunDetail) { d.Meta.Feeder = "another" },
+		"topology":  func(d *webui.RunDetail) { d.Meta.TopologyPath = "another" },
+		"snapshot":  func(d *webui.RunDetail) { d.TopologyHash = "changed" },
+		"cohort":    func(d *webui.RunDetail) { d.Summary.DERRecords[0].HouseID = "another" },
+		"timestep":  func(d *webui.RunDetail) { d.Summary.StepSeconds = 120 },
+		"backend":   func(d *webui.RunDetail) { d.Meta.MockDSS = true },
+		"client":    func(d *webui.RunDetail) { d.Summary.ClientBackend = "python" },
+		"timestamp": func(d *webui.RunDetail) { d.Summary.StepRecords[0].Epoch = 180 },
+		"duplicate": func(d *webui.RunDetail) {
+			d.Summary.StepRecords = append(d.Summary.StepRecords, d.Summary.StepRecords[0])
+		},
+	} {
+		t.Run(reason, func(t *testing.T) {
+			b := run(60)
+			change(b)
+			if _, err := webui.CompareRuns(run(60), b); err == nil {
+				t.Fatal("incompatible comparison accepted")
+			}
+		})
+	}
+	a, b := run(60), run(60)
+	a.Summary.StepRecords = append(a.Summary.StepRecords, webui.StepRecord{Epoch: 180, LossesKW: 3})
+	b.Summary.StepRecords = []webui.StepRecord{
+		{Epoch: 240, ScheduledKWh: 30, VerifiedKWh: 50, CumulativeBillCreditUSD: 100},
+		{Epoch: 120, ScheduledKWh: 2, VerifiedKWh: 1, CumulativeBillCreditUSD: 15, HTTPP95Ms: 2},
+		{Epoch: 60, ScheduledKWh: 50, VerifiedKWh: 80, CumulativeBillCreditUSD: 10},
+		{Epoch: 180, ScheduledKWh: 2, VerifiedKWh: 2, CumulativeBillCreditUSD: 18, HTTPP95Ms: 200},
+	}
+	b.Traffic = &webui.RunTrafficSnapshot{TotalRequests: 100, ByPhase: map[string]*webui.RunPhaseTrafficSnapshot{
+		"a": {Requests: 94, LatencyDistribution: webui.LatencyDistribution{Histogram: map[int64]int{2000: 94}}},
+		"b": {Requests: 6, LatencyDistribution: webui.LatencyDistribution{Histogram: map[int64]int{200000: 6}}},
+	}}
+	r, err := webui.CompareRuns(a, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.AlignedSteps) != 2 || r.VerifiedKWhB != 3 || *r.SettledCreditUSDB != 8 || *r.AlignedSteps[0].CreditUSDB != 5 || r.ComplianceObservations != 2 || *r.ComplianceRatioB != .75 || *r.LatencyB.P95Ms != 200 {
+		t.Fatalf("wrong aligned metrics: %+v", r)
+	}
+	b.Summary.MUPPostRate = 3600
+	r, err = webui.CompareRuns(a, b)
+	if err != nil || r.SettledCreditUSDB != nil || r.DeltaCreditUSD != nil {
+		t.Fatal("attributed final batched settlement to a partial window")
+	}
+}
+
+// G3: the simulation owns traffic_stats.json, even if the ring wraps and is cleared.
+func TestServerAccumulatorAndBackgroundPrivacy(t *testing.T) {
+	root, wb, req := simulationFixture(t, `
+case "$3" in
+  *egot_sim.py)
+    shift 3
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --defer-privacy) deferred=yes ;;
+        --out-dir) dir=$2 ;;
+      esac
+      shift
+    done
+    test "$deferred" = yes || exit 2
+    echo '{"total_requests":42,"latency_us":{"2000":42}}' > "$dir/traffic_stats.json"
+    echo '{"scenario":"baseline","step_seconds":60,"step_records":[{"epoch":60}]}' > "$dir/baseline_summary.json"
+    touch ready
+    while [ ! -e release ]; do sleep 0.02; done ;;
+  *analyze_privacy.py)
+    echo attempt >> attempts
+    if [ ! -e retry ]; then echo "analysis unavailable" >&2; exit 4; fi
+    while [ ! -e publish ]; do sleep 0.02; done
+    echo '{"traffic_source":"observed","totals":{"overall_exposure_ratio":null},"observed_endpoint_activity":{"Operation":{"requests":10,"endpoints":["GET /test"]}},"measured_payload_field_counts":{"Operation":{"power":3}},"identifier_aware":{"der":{"der_count":7,"k_min":1}},"payload_only":{"household":{"esi":{"household_count":5,"k_min":2}}}}' > "$5/privacy_report.json" ;;
+  *) exit 9 ;;
+esac`)
+	t.Cleanup(wb.Runs.Close)
+	touch := func(name string) {
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	meta, err := wb.Runs.StartRun(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := meta.RunID
+	for until := time.Now().Add(5 * time.Second); ; {
+		if _, err := os.Stat(filepath.Join(root, "ready")); err == nil {
+			break
+		}
+		if time.Now().After(until) {
+			t.Fatal("simulation did not start")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for i := 0; i < 2300; i++ {
+		wb.Traffic.Record(webui.TrafficEntry{Phase: webui.PhaseOperation, Method: "GET", Path: "/dcap", LatencyMs: 2.001, Status: 200, RespBytes: 8})
+	}
+	wb.Traffic.Clear()
+	touch("release")
+	failed := awaitPrivacy(t, wb, id, "failed")
+	if !strings.Contains(failed.PrivacyStatus.Error, "analysis unavailable") || wb.Runs.IsRunning() {
+		t.Fatalf("failure not isolated: %+v", failed)
+	}
+	var snapshot webui.RunTrafficSnapshot
+	data, err := os.ReadFile(failed.InspectorSnapshotPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		t.Fatal(err)
+	}
+	if snapshot.TotalRequests != 2300 || snapshot.Histogram[2010] != 2300 || snapshot.RespBytes != 18400 || !snapshot.RingTruncated || snapshot.RingRetained != 0 || snapshot.Source != "server_run_window" {
+		t.Fatalf("bad server snapshot: %+v", snapshot)
+	}
+	for range 5 {
+		if _, err := wb.Runs.LoadRun(id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertAttempts := func(n int) {
+		got, err := os.ReadFile(filepath.Join(root, "attempts"))
+		if err != nil || strings.Count(string(got), "attempt") != n {
+			t.Fatalf("expected %d launches, got %q (%v)", n, got, err)
+		}
+	}
+	assertAttempts(1)
+	touch("retry")
+	var group sync.WaitGroup
+	for range 10 {
+		group.Go(func() { retryPrivacy(t, wb, id) })
+	}
+	group.Wait()
+	awaitPrivacy(t, wb, id, "running")
+	touch("publish")
+	completed := awaitPrivacy(t, wb, id, "completed")
+	assertAttempts(2)
+	wb.Traffic.Clear()
+	data, err = os.ReadFile(completed.TrafficStatsPath)
+	if err != nil || string(data) != "{\"total_requests\":42,\"latency_us\":{\"2000\":42}}\n" {
+		t.Fatalf("worker artifact changed: %s", data)
+	}
+	page := httptest.NewRecorder()
+	wb.Handler().ServeHTTP(page, httptest.NewRequest("GET", "/ui/runs/"+id, nil))
+	for _, label := range []string{"N/A", "power · 3", "GET /test", "Household · payload only", "DER · identifier-aware"} {
+		if !strings.Contains(page.Body.String(), label) {
+			t.Errorf("missing dashboard field %q (status %d)", label, page.Code)
+		}
+	}
+}
+
+func TestIsolatedComparisonExports(t *testing.T) {
+	root := t.TempDir()
+	stubSimulation(t, root, `
+name=$(basename "$5")
+for stem in voltage_losses_comparison energy_settlement protocol_overhead privacy_analysis; do
+  for ext in png eps; do echo "$name" > "$9/$stem.$ext"; done
+done
+echo junk > "$9/unrelated.png"
+sleep 0.1`)
+	wb, err := webui.New(webui.Options{RepoRoot: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"base1", "base2", "service"} {
+		dir := filepath.Join(root, "data/runs", id)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		scenario := "baseline"
+		if id == "service" {
+			scenario = "eim"
+		}
+		for name, body := range map[string]string{
+			"run_meta.json":            fmt.Sprintf(`{"run_id":%q,"scenario":%q,"status":"completed"}`, id, scenario),
+			scenario + "_summary.json": `{"step_seconds":60,"step_records":[{"epoch":60,"bus_min_pu":0.98,"bus_avg_pu":1,"bus_max_pu":1.03}]}`,
+			"privacy_report.json":      `{"traffic_source":"observed"}`,
+		} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var wg sync.WaitGroup
+	for _, id := range []string{"base1", "base2"} {
+		wg.Go(func() {
+			rec := httptest.NewRecorder()
+			wb.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/ui/api/compare/figures.zip?runA="+id+"&runB=service", nil))
+			z, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
+			if err != nil || len(z.File) != 8 {
+				t.Errorf("invalid ZIP: %v, HTTP %d", err, rec.Code)
+				return
+			}
+			for _, f := range z.File {
+				r, err := f.Open()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				data, err := io.ReadAll(r)
+				r.Close()
+				if err != nil || strings.TrimSpace(string(data)) != id {
+					t.Errorf("mixed figures for %s: %s", id, data)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if _, err := os.Stat(filepath.Join(root, "data/runs/service/latex_figures")); !os.IsNotExist(err) {
+		t.Fatal("figures written to shared run directory")
 	}
 }
 

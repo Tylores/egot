@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -230,6 +231,10 @@ type RunMeta struct {
 
 // StepRecord mirrors one step row in <scenario>_summary.json / <scenario>_steps.csv.
 type StepRecord struct {
+	DurationSeconds         *int `json:"duration_seconds,omitempty"`
+	epochPresent            bool
+	missingEnergy           bool
+	missingLatency          bool
 	Step                    int     `json:"step"`
 	Epoch                   int64   `json:"epoch"`
 	ISOTime                 string  `json:"iso_time"`
@@ -255,26 +260,55 @@ type StepRecord struct {
 	HTTPStatusCounts        string  `json:"http_status_counts"`
 }
 
+// Preserve absent telemetry separately from legitimate measured zeros.
+func (s *StepRecord) UnmarshalJSON(data []byte) error {
+	type step StepRecord
+	var decoded step
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	var present struct {
+		Epoch     *int64   `json:"epoch"`
+		Verified  *float64 `json:"verified_kwh"`
+		Scheduled *float64 `json:"scheduled_kwh"`
+		Latency   *float64 `json:"http_p95_ms"`
+	}
+	if err := json.Unmarshal(data, &present); err != nil {
+		return err
+	}
+	*s = StepRecord(decoded)
+	s.epochPresent = present.Epoch != nil
+	s.missingEnergy = present.Verified == nil || present.Scheduled == nil
+	s.missingLatency = present.Latency == nil
+	return nil
+}
+
 // DERRecord mirrors one per-DER verification & settlement record in <scenario>_summary.json.
 type DERRecord struct {
-	DERID           string  `json:"der_id"`
-	LFDI            string  `json:"lfdi"`
-	SFDI            string  `json:"sfdi"`
-	Bus             string  `json:"bus"`
-	DERType         string  `json:"der_type"`
-	KV              float64 `json:"kv"`
-	RatedKW         float64 `json:"rated_kw"`
-	RatedKVar       float64 `json:"rated_kvar"`
-	ScheduledKWh    float64 `json:"scheduled_kwh"`
-	VerifiedKWh     float64 `json:"verified_kwh"`
-	VerifiedKVarh   float64 `json:"verified_kvarh"`
-	ComplianceRatio float64 `json:"compliance_ratio"`
-	BillCreditUSD   float64 `json:"bill_credit_usd"`
-	PPYCreditUSD    float64 `json:"ppy_credit_usd"`
+	HouseID         string   `json:"house_id"`
+	Terminal        string   `json:"terminal"`
+	ApplianceRole   string   `json:"appliance_role"`
+	DERID           string   `json:"der_id"`
+	LFDI            string   `json:"lfdi"`
+	SFDI            string   `json:"sfdi"`
+	Bus             string   `json:"bus"`
+	DERType         string   `json:"der_type"`
+	KV              float64  `json:"kv"`
+	RatedKW         float64  `json:"rated_kw"`
+	RatedKVar       float64  `json:"rated_kvar"`
+	ScheduledKWh    float64  `json:"scheduled_kwh"`
+	VerifiedKWh     float64  `json:"verified_kwh"`
+	VerifiedKVarh   float64  `json:"verified_kvarh"`
+	ComplianceRatio *float64 `json:"compliance_ratio"`
+	BillCreditUSD   float64  `json:"bill_credit_usd"`
+	PPYCreditUSD    float64  `json:"ppy_credit_usd"`
 }
 
 // RunSummary mirrors <scenario>_summary.json emitted by scripts/egot_sim.py.
 type RunSummary struct {
+	MUPPostRate       int                  `json:"mup_post_rate"`
+	ClientBackend     string               `json:"client_backend"`
+	Backend           string               `json:"backend"`
 	Mode              string               `json:"mode"`
 	Scenario          string               `json:"scenario"`
 	Feeder            string               `json:"feeder"`
@@ -294,102 +328,131 @@ type RunSummary struct {
 type PrivacyPhaseRow struct {
 	Phase                   string   `json:"phase"`
 	SEPResources            []string `json:"sep_resources"`
-	EndpointCount           int      `json:"endpoint_count"`
+	EndpointCount           *int     `json:"endpoint_count"`
 	EndpointsHit            []string `json:"endpoints_hit"`
-	RequestCount            int      `json:"request_count"`
-	ReqBytes                int64    `json:"req_bytes"`
-	RespBytes               int64    `json:"resp_bytes"`
-	TotalBytes              int64    `json:"total_bytes"`
-	P50Ms                   float64  `json:"p50_ms"`
-	P95Ms                   float64  `json:"p95_ms"`
+	RequestCount            *int     `json:"request_count"`
+	ReqBytes                *int64   `json:"req_bytes"`
+	RespBytes               *int64   `json:"resp_bytes"`
+	TotalBytes              *int64   `json:"total_bytes"`
+	P50Ms                   *float64 `json:"p50_ms"`
+	P95Ms                   *float64 `json:"p95_ms"`
 	ExposedFields           []string `json:"exposed_fields"`
 	WithheldFields          []string `json:"withheld_fields"`
-	ExposedFieldCount       int      `json:"exposed_field_count"`
-	WithheldFieldCount      int      `json:"withheld_field_count"`
-	ExposedVsWithheldRatio  float64  `json:"exposed_vs_withheld_ratio"`
-	WithheldProtectionRatio float64  `json:"withheld_protection_ratio"`
+	ExposedFieldCount       *int     `json:"exposed_field_count"`
+	WithheldFieldCount      *int     `json:"withheld_field_count"`
+	ExposedVsWithheldRatio  *float64 `json:"exposed_vs_withheld_ratio"`
+	WithheldProtectionRatio *float64 `json:"withheld_protection_ratio"`
 }
 
 // PrivacyOutlierDER identifies a DER standing out in a singleton equivalence class or energy z-score.
 type PrivacyOutlierDER struct {
 	DERID       string   `json:"der_id"`
-	VerifiedKWh float64  `json:"verified_kwh"`
+	VerifiedKWh *float64 `json:"verified_kwh"`
 	Reasons     []string `json:"reasons"`
 }
 
 // PrivacyEquivalenceStats holds k-anonymity and crowd-blending scores for a fleet.
 type PrivacyEquivalenceStats struct {
-	DERCount                 int                 `json:"der_count"`
-	EquivalenceClassCount    int                 `json:"equivalence_class_count"`
-	KMin                     int                 `json:"k_min"`
-	KMedian                  float64             `json:"k_median"`
-	KMean                    float64             `json:"k_mean"`
-	KMax                     int                 `json:"k_max"`
-	ShannonEntropyBits       float64             `json:"shannon_entropy_bits"`
-	WithinClassAnonymityBits float64             `json:"within_class_anonymity_bits"`
-	CrowdBlendingScore       float64             `json:"crowd_blending_score"`
+	HouseholdCount           *int                `json:"household_count"`
+	DERCount                 *int                `json:"der_count"`
+	EquivalenceClassCount    *int                `json:"equivalence_class_count"`
+	KMin                     *int                `json:"k_min"`
+	KMedian                  *float64            `json:"k_median"`
+	KMean                    *float64            `json:"k_mean"`
+	KMax                     *int                `json:"k_max"`
+	ShannonEntropyBits       *float64            `json:"shannon_entropy_bits"`
+	WithinClassAnonymityBits *float64            `json:"within_class_anonymity_bits"`
+	CrowdBlendingScore       *float64            `json:"crowd_blending_score"`
 	ClassSizes               []int               `json:"class_sizes"`
 	OutlierDERs              []PrivacyOutlierDER `json:"outlier_ders"`
-	SingletonOutlierCount    int                 `json:"singleton_outlier_count"`
+	SingletonOutlierCount    *int                `json:"singleton_outlier_count"`
 }
 
 // PrivacyRawVsESI summarizes distinguishability reduction across the IEEE 2030.5 ESI boundary.
 type PrivacyRawVsESI struct {
-	RawEquivalenceClasses int     `json:"raw_equivalence_classes"`
-	ESIEquivalenceClasses int     `json:"esi_equivalence_classes"`
-	ClassCollapseRatio    float64 `json:"class_collapse_ratio"`
-	RawKMin               int     `json:"raw_k_min"`
-	ESIKMin               int     `json:"esi_k_min"`
-	KMinGain              int     `json:"k_min_gain"`
-	RawKMedian            float64 `json:"raw_k_median"`
-	ESIKMedian            float64 `json:"esi_k_median"`
-	KMedianGain           float64 `json:"k_median_gain"`
-	RawEntropyBits        float64 `json:"raw_entropy_bits"`
-	ESIEntropyBits        float64 `json:"esi_entropy_bits"`
-	EntropyReductionBits  float64 `json:"entropy_reduction_bits"`
-	RawOutliers           int     `json:"raw_outliers"`
-	ESIOutliers           int     `json:"esi_outliers"`
+	RawEquivalenceClasses *int     `json:"raw_equivalence_classes"`
+	ESIEquivalenceClasses *int     `json:"esi_equivalence_classes"`
+	ClassCollapseRatio    *float64 `json:"class_collapse_ratio"`
+	RawKMin               *int     `json:"raw_k_min"`
+	ESIKMin               *int     `json:"esi_k_min"`
+	KMinGain              *int     `json:"k_min_gain"`
+	RawKMedian            *float64 `json:"raw_k_median"`
+	ESIKMedian            *float64 `json:"esi_k_median"`
+	KMedianGain           *float64 `json:"k_median_gain"`
+	RawEntropyBits        *float64 `json:"raw_entropy_bits"`
+	ESIEntropyBits        *float64 `json:"esi_entropy_bits"`
+	EntropyReductionBits  *float64 `json:"entropy_reduction_bits"`
+	RawOutliers           *int     `json:"raw_outliers"`
+	ESIOutliers           *int     `json:"esi_outliers"`
 }
 
 // PrivacyTotals aggregates fleet-wide wire and SEP2 field exposure totals.
 type PrivacyTotals struct {
-	UniqueEndpoints      int     `json:"unique_endpoints"`
-	TotalRequests        int     `json:"total_requests"`
-	TotalBytes           int64   `json:"total_bytes"`
-	OverallP50Ms         float64 `json:"overall_p50_ms"`
-	OverallP95Ms         float64 `json:"overall_p95_ms"`
-	TotalExposedFields   int     `json:"total_exposed_fields"`
-	TotalWithheldFields  int     `json:"total_withheld_fields"`
-	OverallExposureRatio float64 `json:"overall_exposure_ratio"`
-	OverallWithheldRatio float64 `json:"overall_withheld_ratio"`
+	UniqueEndpoints      *int     `json:"unique_endpoints"`
+	TotalRequests        *int     `json:"total_requests"`
+	TotalBytes           *int64   `json:"total_bytes"`
+	OverallP50Ms         *float64 `json:"overall_p50_ms"`
+	OverallP95Ms         *float64 `json:"overall_p95_ms"`
+	TotalExposedFields   *int     `json:"total_exposed_fields"`
+	TotalWithheldFields  *int     `json:"total_withheld_fields"`
+	OverallExposureRatio *float64 `json:"overall_exposure_ratio"`
+	OverallWithheldRatio *float64 `json:"overall_withheld_ratio"`
+}
+
+type PrivacyCohort struct {
+	Raw *PrivacyEquivalenceStats `json:"raw"`
+	ESI *PrivacyEquivalenceStats `json:"esi"`
+}
+type PrivacyPayload struct {
+	DER       *PrivacyCohort `json:"der"`
+	Household *PrivacyCohort `json:"household"`
+}
+type PrivacyLinkability struct {
+	DER       *PrivacyEquivalenceStats `json:"der"`
+	Household *PrivacyEquivalenceStats `json:"household"`
+}
+type ObservedActivity struct {
+	Requests  int      `json:"requests"`
+	Endpoints []string `json:"endpoints"`
 }
 
 // PrivacyReport mirrors data/runs/<runID>/privacy_report.json produced by scripts/analyze_privacy.py.
 type PrivacyReport struct {
-	RunID                         string                  `json:"run_id"`
-	Scenario                      string                  `json:"scenario"`
-	Feeder                        string                  `json:"feeder"`
-	DERCount                      int                     `json:"der_count"`
-	Steps                         int                     `json:"steps"`
-	StepSeconds                   int                     `json:"step_seconds"`
-	Totals                        PrivacyTotals           `json:"totals"`
-	PhaseExposure                 []PrivacyPhaseRow       `json:"phase_exposure"`
-	ESICrowdBlending              PrivacyEquivalenceStats `json:"esi_crowd_blending"`
-	RawPhysicalDistinguishability PrivacyEquivalenceStats `json:"raw_physical_distinguishability"`
-	RawVsESIComparison            PrivacyRawVsESI         `json:"raw_vs_esi_comparison"`
+	TrafficSource                 string                      `json:"traffic_source"`
+	SchemaCatalog                 map[string]PrivacyPhaseRow  `json:"schema_catalog"`
+	ObservedActivity              map[string]ObservedActivity `json:"observed_endpoint_activity"`
+	PayloadFields                 map[string]map[string]int   `json:"measured_payload_field_counts"`
+	PayloadOnly                   PrivacyPayload              `json:"payload_only"`
+	IdentifierAware               PrivacyLinkability          `json:"identifier_aware"`
+	QuantizationBins              map[string]float64          `json:"quantization_bins"`
+	RunID                         string                      `json:"run_id"`
+	Scenario                      string                      `json:"scenario"`
+	Feeder                        string                      `json:"feeder"`
+	DERCount                      int                         `json:"der_count"`
+	Steps                         int                         `json:"steps"`
+	StepSeconds                   int                         `json:"step_seconds"`
+	Totals                        PrivacyTotals               `json:"totals"`
+	PhaseExposure                 []PrivacyPhaseRow           `json:"phase_exposure"`
+	ESICrowdBlending              PrivacyEquivalenceStats     `json:"esi_crowd_blending"`
+	RawPhysicalDistinguishability PrivacyEquivalenceStats     `json:"raw_physical_distinguishability"`
+	RawVsESIComparison            PrivacyRawVsESI             `json:"raw_vs_esi_comparison"`
 }
 
 // RunDetail aggregates RunMeta, optional completed RunSummary, PrivacyReport, and recent log lines.
 type RunDetail struct {
-	Meta                RunMeta        `json:"meta"`
-	Summary             *RunSummary    `json:"summary,omitempty"`
-	SummaryPath         string         `json:"summary_path,omitempty"`
-	CSVPath             string         `json:"csv_path,omitempty"`
-	TrafficStatsPath    string         `json:"traffic_stats_path,omitempty"`
-	Privacy             *PrivacyReport `json:"privacy,omitempty"`
-	PrivacyReportPath   string         `json:"privacy_report_path,omitempty"`
-	PrivacyTableTexPath string         `json:"privacy_table_tex_path,omitempty"`
-	LogLines            []string       `json:"log_lines,omitempty"`
+	PrivacyStatus         PrivacyStatus       `json:"privacy_status"`
+	TopologyHash          string              `json:"topology_hash,omitempty"`
+	Traffic               *RunTrafficSnapshot `json:"traffic,omitempty"`
+	InspectorSnapshotPath string              `json:"inspector_snapshot_path,omitempty"`
+	Meta                  RunMeta             `json:"meta"`
+	Summary               *RunSummary         `json:"summary,omitempty"`
+	SummaryPath           string              `json:"summary_path,omitempty"`
+	CSVPath               string              `json:"csv_path,omitempty"`
+	TrafficStatsPath      string              `json:"traffic_stats_path,omitempty"`
+	Privacy               *PrivacyReport      `json:"privacy,omitempty"`
+	PrivacyReportPath     string              `json:"privacy_report_path,omitempty"`
+	PrivacyTableTexPath   string              `json:"privacy_table_tex_path,omitempty"`
+	LogLines              []string            `json:"log_lines,omitempty"`
 }
 
 // RunEvent is broadcast over SSE during active simulation execution.
@@ -406,15 +469,20 @@ type RunEvent struct {
 // RunManager coordinates single-active-run execution of scripts/egot_sim.py and
 // readback of saved runs under data/runs/<runID>/.
 type RunManager struct {
-	mu          sync.RWMutex
-	repoRoot    string
-	runsDir     string
-	serverURL   string
-	operatorURL string
-	caPath      string
-	configs     *ConfigStore
-	traffic     *TrafficBuffer
-	resetFn     func() error
+	privacyMu     sync.Mutex
+	privacyJobs   map[string]context.CancelFunc
+	privacySlot   chan struct{}
+	privacyWG     sync.WaitGroup
+	privacyClosed bool
+	mu            sync.RWMutex
+	repoRoot      string
+	runsDir       string
+	serverURL     string
+	operatorURL   string
+	caPath        string
+	configs       *ConfigStore
+	traffic       *TrafficBuffer
+	resetFn       func() error
 
 	activeMeta   *RunMeta
 	activeCancel context.CancelFunc
@@ -434,7 +502,7 @@ func NewRunManager(
 	configs *ConfigStore,
 	resetFn func() error,
 ) *RunManager {
-	return &RunManager{
+	return &RunManager{privacyJobs: make(map[string]context.CancelFunc), privacySlot: make(chan struct{}, 1),
 		repoRoot:    repoRoot,
 		runsDir:     filepath.Join(repoRoot, "data", "runs"),
 		serverURL:   strings.TrimRight(serverURL, "/"),
@@ -450,7 +518,7 @@ func NewRunManager(
 }
 
 // SetTrafficBuffer attaches the mTLS server TrafficBuffer so completed runs
-// automatically persist authoritative traffic_stats.json snapshots.
+// persist an independent server-side observation of the run window.
 func (rm *RunManager) SetTrafficBuffer(tb *TrafficBuffer) {
 	rm.mu.Lock()
 	rm.traffic = tb
@@ -719,10 +787,13 @@ func (rm *RunManager) StartRun(req RunRequest) (_ *RunMeta, resultErr error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := writeJSONArtifact(runDir, "privacy_status.json", PrivacyStatus{Status: "missing"}); err != nil {
+		return nil, err
+	}
 	if err := writeRunMeta(runDir, &m); err != nil {
 		return nil, fmt.Errorf("prepare run metadata: %w", err)
 	}
-	args := []string{scriptPath, "--mode", "live", "--client-backend", "go", "--dss", absDSS, "--server", rm.serverURL,
+	args := []string{scriptPath, "--defer-privacy", "--mode", "live", "--client-backend", "go", "--dss", absDSS, "--server", rm.serverURL,
 		"--operator-url", rm.operatorURL, "--ca", caAbs, "--topology", snapPath, "--scenario", scenario,
 		"--step-seconds", strconv.Itoa(step), "--mup-post-rate", strconv.Itoa(rate),
 		"--steps", strconv.Itoa(m.Steps), "--workers", strconv.Itoa(m.Workers), "--out-dir", runDir}
@@ -782,6 +853,12 @@ func (rm *RunManager) stopRun(id string) string {
 }
 
 func (rm *RunManager) executeProcess(ctx context.Context, runDir, uv, client string, args []string, logFile *os.File, m RunMeta) {
+	rm.mu.RLock()
+	tb := rm.traffic
+	rm.mu.RUnlock()
+	if tb != nil {
+		tb.beginRun(m.RunID)
+	}
 	var logErr, metaErr error
 	ready := make(chan struct{})
 	writer := &lineWriter{emit: func(line string) {
@@ -819,8 +896,11 @@ func (rm *RunManager) executeProcess(ctx context.Context, runDir, uv, client str
 		writer.flush()
 	}
 	err = errors.Join(err, logErr, metaErr, logFile.Close())
-	if err == nil {
-		rm.postProcessCompletedRun(ctx, runDir, &m)
+	if tb != nil {
+		snapshot := tb.endRun()
+		if saveErr := writeJSONArtifact(runDir, "inspector_snapshot.json", snapshot); saveErr != nil {
+			slog.Error("write server traffic snapshot", "error", saveErr)
+		}
 	}
 	if ctx.Err() != nil {
 		err = ctx.Err()
@@ -832,28 +912,133 @@ func (rm *RunManager) executeProcess(ctx context.Context, runDir, uv, client str
 	rm.finishRun(runDir, "completed", nil)
 }
 
-func (rm *RunManager) postProcessCompletedRun(ctx context.Context, runDir string, meta *RunMeta) {
-	rm.mu.RLock()
-	tb := rm.traffic
-	rm.mu.RUnlock()
+// Privacy status is the publication barrier for the analyzer's two outputs.
+// Readers ignore partially written files while a job is pending or running.
+type PrivacyStatus struct {
+	Status string `json:"status"`
+	Error  string `json:"error,omitempty"`
+}
 
-	if tb != nil {
-		snap := tb.SnapshotSince(meta.StartedAt, meta.RunID)
-		if snap.TotalRequests > 0 {
-			if b, err := json.MarshalIndent(snap, "", "  "); err == nil {
-				_ = os.WriteFile(filepath.Join(runDir, "traffic_stats.json"), append(b, '\n'), 0o644)
-			}
+func writeJSONArtifact(dir, name string, v any) error {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path+".tmp", append(data, '\n'), 0644); err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
+}
+
+func readPrivacy(dir string) (*PrivacyReport, error) {
+	data, err := os.ReadFile(filepath.Join(dir, "privacy_report.json"))
+	if err != nil {
+		return nil, err
+	}
+	var report *PrivacyReport
+	if err := json.Unmarshal(data, &report); err != nil {
+		return nil, err
+	}
+	if report == nil {
+		return nil, errors.New("empty privacy report")
+	}
+	if report.RunID != "" && report.RunID != filepath.Base(dir) {
+		return nil, errors.New("privacy report belongs to a different run")
+	}
+	return report, nil
+}
+
+// Caller holds privacyMu. A running marker without a local job survived a restart.
+func (rm *RunManager) privacyStatus(dir string) PrivacyStatus {
+	var state PrivacyStatus
+	data, err := os.ReadFile(filepath.Join(dir, "privacy_status.json"))
+	if os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(dir, "privacy_report.json")); err == nil {
+			return PrivacyStatus{Status: "completed"}
+		}
+		return PrivacyStatus{Status: "missing"}
+	}
+	if err == nil {
+		err = json.Unmarshal(data, &state)
+	}
+	if err != nil {
+		return PrivacyStatus{"failed", err.Error()}
+	}
+	if (state.Status == "pending" || state.Status == "running") && rm.privacyJobs[dir] == nil {
+		return PrivacyStatus{"failed", "Privacy analysis was interrupted. Retry to regenerate the report."}
+	}
+	return state
+}
+
+func (rm *RunManager) queuePrivacy(dir string, retry bool) error {
+	rm.privacyMu.Lock()
+	defer rm.privacyMu.Unlock()
+	if rm.privacyClosed {
+		return errors.New("Workbench is shutting down")
+	}
+	if rm.privacyJobs[dir] != nil {
+		return nil
+	}
+	state := rm.privacyStatus(dir)
+	if state.Status == "completed" {
+		if _, err := readPrivacy(dir); err == nil {
+			return nil
 		}
 	}
-
-	analyzer := filepath.Join(rm.repoRoot, "scripts", "analyze_privacy.py")
-	if _, err := os.Stat(analyzer); err == nil {
-		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	if state.Status == "failed" && !retry {
+		return nil
+	}
+	if err := writeJSONArtifact(dir, "privacy_status.json", PrivacyStatus{Status: "pending"}); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	rm.privacyJobs[dir] = cancel
+	rm.privacyWG.Add(1)
+	go func() {
+		defer rm.privacyWG.Done()
 		defer cancel()
-		if _, err := runPython(cctx, rm.repoRoot, analyzer, "--run-dir", runDir); err != nil {
-			slog.Warn("privacy analysis failed", "error", err)
+		err := rm.analyzePrivacy(ctx, dir)
+		status := PrivacyStatus{Status: "completed"}
+		if err != nil {
+			status = PrivacyStatus{"failed", err.Error()}
 		}
+		rm.privacyMu.Lock()
+		defer rm.privacyMu.Unlock()
+		if err := writeJSONArtifact(dir, "privacy_status.json", status); err != nil {
+			slog.Error("write privacy status", "dir", dir, "error", err)
+		}
+		delete(rm.privacyJobs, dir)
+	}()
+	return nil
+}
+
+func (rm *RunManager) analyzePrivacy(ctx context.Context, dir string) error {
+	select {
+	case rm.privacySlot <- struct{}{}:
+		defer func() { <-rm.privacySlot }()
+	case <-ctx.Done():
+		return ctx.Err()
 	}
+	if err := writeJSONArtifact(dir, "privacy_status.json", PrivacyStatus{Status: "running"}); err != nil {
+		return err
+	}
+	script := filepath.Join(rm.repoRoot, "scripts", "analyze_privacy.py")
+	if _, err := runPython(ctx, rm.repoRoot, script, "--run-dir", dir); err != nil {
+		return err
+	}
+	_, err := readPrivacy(dir)
+	return err
+}
+
+func (rm *RunManager) Close() {
+	rm.privacyMu.Lock()
+	rm.privacyClosed = true
+	for _, cancel := range rm.privacyJobs {
+		cancel()
+	}
+	rm.privacyMu.Unlock()
+	rm.privacyWG.Wait()
 }
 
 func (rm *RunManager) finishRun(runDir, status string, cause error) {
@@ -880,6 +1065,15 @@ func (rm *RunManager) finishRun(runDir, status string, cause error) {
 			m.Error = errors.Join(cause, fmt.Errorf("save run metadata: %w", err)).Error()
 		}
 	}
+	if m.Status == "completed" {
+		if _, err := os.Stat(filepath.Join(runDir, m.Scenario+"_summary.json")); err == nil {
+			if err := rm.queuePrivacy(runDir, false); err != nil {
+				slog.Error("queue privacy analysis", "error", err)
+			}
+		} else if err := writeJSONArtifact(runDir, "privacy_status.json", PrivacyStatus{"missing", "Run summary unavailable"}); err != nil {
+			slog.Error("write privacy status", "error", err)
+		}
+	}
 	rm.publishLocked("")
 	rm.lastCompleted = m
 	rm.activeMeta = nil
@@ -890,23 +1084,13 @@ func (rm *RunManager) finishRun(runDir, status string, cause error) {
 }
 
 func writeRunMeta(runDir string, meta *RunMeta) error {
-	b, err := json.MarshalIndent(meta, "", "  ")
-	if err != nil {
-		return err
-	}
-	b = append(b, '\n')
-	tmp := filepath.Join(runDir, "run_meta.json.tmp")
-	dst := filepath.Join(runDir, "run_meta.json")
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, dst)
+	return writeJSONArtifact(runDir, "run_meta.json", meta)
 }
 
 // RunDir validates runID and returns its absolute directory path under data/runs/.
 func (rm *RunManager) RunDir(runID string) (string, error) {
 	runID = strings.TrimSpace(runID)
-	if !safeIDPattern.MatchString(runID) {
+	if runID == "." || runID == ".." || !safeIDPattern.MatchString(runID) {
 		return "", fmt.Errorf("invalid run ID %q", runID)
 	}
 	runDir := filepath.Join(rm.runsDir, runID)
@@ -945,15 +1129,11 @@ func (rm *RunManager) ListRuns() []RunMeta {
 
 // LoadRun reads run_meta.json, <scenario>_summary.json, privacy_report.json, and run.log for runID.
 func (rm *RunManager) LoadRun(runID string) (*RunDetail, error) {
-	return rm.loadRun(context.Background(), runID)
-}
-
-func (rm *RunManager) loadRun(ctx context.Context, runID string) (*RunDetail, error) {
 	runID = strings.TrimSpace(runID)
-	if !safeIDPattern.MatchString(runID) {
-		return nil, fmt.Errorf("invalid run ID %q", runID)
+	runDir, err := rm.RunDir(runID)
+	if err != nil {
+		return nil, err
 	}
-	runDir := filepath.Join(rm.runsDir, runID)
 	metaBytes, err := os.ReadFile(filepath.Join(runDir, "run_meta.json"))
 	if err != nil {
 		return nil, fmt.Errorf("run %s not found: %w", runID, err)
@@ -963,45 +1143,75 @@ func (rm *RunManager) loadRun(ctx context.Context, runID string) (*RunDetail, er
 		return nil, fmt.Errorf("decode run_meta.json: %w", err)
 	}
 
+	if meta.RunID != runID || !safeIDPattern.MatchString(meta.Scenario) {
+		return nil, errors.New("invalid run metadata")
+	}
 	detail := &RunDetail{Meta: meta}
 	summaryPath := filepath.Join(runDir, meta.Scenario+"_summary.json")
-	if sumBytes, sErr := os.ReadFile(summaryPath); sErr == nil {
-		var sum RunSummary
-		if json.Unmarshal(sumBytes, &sum) == nil {
-			detail.Summary = &sum
-			detail.SummaryPath = summaryPath
+	if data, err := os.ReadFile(summaryPath); err == nil {
+		var summary RunSummary
+		if err := json.Unmarshal(data, &summary); err != nil {
+			return nil, fmt.Errorf("decode run summary: %w", err)
+		}
+		detail.Summary = &summary
+		detail.SummaryPath = summaryPath
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	snapshot := meta.TopologySnapshot
+	if snapshot == "" {
+		snapshot = "topology_snapshot.json"
+	}
+	if !filepath.IsLocal(snapshot) {
+		return nil, errors.New("invalid topology snapshot path")
+	}
+	if data, err := os.ReadFile(filepath.Join(runDir, snapshot)); err == nil {
+		var doc map[string]any
+		if !json.Valid(data) {
+			return nil, errors.New("invalid topology snapshot JSON")
+		}
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.UseNumber()
+		if err := decoder.Decode(&doc); err != nil {
+			return nil, err
+		}
+		canonical, err := json.Marshal(doc)
+		if err != nil {
+			return nil, err
+		}
+		detail.TopologyHash = fmt.Sprintf("%x", sha256.Sum256(canonical))
+	} else if !os.IsNotExist(err) || meta.TopologySnapshot != "" {
+		return nil, fmt.Errorf("read topology snapshot: %w", err)
+	}
+	artifact := func(name string) string {
+		path := filepath.Join(runDir, name)
+		if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() {
+			return path
+		}
+		return ""
+	}
+	detail.CSVPath = artifact(meta.Scenario + "_steps.csv")
+	detail.InspectorSnapshotPath = artifact("inspector_snapshot.json")
+	detail.TrafficStatsPath = artifact("traffic_stats.json")
+	if detail.TrafficStatsPath != "" {
+		var stats RunTrafficSnapshot
+		if data, err := os.ReadFile(detail.TrafficStatsPath); err == nil && json.Unmarshal(data, &stats) == nil && (stats.RunID == "" || stats.RunID == runID) && stats.Source != "synthetic" && !stats.Synthetic {
+			stats.summarize()
+			detail.Traffic = &stats
 		}
 	}
-	csvPath := filepath.Join(runDir, meta.Scenario+"_steps.csv")
-	if _, cErr := os.Stat(csvPath); cErr == nil {
-		detail.CSVPath = csvPath
-	}
-	trafficPath := filepath.Join(runDir, "traffic_stats.json")
-	if _, tErr := os.Stat(trafficPath); tErr == nil {
-		detail.TrafficStatsPath = trafficPath
-	}
-
-	privPath := filepath.Join(runDir, "privacy_report.json")
-	if _, pErr := os.Stat(privPath); pErr != nil && meta.Status == "completed" && detail.Summary != nil {
-		analyzer := filepath.Join(rm.repoRoot, "scripts", "analyze_privacy.py")
-		if _, aErr := os.Stat(analyzer); aErr == nil {
-			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			defer cancel()
-			if _, err := runPython(cctx, rm.repoRoot, analyzer, "--run-dir", runDir); err != nil {
-				slog.Warn("privacy analysis failed", "error", err)
-			}
+	rm.privacyMu.Lock()
+	detail.PrivacyStatus = rm.privacyStatus(runDir)
+	rm.privacyMu.Unlock()
+	if detail.PrivacyStatus.Status == "completed" {
+		report, err := readPrivacy(runDir)
+		if err != nil {
+			detail.PrivacyStatus = PrivacyStatus{"failed", err.Error()}
+		} else {
+			detail.Privacy = report
+			detail.PrivacyReportPath = artifact("privacy_report.json")
+			detail.PrivacyTableTexPath = artifact("privacy_table.tex")
 		}
-	}
-	if privBytes, pErr := os.ReadFile(privPath); pErr == nil {
-		var pr PrivacyReport
-		if json.Unmarshal(privBytes, &pr) == nil {
-			detail.Privacy = &pr
-			detail.PrivacyReportPath = privPath
-		}
-	}
-	texPath := filepath.Join(runDir, "privacy_table.tex")
-	if _, txErr := os.Stat(texPath); txErr == nil {
-		detail.PrivacyTableTexPath = texPath
 	}
 
 	if f, err := os.Open(filepath.Join(runDir, "run.log")); err == nil {

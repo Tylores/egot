@@ -54,31 +54,32 @@
   {{end}}
 
   {{if .Report}}
+    <p>{{len .Report.AlignedSteps}} matched timestamps · Loss energy {{fmtFloat .Report.TotalLossKWhA 3}} → {{fmtFloat .Report.TotalLossKWhB 3}} kWh · Run-wide HTTP p95 {{optional .Report.LatencyA.P95Ms 2}} → {{optional .Report.LatencyB.P95Ms 2}} ms ({{.Report.RequestsA}} → {{.Report.RequestsB}} requests)</p>
     <div class="kpi-strip">
       <div class="kpi-card">
         <div class="kpi-label">Min Voltage (A → B)</div>
-        <div class="kpi-value">{{fmtFloat .Report.MinPUB 4}} <span style="font-size:13px;">pu</span></div>
-        <div class="kpi-sub">Δ {{fmtSigned .Report.DeltaMinPU 4}} pu (Base {{fmtFloat .Report.MinPUA 4}})</div>
+        <div class="kpi-value">{{optional .Report.MinPUB 4}} <span style="font-size:13px;">pu</span></div>
+        <div class="kpi-sub">Δ {{optionalSigned .Report.DeltaMinPU 4}} pu (Base {{optional .Report.MinPUA 4}})</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">ANSI Excursion Steps</div>
-        <div class="kpi-value">{{.Report.ExcursionStepsA}} → {{.Report.ExcursionStepsB}}</div>
-        <div class="kpi-sub">Outside [0.95, 1.05] pu</div>
+        <div class="kpi-value">{{optionalInt .Report.ExcursionStepsA}} → {{optionalInt .Report.ExcursionStepsB}}</div>
+        <div class="kpi-sub">{{.Report.VoltageObservations}} paired voltage observations · 0.95–1.05 pu</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Mean Loss Change</div>
         <div class="kpi-value">{{fmtSigned .Report.DeltaMeanLossKW 2}} kW</div>
-        <div class="kpi-sub">{{fmtFloat .Report.MeanLossReductionPct 1}}% reduction (Peak {{fmtFloat .Report.PeakLossReductionPct 1}}%)</div>
+        <div class="kpi-sub">{{optional .Report.MeanLossReductionPct 1}}% reduction (Peak {{optional .Report.PeakLossReductionPct 1}}%)</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Verified Energy &amp; Compliance</div>
         <div class="kpi-value">{{fmtFloat .Report.VerifiedKWhB 3}} kWh</div>
-        <div class="kpi-sub">Compliance {{fmtPct .Report.ComplianceRatioB}} · Q={{fmtFloat .Report.VerifiedKVarhB 3}} kvarh</div>
+        <div class="kpi-sub">{{.Report.ComplianceObservations}} scheduled intervals · compliance {{optionalPct .Report.ComplianceRatioB}} · Q={{fmtFloat .Report.VerifiedKVarhB 3}} kvarh</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">Protocol p95 &amp; Credit</div>
-        <div class="kpi-value">${{fmtFloat .Report.SettledCreditUSDB 3}}</div>
-        <div class="kpi-sub">Mean HTTP p95: {{fmtFloat .Report.MeanHTTPP95MsB 1}} ms</div>
+        <div class="kpi-value">{{with .Report.SettledCreditUSDB}}${{fmtFloat . 3}}{{else}}N/A{{end}}</div>
+        <div class="kpi-sub">{{if .Report.SettledCreditUSDB}}Matched credit · p99 {{optional .Report.LatencyB.P99Ms 2}} ms run-wide{{else}}Partial window with end-of-run settlement{{end}}</div>
       </div>
     </div>
 
@@ -101,7 +102,7 @@
         <table class="data-table" id="compare-aligned-table">
           <thead>
             <tr>
-              <th>Step</th>
+              <th>Interval (UTC)</th>
               <th class="right">Base Min/Max (pu)</th>
               <th class="right">Svc Min/Max (pu)</th>
               <th class="right">Δ Min pu</th>
@@ -116,16 +117,16 @@
           <tbody>
             {{range .Report.AlignedSteps}}
             <tr>
-              <td class="mono">S{{.Step}}</td>
-              <td class="right mono">{{fmtFloat .MinPUA 4}} / {{fmtFloat .MaxPUA 4}}</td>
-              <td class="right mono">{{fmtFloat .MinPUB 4}} / {{fmtFloat .MaxPUB 4}}</td>
-              <td class="right mono">{{fmtSigned .DeltaMinPU 4}}</td>
+              <td class="mono">{{.ISOTimeA}} · {{.DurationSeconds}}s</td>
+              <td class="right mono">{{optional .MinPUA 4}} / {{optional .MaxPUA 4}}</td>
+              <td class="right mono">{{optional .MinPUB 4}} / {{optional .MaxPUB 4}}</td>
+              <td class="right mono">{{optionalSigned .DeltaMinPU 4}}</td>
               <td class="right mono">{{fmtFloat .LossesKWA 2}}</td>
               <td class="right mono">{{fmtFloat .LossesKWB 2}}</td>
               <td class="right mono">{{fmtSigned .DeltaLossesKW 2}}</td>
               <td class="right mono">{{fmtFloat .VerifiedKWhB 3}} / {{fmtFloat .VerifiedKVarhB 3}}</td>
-              <td class="right mono">{{fmtFloat .HTTPP95MsB 1}}</td>
-              <td class="right mono" style="font-weight:600;">${{fmtFloat .CreditUSDB 3}}</td>
+              <td class="right mono">{{optional .HTTPP95MsB 1}}</td>
+              <td class="right mono" style="font-weight:600;">{{with .CreditUSDB}}${{fmtFloat . 3}}{{else}}N/A{{end}}</td>
             </tr>
             {{end}}
           </tbody>
@@ -136,20 +137,21 @@
     <script src="/ui/static/charts.js"></script>
     <script>
       (function () {
-        var rows = {{toJSON .Report.AlignedSteps}} || [];
+        var rows = {{toJSON .ChartRows}} || [];
         var labels = rows.map(function (r) { return "S" + (r.step + 1); });
+        const voltageRows = rows;
         window.EGoTCharts.drawLineChart("chart-cmp-voltage", {
-          labels: labels,
+          labels: voltageRows.map(r => r.iso_time_a),
           decimals: 4,
           refLines: [
             { value: 0.95, color: "#d97706", label: "0.95 pu" },
             { value: 1.05, color: "#dc2626", label: "1.05 pu" }
           ],
           series: [
-            { name: "Base Min pu", color: "#94a3b8", dashed: true, values: rows.map(function (r) { return r.min_pu_a; }) },
-            { name: "Svc Min pu", color: "#0d9488", values: rows.map(function (r) { return r.min_pu_b; }) },
-            { name: "Base Max pu", color: "#64748b", dashed: true, values: rows.map(function (r) { return r.max_pu_a; }) },
-            { name: "Svc Max pu", color: "#0284c7", values: rows.map(function (r) { return r.max_pu_b; }) }
+            { name: "Base Min pu", color: "#94a3b8", dashed: true, values: voltageRows.map(function (r) { return r.min_pu_a; }) },
+            { name: "Svc Min pu", color: "#0d9488", values: voltageRows.map(function (r) { return r.min_pu_b; }) },
+            { name: "Base Max pu", color: "#64748b", dashed: true, values: voltageRows.map(function (r) { return r.max_pu_a; }) },
+            { name: "Svc Max pu", color: "#0284c7", values: voltageRows.map(function (r) { return r.max_pu_b; }) }
           ]
         });
         window.EGoTCharts.drawLineChart("chart-cmp-losses", {

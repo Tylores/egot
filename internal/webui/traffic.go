@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -85,16 +86,16 @@ type PhaseStats struct {
 
 // TrafficSummary provides top-level and per-phase latency/volume metrics.
 type TrafficSummary struct {
-	TotalBuffered int          `json:"total_buffered"`
-	FilteredCount int          `json:"filtered_count"`
-	ErrorCount    int          `json:"error_count"`
-	ErrorPct      float64      `json:"error_pct"`
-	P50Ms         float64      `json:"p50_ms"`
-	P95Ms         float64      `json:"p95_ms"`
-	P99Ms         float64      `json:"p99_ms"`
-	TotalReqBytes int64        `json:"total_req_bytes"`
-	TotalRespBytes int64       `json:"total_resp_bytes"`
-	ByPhase       []PhaseStats `json:"by_phase"`
+	TotalBuffered  int          `json:"total_buffered"`
+	FilteredCount  int          `json:"filtered_count"`
+	ErrorCount     int          `json:"error_count"`
+	ErrorPct       float64      `json:"error_pct"`
+	P50Ms          float64      `json:"p50_ms"`
+	P95Ms          float64      `json:"p95_ms"`
+	P99Ms          float64      `json:"p99_ms"`
+	TotalReqBytes  int64        `json:"total_req_bytes"`
+	TotalRespBytes int64        `json:"total_resp_bytes"`
+	ByPhase        []PhaseStats `json:"by_phase"`
 }
 
 // TrafficBuffer is a thread-safe bounded ring buffer of metadata-only TrafficEntry records.
@@ -105,6 +106,7 @@ type TrafficBuffer struct {
 	head    int // index where next item will be written
 	count   int
 	nextID  uint64
+	run     *RunTrafficSnapshot
 
 	subMu sync.Mutex
 	subs  map[uint64]chan TrafficEntry
@@ -144,6 +146,9 @@ func (tb *TrafficBuffer) Record(entry TrafficEntry) TrafficEntry {
 	tb.mu.Lock()
 	tb.nextID++
 	entry.ID = tb.nextID
+	if tb.run != nil {
+		tb.run.add(entry)
+	}
 	tb.entries[tb.head] = entry
 	tb.head = (tb.head + 1) % tb.cap
 	if tb.count < tb.cap {
@@ -320,37 +325,188 @@ func percentileSorted(sorted []float64, pct float64) float64 {
 	return math.Round(sorted[idx]*1000.0) / 1000.0
 }
 
-// RunPhaseTrafficSnapshot holds metadata-only request, byte, latency, and endpoint
-// aggregations for a single ESI lifecycle phase within a completed run.
+// LatencyDistribution uses the worker's inclusive microsecond upper bounds.
+type LatencyDistribution struct {
+	Histogram map[int64]int `json:"latency_us"`
+	MaxMs     *float64      `json:"max_ms"`
+	P50Ms     *float64      `json:"p50_ms"`
+	P95Ms     *float64      `json:"p95_ms"`
+	P99Ms     *float64      `json:"p99_ms"`
+}
+
+func (d *LatencyDistribution) record(ms float64) {
+	if ms < 0 || math.IsNaN(ms) || math.IsInf(ms, 0) || ms > float64(math.MaxInt64)/1e6 {
+		return
+	}
+	us := int64(math.Ceil(ms * 1000))
+	width := int64(1)
+	for us/width >= 1000 {
+		width *= 10
+	}
+	if d.Histogram == nil {
+		d.Histogram = make(map[int64]int)
+	}
+	d.Histogram[(us+width-1)/width*width]++
+	if d.MaxMs == nil || ms > *d.MaxMs {
+		d.MaxMs = &ms
+	}
+}
+
+// Do not estimate percentiles from incomplete histograms or per-step quantiles.
+func (d *LatencyDistribution) summarize(requests int) {
+	d.P50Ms, d.P95Ms, d.P99Ms = nil, nil, nil
+	if requests <= 0 {
+		return
+	}
+	var edges []int64
+	total := 0
+	for edge, n := range d.Histogram {
+		if n < 0 || edge < 0 || n > requests-total {
+			return
+		}
+		total += n
+		edges = append(edges, edge)
+	}
+	if total != requests {
+		return
+	}
+	slices.Sort(edges)
+	rank := func(pct int) *float64 {
+		target := (requests*pct + 99) / 100
+		for _, edge := range edges {
+			target -= d.Histogram[edge]
+			if target <= 0 {
+				ms := float64(edge) / 1000
+				if d.MaxMs != nil {
+					ms = min(ms, *d.MaxMs)
+				}
+				return &ms
+			}
+		}
+		return nil
+	}
+	d.P50Ms, d.P95Ms, d.P99Ms = rank(50), rank(95), rank(99)
+}
+
 type RunPhaseTrafficSnapshot struct {
+	LatencyDistribution
 	Phase           string         `json:"phase"`
 	Requests        int            `json:"requests"`
 	Errors          int            `json:"errors"`
-	P50Ms           float64        `json:"p50_ms"`
-	P95Ms           float64        `json:"p95_ms"`
-	P99Ms           float64        `json:"p99_ms"`
 	ReqBytes        int64          `json:"req_bytes"`
 	RespBytes       int64          `json:"resp_bytes"`
 	TotalBytes      int64          `json:"total_bytes"`
 	UniqueEndpoints int            `json:"unique_endpoints"`
 	Endpoints       map[string]int `json:"endpoints"`
+	EndpointErrors  map[string]int `json:"endpoint_errors"`
 }
 
-// RunTrafficSnapshot is serialized to data/runs/<runID>/traffic_stats.json at the
-// end of a managed simulation run for post-process privacy and overhead analysis.
 type RunTrafficSnapshot struct {
-	RunID         string                             `json:"run_id"`
-	CapturedAt    string                             `json:"captured_at"`
-	TotalRequests int                                `json:"total_requests"`
-	TotalErrors   int                                `json:"total_errors"`
-	ErrorPct      float64                            `json:"error_pct"`
-	P50Ms         float64                            `json:"p50_ms"`
-	P95Ms         float64                            `json:"p95_ms"`
-	P99Ms         float64                            `json:"p99_ms"`
-	ReqBytes      int64                              `json:"req_bytes"`
-	RespBytes     int64                              `json:"resp_bytes"`
-	TotalBytes    int64                              `json:"total_bytes"`
-	ByPhase       map[string]RunPhaseTrafficSnapshot `json:"by_phase"`
+	Synthetic        bool `json:"synthetic,omitempty"`
+	EndpointOverflow int  `json:"endpoint_overflow_requests"`
+	LatencyDistribution
+	RunID         string                              `json:"run_id"`
+	Source        string                              `json:"source"`
+	CapturedAt    string                              `json:"captured_at"`
+	TotalRequests int                                 `json:"total_requests"`
+	TotalErrors   int                                 `json:"total_errors"`
+	ErrorPct      float64                             `json:"error_pct"`
+	ReqBytes      int64                               `json:"req_bytes"`
+	RespBytes     int64                               `json:"resp_bytes"`
+	TotalBytes    int64                               `json:"total_bytes"`
+	ByPhase       map[string]*RunPhaseTrafficSnapshot `json:"by_phase"`
+	RingCapacity  int                                 `json:"ring_capacity"`
+	RingRetained  int                                 `json:"ring_retained"`
+	RingTruncated bool                                `json:"ring_truncated"`
+	firstID       uint64
+}
+
+// Worker snapshots can contain one global histogram or disjoint phase histograms.
+func (s *RunTrafficSnapshot) summarize() {
+	if len(s.Histogram) == 0 {
+		s.Histogram = make(map[int64]int)
+		for _, phase := range s.ByPhase {
+			if phase == nil {
+				continue
+			}
+			for edge, n := range phase.Histogram {
+				s.Histogram[edge] += n
+			}
+		}
+	}
+	s.LatencyDistribution.summarize(s.TotalRequests)
+}
+
+func newSnapshot(id, source string, capacity int) *RunTrafficSnapshot {
+	s := &RunTrafficSnapshot{RunID: id, Source: source, RingCapacity: capacity, ByPhase: make(map[string]*RunPhaseTrafficSnapshot)}
+	for _, ph := range AllESIPhases {
+		s.ByPhase[ph] = &RunPhaseTrafficSnapshot{Phase: ph, Endpoints: make(map[string]int), EndpointErrors: make(map[string]int)}
+	}
+	return s
+}
+
+func (s *RunTrafficSnapshot) add(e TrafficEntry) {
+	ph := s.ByPhase[e.Phase]
+	if ph == nil {
+		ph = s.ByPhase[InferESIPhase(e.Method, e.Path)]
+	}
+	key := strings.TrimSpace(e.Method + " " + NormalizeEndpointPattern(e.Path))
+	if _, known := ph.Endpoints[key]; !known && len(ph.Endpoints) >= 1024 {
+		s.EndpointOverflow++
+		key = "other"
+	}
+	ph.Endpoints[key]++
+	ph.Requests++
+	s.TotalRequests++
+	if e.Status >= 400 {
+		ph.Errors++
+		s.TotalErrors++
+		ph.EndpointErrors[key]++
+	}
+	s.ReqBytes += e.ReqBytes
+	s.RespBytes += e.RespBytes
+	ph.ReqBytes += e.ReqBytes
+	ph.RespBytes += e.RespBytes
+	s.record(e.LatencyMs)
+	ph.record(e.LatencyMs)
+}
+
+func (s *RunTrafficSnapshot) finish() {
+	s.CapturedAt = time.Now().UTC().Format(time.RFC3339)
+	s.TotalBytes = s.ReqBytes + s.RespBytes
+	if s.TotalRequests > 0 {
+		s.ErrorPct = 100 * float64(s.TotalErrors) / float64(s.TotalRequests)
+	}
+	s.summarize()
+	for _, ph := range s.ByPhase {
+		ph.TotalBytes = ph.ReqBytes + ph.RespBytes
+		ph.UniqueEndpoints = len(ph.Endpoints)
+		ph.summarize(ph.Requests)
+	}
+}
+
+// The accumulator covers all server requests completed during this run.
+// Clearing or wrapping the interactive ring only changes its retention metadata.
+func (tb *TrafficBuffer) beginRun(id string) {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+	tb.run = newSnapshot(id, "server_run_window", tb.cap)
+	tb.run.firstID = tb.nextID + 1
+}
+
+func (tb *TrafficBuffer) endRun() *RunTrafficSnapshot {
+	tb.mu.Lock()
+	s := tb.run
+	tb.run = nil
+	for i := 0; i < tb.count; i++ {
+		if tb.entries[(tb.head-1-i+tb.cap)%tb.cap].ID >= s.firstID {
+			s.RingRetained++
+		}
+	}
+	tb.mu.Unlock()
+	s.RingTruncated = s.RingRetained < s.TotalRequests
+	s.finish()
+	return s
 }
 
 // NormalizeEndpointPattern replaces per-device SFDI/MUP path segments with template
@@ -376,86 +532,21 @@ func NormalizeEndpointPattern(rawPath string) string {
 	return "/" + strings.Join(parts, "/")
 }
 
-// SnapshotSince aggregates all buffered traffic entries recorded at or after since
-// into a metadata-only RunTrafficSnapshot suitable for writing to traffic_stats.json.
+// SnapshotSince is a best-effort interactive view of retained traffic.
 func (tb *TrafficBuffer) SnapshotSince(since time.Time, runID string) RunTrafficSnapshot {
+	s := newSnapshot(runID, "inspector_ring", tb.cap)
 	tb.mu.RLock()
-	entries := make([]TrafficEntry, 0, tb.count)
 	for i := 0; i < tb.count; i++ {
-		idx := (tb.head - 1 - i + tb.cap) % tb.cap
-		e := tb.entries[idx]
-		if since.IsZero() || !e.Timestamp.Before(since) {
-			entries = append(entries, e)
+		e := tb.entries[(tb.head-1-i+tb.cap)%tb.cap]
+		if !e.Timestamp.Before(since) {
+			s.add(e)
 		}
 	}
+	s.RingTruncated = tb.nextID > uint64(tb.count)
 	tb.mu.RUnlock()
-
-	snap := RunTrafficSnapshot{
-		RunID:      runID,
-		CapturedAt: time.Now().UTC().Format(time.RFC3339),
-		ByPhase:    make(map[string]RunPhaseTrafficSnapshot, len(AllESIPhases)),
-	}
-
-	allLats := make([]float64, 0, len(entries))
-	phaseLats := make(map[string][]float64, len(AllESIPhases))
-	phaseEps := make(map[string]map[string]int, len(AllESIPhases))
-	phaseWork := make(map[string]*RunPhaseTrafficSnapshot, len(AllESIPhases))
-	for _, ph := range AllESIPhases {
-		phaseEps[ph] = make(map[string]int)
-		phaseWork[ph] = &RunPhaseTrafficSnapshot{
-			Phase:     ph,
-			Endpoints: phaseEps[ph],
-		}
-	}
-
-	for _, e := range entries {
-		ph := e.Phase
-		pw, ok := phaseWork[ph]
-		if !ok {
-			ph = PhaseRegistration
-			pw = phaseWork[ph]
-		}
-		isErr := e.Status >= 400
-		snap.TotalRequests++
-		if isErr {
-			snap.TotalErrors++
-			pw.Errors++
-		}
-		snap.ReqBytes += e.ReqBytes
-		snap.RespBytes += e.RespBytes
-		allLats = append(allLats, e.LatencyMs)
-
-		pw.Requests++
-		pw.ReqBytes += e.ReqBytes
-		pw.RespBytes += e.RespBytes
-		phaseLats[ph] = append(phaseLats[ph], e.LatencyMs)
-		epKey := strings.TrimSpace(e.Method + " " + NormalizeEndpointPattern(e.Path))
-		if epKey != "" {
-			phaseEps[ph][epKey]++
-		}
-	}
-
-	snap.TotalBytes = snap.ReqBytes + snap.RespBytes
-	if snap.TotalRequests > 0 {
-		snap.ErrorPct = math.Round((float64(snap.TotalErrors)/float64(snap.TotalRequests))*100000.0) / 1000.0
-	}
-	sort.Float64s(allLats)
-	snap.P50Ms = percentileSorted(allLats, 50)
-	snap.P95Ms = percentileSorted(allLats, 95)
-	snap.P99Ms = percentileSorted(allLats, 99)
-
-	for _, ph := range AllESIPhases {
-		pw := phaseWork[ph]
-		lats := phaseLats[ph]
-		sort.Float64s(lats)
-		pw.P50Ms = percentileSorted(lats, 50)
-		pw.P95Ms = percentileSorted(lats, 95)
-		pw.P99Ms = percentileSorted(lats, 99)
-		pw.TotalBytes = pw.ReqBytes + pw.RespBytes
-		pw.UniqueEndpoints = len(pw.Endpoints)
-		snap.ByPhase[ph] = *pw
-	}
-	return snap
+	s.RingRetained = s.TotalRequests
+	s.finish()
+	return *s
 }
 
 // InferESIPhase maps an IEEE 2030.5 or operator HTTP method + path to one of the
@@ -530,7 +621,7 @@ func (tb *TrafficBuffer) Middleware(next http.Handler) http.Handler {
 
 		next.ServeHTTP(cw, r)
 
-		elapsedMs := float64(time.Since(start).Microseconds()) / 1000.0
+		elapsedMs := float64(time.Since(start)) / float64(time.Millisecond)
 		var reqBytes int64
 		if cr != nil {
 			reqBytes = cr.BytesRead()
@@ -554,7 +645,7 @@ func (tb *TrafficBuffer) Middleware(next http.Handler) http.Handler {
 			Method:    r.Method,
 			Path:      r.URL.Path,
 			Status:    cw.status,
-			LatencyMs: math.Round(elapsedMs*1000.0) / 1000.0,
+			LatencyMs: elapsedMs,
 			ReqBytes:  reqBytes,
 			RespBytes: cw.bytesWritten,
 			LFDI:      lfdi,

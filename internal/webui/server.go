@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"io/fs"
+	"log/slog"
 	"math"
 	"net"
 	"net/http"
@@ -127,21 +129,38 @@ func (wb *Workbench) NewHTTPServer() *http.Server {
 		IdleTimeout:       120 * time.Second,
 	}
 	srv.RegisterOnShutdown(cancel)
+	srv.RegisterOnShutdown(wb.Runs.Close)
 	srv.RegisterOnShutdown(wb.SmartDS.Close)
 	return srv
 }
 
 func (wb *Workbench) parseTemplates() error {
 	funcMap := template.FuncMap{
-		"toJSON": func(v any) template.JS {
+		"toJSON": func(v any) (template.JS, error) {
 			b, err := json.Marshal(v)
-			if err != nil {
-				return template.JS("null")
-			}
-			return template.JS(b)
+			return template.JS(b), err
 		},
 		"joinStrings": func(items []string, sep string) string {
 			return strings.Join(items, sep)
+		},
+		"optional": optionalFloat,
+		"optionalPct": func(v *float64) string {
+			if v == nil {
+				return "N/A"
+			}
+			return fmt.Sprintf("%.1f%%", 100*(*v))
+		},
+		"optionalSigned": func(v *float64, prec int) string {
+			if v == nil {
+				return "N/A"
+			}
+			return fmt.Sprintf("%+.*f", prec, *v)
+		},
+		"optionalInt": func(v *int) string {
+			if v == nil {
+				return "N/A"
+			}
+			return strconv.Itoa(*v)
 		},
 		"fmtFloat": func(v float64, prec int) string {
 			return strconv.FormatFloat(v, 'f', prec, 64)
@@ -327,6 +346,8 @@ func (wb *Workbench) registerRoutes() {
 	mux.HandleFunc("GET /ui/api/runs/{runID}/steps.csv", wb.handleRunExportCSV)
 	mux.HandleFunc("GET /ui/api/runs/{runID}/summary.json", wb.handleRunExportJSON)
 	mux.HandleFunc("GET /ui/api/runs/{runID}/traffic_stats.json", wb.handleRunExportTrafficJSON)
+	mux.HandleFunc("POST /ui/api/runs/{runID}/privacy/retry", wb.handlePrivacyRetry)
+	mux.HandleFunc("GET /ui/api/runs/{runID}/inspector_snapshot.json", wb.handleInspectorExport)
 	mux.HandleFunc("GET /ui/api/runs/{runID}/privacy_report.json", wb.handleRunExportPrivacyJSON)
 	mux.HandleFunc("GET /ui/api/runs/{runID}/privacy_table.tex", wb.handleRunExportPrivacyTex)
 
@@ -504,7 +525,7 @@ func (wb *Workbench) handleFeedersPage(w http.ResponseWriter, r *http.Request) {
 	selectedRunID := strings.TrimSpace(r.URL.Query().Get("run"))
 	var runSummaryPath string
 	if selectedRunID != "" {
-		if rd, lErr := wb.Runs.loadRun(r.Context(), selectedRunID); lErr == nil {
+		if rd, lErr := wb.Runs.LoadRun(selectedRunID); lErr == nil {
 			runSummaryPath = rd.SummaryPath
 		}
 	}
@@ -557,7 +578,7 @@ func (wb *Workbench) handleFeederGraphAPI(w http.ResponseWriter, r *http.Request
 	topoPath := r.URL.Query().Get("topology")
 	var sumPath string
 	if runID != "" {
-		if rd, err := wb.Runs.loadRun(r.Context(), runID); err == nil {
+		if rd, err := wb.Runs.LoadRun(runID); err == nil {
 			sumPath = rd.SummaryPath
 		}
 	}
@@ -1626,16 +1647,79 @@ func (wb *Workbench) handleTrafficStreamSSE(w http.ResponseWriter, r *http.Reque
 // 5. Measurements, Verification & Settlement (/ui/runs & /ui/runs/{runID})
 // ---------------------------------------------------------------------------
 
+// StepRecord's numeric fields cannot distinguish null from zero. Project
+// only the plotted fields from the source, retaining every time slot.
+type chartStep struct {
+	Step      int      `json:"step"`
+	Epoch     int64    `json:"epoch"`
+	ISOTime   string   `json:"iso_time"`
+	Min       *float64 `json:"bus_min_pu"`
+	Max       *float64 `json:"bus_max_pu"`
+	Avg       *float64 `json:"bus_avg_pu"`
+	Losses    *float64 `json:"losses_kw"`
+	Scheduled *float64 `json:"scheduled_kwh"`
+	Verified  *float64 `json:"verified_kwh"`
+	Reactive  *float64 `json:"verified_kvarh"`
+}
+
+func chartSteps(path string) ([]chartStep, error) {
+	var doc struct {
+		Steps []chartStep `json:"step_records"`
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if err = json.Unmarshal(data, &doc); err != nil {
+		return nil, err
+	}
+	return doc.Steps, nil
+}
+
+type chartPair struct {
+	AlignedStepRow
+	LossA *float64 `json:"losses_kw_a"`
+	LossB *float64 `json:"losses_kw_b"`
+}
+
+func alignedCharts(rep *ComparisonReport, a, b *RunDetail) ([]chartPair, error) {
+	var losses [2]map[string]*float64
+	for i, d := range []*RunDetail{a, b} {
+		steps, err := chartSteps(d.SummaryPath)
+		if err != nil {
+			return nil, err
+		}
+		losses[i] = map[string]*float64{}
+		for _, s := range steps {
+			t := time.Unix(s.Epoch, 0)
+			if s.ISOTime != "" {
+				t, err = time.Parse(time.RFC3339, s.ISOTime)
+				if err != nil {
+					return nil, err
+				}
+			}
+			losses[i][t.UTC().Format(time.RFC3339)] = s.Losses
+		}
+	}
+	rows := make([]chartPair, 0, len(rep.AlignedSteps))
+	for _, r := range rep.AlignedSteps {
+		rows = append(rows, chartPair{r, losses[0][r.ISOTimeA], losses[1][r.ISOTimeB]})
+	}
+	return rows, nil
+}
+
 type runsPageData struct {
+	ChartSteps []chartStep
 	basePageData
-	Runs             []RunMeta
-	SelectedRun      *RunDetail
-	MinPU            float64
-	MaxPU            float64
-	MeanLossKW       float64
-	TotalVerifiedKWh float64
-	FinalBillUSD     float64
-	FinalPPYUSD      float64
+	Runs                []RunMeta
+	SelectedRun         *RunDetail
+	MinPU               *float64
+	VoltageObservations int
+	MaxPU               *float64
+	MeanLossKW          float64
+	TotalVerifiedKWh    float64
+	FinalBillUSD        float64
+	FinalPPYUSD         float64
 }
 
 func (wb *Workbench) handleRunsPage(w http.ResponseWriter, r *http.Request) {
@@ -1645,22 +1729,31 @@ func (wb *Workbench) handleRunsPage(w http.ResponseWriter, r *http.Request) {
 		runID = runs[0].RunID
 	}
 
+	var steps []chartStep
 	var detail *RunDetail
-	var minPU, maxPU, meanLoss, verKWh, billUSD, ppyUSD float64
+	var minPU, maxPU *float64
+	var observations int
+	var meanLoss, verKWh, billUSD, ppyUSD float64
 	if runID != "" && runID != "latest" {
-		if rd, err := wb.Runs.loadRun(r.Context(), runID); err == nil {
+		if rd, err := wb.Runs.LoadRun(runID); err == nil {
 			detail = rd
 			if rd.Summary != nil && len(rd.Summary.StepRecords) > 0 {
+				steps, err = chartSteps(rd.SummaryPath)
+				if err != nil {
+					http.Error(w, "Unable to read chart series", 500)
+					return
+				}
 				sr := rd.Summary.StepRecords
-				minPU = sr[0].BusMinPU
-				maxPU = sr[0].BusMaxPU
 				var sumLoss float64
 				for _, s := range sr {
-					if s.BusMinPU < minPU {
-						minPU = s.BusMinPU
-					}
-					if s.BusMaxPU > maxPU {
-						maxPU = s.BusMaxPU
+					if validVoltage(s) {
+						observations++
+						if minPU == nil || s.BusMinPU < *minPU {
+							minPU = &s.BusMinPU
+						}
+						if maxPU == nil || s.BusMaxPU > *maxPU {
+							maxPU = &s.BusMaxPU
+						}
 					}
 					sumLoss += s.LossesKW
 					verKWh += s.VerifiedKWh
@@ -1680,9 +1773,9 @@ func (wb *Workbench) handleRunsPage(w http.ResponseWriter, r *http.Request) {
 			"Measurements, Verification & Settlement",
 			"Saved OpenDSS co-simulation run charts, MUP telemetry compliance, and settled IEEE 2030.5 Bill/PPY credit ledger.",
 		),
-		Runs:             runs,
-		SelectedRun:      detail,
-		MinPU:            minPU,
+		Runs:        runs,
+		SelectedRun: detail, ChartSteps: steps,
+		MinPU: minPU, VoltageObservations: observations,
 		MaxPU:            maxPU,
 		MeanLossKW:       meanLoss,
 		TotalVerifiedKWh: verKWh,
@@ -1694,7 +1787,7 @@ func (wb *Workbench) handleRunsPage(w http.ResponseWriter, r *http.Request) {
 
 func (wb *Workbench) handleRunExportCSV(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("runID")
-	rd, err := wb.Runs.loadRun(r.Context(), runID)
+	rd, err := wb.Runs.LoadRun(runID)
 	if err != nil || rd.CSVPath == "" {
 		http.Error(w, "run CSV not found", http.StatusNotFound)
 		return
@@ -1706,7 +1799,7 @@ func (wb *Workbench) handleRunExportCSV(w http.ResponseWriter, r *http.Request) 
 
 func (wb *Workbench) handleRunExportJSON(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("runID")
-	rd, err := wb.Runs.loadRun(r.Context(), runID)
+	rd, err := wb.Runs.LoadRun(runID)
 	if err != nil || rd.SummaryPath == "" {
 		http.Error(w, "run summary JSON not found", http.StatusNotFound)
 		return
@@ -1718,7 +1811,7 @@ func (wb *Workbench) handleRunExportJSON(w http.ResponseWriter, r *http.Request)
 
 func (wb *Workbench) handleRunExportTrafficJSON(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("runID")
-	rd, err := wb.Runs.loadRun(r.Context(), runID)
+	rd, err := wb.Runs.LoadRun(runID)
 	if err != nil || rd.TrafficStatsPath == "" {
 		http.Error(w, "run traffic_stats.json not found", http.StatusNotFound)
 		return
@@ -1728,9 +1821,37 @@ func (wb *Workbench) handleRunExportTrafficJSON(w http.ResponseWriter, r *http.R
 	http.ServeFile(w, r, rd.TrafficStatsPath)
 }
 
+func (wb *Workbench) handlePrivacyRetry(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("runID")
+	detail, err := wb.Runs.LoadRun(id)
+	if err != nil {
+		http.Error(w, err.Error(), 404)
+		return
+	}
+	if detail.Meta.Status != "completed" || detail.Summary == nil {
+		http.Error(w, "Privacy analysis requires a completed run with a summary.", 409)
+		return
+	}
+	if err := wb.Runs.queuePrivacy(filepath.Dir(detail.SummaryPath), true); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	http.Redirect(w, r, "/ui/runs/"+id, http.StatusSeeOther)
+}
+
+func (wb *Workbench) handleInspectorExport(w http.ResponseWriter, r *http.Request) {
+	d, err := wb.Runs.LoadRun(r.PathValue("runID"))
+	if err != nil || d.InspectorSnapshotPath == "" {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Disposition", `attachment; filename="inspector_snapshot.json"`)
+	http.ServeFile(w, r, d.InspectorSnapshotPath)
+}
+
 func (wb *Workbench) handleRunExportPrivacyJSON(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("runID")
-	rd, err := wb.Runs.loadRun(r.Context(), runID)
+	rd, err := wb.Runs.LoadRun(runID)
 	if err != nil || rd.PrivacyReportPath == "" {
 		http.Error(w, "run privacy_report.json not found", http.StatusNotFound)
 		return
@@ -1742,7 +1863,7 @@ func (wb *Workbench) handleRunExportPrivacyJSON(w http.ResponseWriter, r *http.R
 
 func (wb *Workbench) handleRunExportPrivacyTex(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("runID")
-	rd, err := wb.Runs.loadRun(r.Context(), runID)
+	rd, err := wb.Runs.LoadRun(runID)
 	if err != nil || rd.PrivacyTableTexPath == "" {
 		http.Error(w, "run privacy_table.tex not found", http.StatusNotFound)
 		return
@@ -1757,6 +1878,7 @@ func (wb *Workbench) handleRunExportPrivacyTex(w http.ResponseWriter, r *http.Re
 // ---------------------------------------------------------------------------
 
 type comparePageData struct {
+	ChartRows []chartPair
 	basePageData
 	Runs         []RunMeta
 	RunAID       string
@@ -1788,11 +1910,12 @@ func (wb *Workbench) handleComparePage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	var charts []chartPair
 	var report *ComparisonReport
 	var cmpErr string
 	if runAID != "" && runBID != "" {
-		rdA, errA := wb.Runs.loadRun(r.Context(), runAID)
-		rdB, errB := wb.Runs.loadRun(r.Context(), runBID)
+		rdA, errA := wb.Runs.LoadRun(runAID)
+		rdB, errB := wb.Runs.LoadRun(runBID)
 		switch {
 		case errA != nil:
 			cmpErr = errA.Error()
@@ -1803,7 +1926,12 @@ func (wb *Workbench) handleComparePage(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				cmpErr = err.Error()
 			} else {
-				report = rep
+				charts, err = alignedCharts(rep, rdA, rdB)
+				if err != nil {
+					cmpErr = err.Error()
+				} else {
+					report = rep
+				}
 			}
 		}
 	}
@@ -1815,10 +1943,10 @@ func (wb *Workbench) handleComparePage(w http.ResponseWriter, r *http.Request) {
 			"Baseline vs. Grid Service Comparison",
 			"Apples-to-apples OpenDSS voltage, feeder loss, compliance, HTTP p95 latency, and IEEE 2030.5 settlement comparison.",
 		),
-		Runs:         runs,
-		RunAID:       runAID,
-		RunBID:       runBID,
-		Report:       report,
+		Runs:   runs,
+		RunAID: runAID,
+		RunBID: runBID,
+		Report: report, ChartRows: charts,
 		CompareError: cmpErr,
 	}
 	wb.renderPage(w, "compare", data)
@@ -1827,8 +1955,8 @@ func (wb *Workbench) handleComparePage(w http.ResponseWriter, r *http.Request) {
 func (wb *Workbench) handleCompareExportCSV(w http.ResponseWriter, r *http.Request) {
 	runAID := r.URL.Query().Get("runA")
 	runBID := r.URL.Query().Get("runB")
-	rdA, errA := wb.Runs.loadRun(r.Context(), runAID)
-	rdB, errB := wb.Runs.loadRun(r.Context(), runBID)
+	rdA, errA := wb.Runs.LoadRun(runAID)
+	rdB, errB := wb.Runs.LoadRun(runBID)
 	if errA != nil || errB != nil {
 		http.Error(w, "both runA and runB must be valid completed runs", http.StatusBadRequest)
 		return
@@ -1850,77 +1978,148 @@ func (wb *Workbench) handleCompareExportCSV(w http.ResponseWriter, r *http.Reque
 	_, _ = w.Write(csvBytes)
 }
 
+// The plotting script prefers CSV order and otherwise generates missing
+// privacy reports. Give it immutable, time-aligned inputs in a private directory.
+func stagePlotInput(root string, d *RunDetail, rows []AlignedStepRow) (string, error) {
+	dir := filepath.Join(root, d.Meta.RunID)
+	if err := os.Mkdir(dir, 0700); err != nil {
+		return "", err
+	}
+	steps, err := intervals(d.Summary)
+	if err != nil {
+		return "", err
+	}
+	byTime := make(map[string]interval, len(steps))
+	for _, step := range steps {
+		byTime[step.ISOTime] = step
+	}
+	var bill, ppy float64
+	aligned := make([]StepRecord, 0, len(rows))
+	for i, row := range rows {
+		cur := byTime[row.ISOTimeA]
+		bill += cur.bill
+		ppy += cur.ppy
+		step := cur.StepRecord
+		step.Step = i
+		step.CumulativeBillCreditUSD = bill
+		step.CumulativePPYCreditUSD = ppy
+		aligned = append(aligned, step)
+	}
+	summary := RunSummary{Scenario: d.Meta.Scenario, Feeder: d.Summary.Feeder, StepSeconds: d.Summary.StepSeconds, Steps: len(aligned), StepRecords: aligned}
+	if err := writeJSONArtifact(dir, "plot_summary.json", summary); err != nil {
+		return "", err
+	}
+	for name, path := range map[string]string{"privacy_report.json": d.PrivacyReportPath, "traffic_stats.json": d.TrafficStatsPath} {
+		data := []byte("{}")
+		if path != "" {
+			data, err = os.ReadFile(path)
+			if err != nil {
+				return "", err
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			return "", err
+		}
+	}
+	return dir, nil
+}
+
+func writeFigureZIP(w io.Writer, files []string) (err error) {
+	zw := zip.NewWriter(w)
+	defer func() { err = errors.Join(err, zw.Close()) }()
+	for _, path := range files {
+		out, err := zw.Create(filepath.Base(path))
+		if err != nil {
+			return err
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(out, f)
+		if err := errors.Join(copyErr, f.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (wb *Workbench) handleCompareExportFigures(w http.ResponseWriter, r *http.Request) {
-	runAID := strings.TrimSpace(r.URL.Query().Get("runA"))
-	runBID := strings.TrimSpace(r.URL.Query().Get("runB"))
-	dirA, errA := wb.Runs.RunDir(runAID)
-	dirB, errB := wb.Runs.RunDir(runBID)
-	if errA != nil || errB != nil {
-		http.Error(w, "both runA and runB must be valid completed runs", http.StatusBadRequest)
+	a, err := wb.Runs.LoadRun(r.URL.Query().Get("runA"))
+	if err != nil {
+		http.Error(w, err.Error(), 400)
 		return
 	}
-
-	figDir := filepath.Join(dirB, "latex_figures")
-	if err := os.MkdirAll(figDir, 0o755); err != nil {
-		http.Error(w, "create latex_figures dir: "+err.Error(), http.StatusInternalServerError)
+	b, err := wb.Runs.LoadRun(r.URL.Query().Get("runB"))
+	if err != nil {
+		http.Error(w, err.Error(), 400)
 		return
 	}
-
-	scriptPath := filepath.Join(wb.opts.RepoRoot, "scripts", "generate_dissertation_plots.py")
+	rep, err := CompareRuns(a, b)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	if b.Privacy == nil {
+		http.Error(w, "Run B needs a completed privacy report. Check privacy analysis on the Runs page.", 409)
+		return
+	}
+	if rep.SettledCreditUSDA == nil || rep.SettledCreditUSDB == nil {
+		http.Error(w, "Batched settlement requires a full matching window to plot credit.", 409)
+		return
+	}
+	if rep.VoltageObservations != len(rep.AlignedSteps) {
+		http.Error(w, "Cannot plot a voltage comparison with missing intervals.", 409)
+		return
+	}
+	root, err := os.MkdirTemp("", "egot-"+a.Meta.RunID+"-"+b.Meta.RunID+"-")
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	defer os.RemoveAll(root)
+	dirA, err := stagePlotInput(root, a, rep.AlignedSteps)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	dirB, err := stagePlotInput(root, b, rep.AlignedSteps)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	figDir := filepath.Join(root, "figures")
+	if err := os.Mkdir(figDir, 0700); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
 	defer cancel()
-	_, err := runPython(
-		ctx,
-		wb.opts.RepoRoot,
-		scriptPath,
-		"--baseline", dirA,
-		"--service", dirB,
-		"--out-dir", figDir,
-	)
-
+	_, err = runPython(ctx, wb.opts.RepoRoot, filepath.Join(wb.opts.RepoRoot, "scripts", "generate_dissertation_plots.py"),
+		"--baseline", dirA, "--service", dirB, "--out-dir", figDir)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("generate_dissertation_plots.py failed: %v", err), http.StatusInternalServerError)
+		http.Error(w, "generate comparison figures: "+err.Error(), 500)
 		return
 	}
-
-	entries, err := os.ReadDir(figDir)
-	if err != nil {
-		http.Error(w, "read latex_figures dir: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	for _, ent := range entries {
-		if ent.IsDir() {
-			continue
-		}
-		ext := strings.ToLower(filepath.Ext(ent.Name()))
-		if ext != ".png" && ext != ".eps" {
-			continue
-		}
-		data, rErr := os.ReadFile(filepath.Join(figDir, ent.Name()))
-		if rErr != nil {
-			continue
-		}
-		fw, zErr := zw.Create(ent.Name())
-		if zErr == nil {
-			_, _ = fw.Write(data)
+	var files []string
+	for _, name := range []string{"voltage_losses_comparison", "energy_settlement", "protocol_overhead", "privacy_analysis"} {
+		for _, ext := range []string{".png", ".eps"} {
+			files = append(files, filepath.Join(figDir, name+ext))
 		}
 	}
-	if texData, tErr := os.ReadFile(filepath.Join(dirB, "privacy_table.tex")); tErr == nil {
-		if fw, zErr := zw.Create("privacy_table.tex"); zErr == nil {
-			_, _ = fw.Write(texData)
+	if b.PrivacyTableTexPath != "" {
+		files = append(files, b.PrivacyTableTexPath)
+	}
+	for _, path := range files {
+		if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			http.Error(w, "missing or invalid figure artifact "+filepath.Base(path), 500)
+			return
 		}
 	}
-	if err := zw.Close(); err != nil {
-		http.Error(w, "finalize zip: "+err.Error(), http.StatusInternalServerError)
-		return
-	}
-
-	zipName := fmt.Sprintf("latex_figures_%s_vs_%s.zip", runAID, runBID)
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", zipName))
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", "latex_figures_"+a.Meta.RunID+"_vs_"+b.Meta.RunID+".zip"))
+	if err := writeFigureZIP(w, files); err != nil {
+		slog.Error("stream comparison ZIP", "error", err)
+		panic(http.ErrAbortHandler)
+	}
 }

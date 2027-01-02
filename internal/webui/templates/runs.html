@@ -10,6 +10,8 @@
       {{if ne .SelectedRun.Meta.Scenario "baseline"}}
         <a id="btn-run-compare" href="/ui/compare?runB={{.SelectedRun.Meta.RunID}}" class="btn btn-sm">Compare vs. Baseline</a>
       {{end}}
+      {{if .SelectedRun.TrafficStatsPath}}<a class="btn btn-sm" href="/ui/api/runs/{{.SelectedRun.Meta.RunID}}/traffic_stats.json">Worker traffic</a>{{end}}
+      {{if .SelectedRun.InspectorSnapshotPath}}<a class="btn btn-sm" href="/ui/api/runs/{{.SelectedRun.Meta.RunID}}/inspector_snapshot.json">Server observations</a>{{end}}
       {{if .SelectedRun.CSVPath}}
         <a id="btn-export-run-csv" href="/ui/api/runs/{{.SelectedRun.Meta.RunID}}/steps.csv" class="btn btn-sm">Export Steps CSV</a>
       {{end}}
@@ -65,8 +67,8 @@
           </div>
           <div class="kpi-card">
             <div class="kpi-label">Voltage Envelope (Min / Max)</div>
-            <div class="kpi-value">{{fmtFloat .MinPU 4}} / {{fmtFloat .MaxPU 4}} <span style="font-size:13px;">pu</span></div>
-            <div class="kpi-sub">ANSI C84.1 [0.9500, 1.0500]</div>
+            <div class="kpi-value">{{optional .MinPU 4}} / {{optional .MaxPU 4}} <span style="font-size:13px;">pu</span></div>
+            <div class="kpi-sub">{{.VoltageObservations}} observed intervals · ANSI 0.95–1.05 pu</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-label">Mean Feeder Losses</div>
@@ -127,7 +129,7 @@
                     <td class="right mono">{{fmtFloat .ScheduledKWh 4}}</td>
                     <td class="right mono">{{fmtFloat .VerifiedKWh 4}}</td>
                     <td class="right mono">{{fmtFloat .VerifiedKVarh 4}}</td>
-                    <td class="right"><span class="badge {{if ge .ComplianceRatio 0.95}}badge-ok{{else}}badge-warn{{end}}">{{fmtPct .ComplianceRatio}}</span></td>
+                    <td class="right">{{if ne .ScheduledKWh 0.0}}{{optionalPct .ComplianceRatio}}{{else}}N/A{{end}}</td>
                     <td class="right mono" style="font-weight:600;">${{fmtFloat .BillCreditUSD 3}}</td>
                     <td class="right mono">${{fmtFloat .PPYCreditUSD 3}}</td>
                   </tr>
@@ -137,95 +139,68 @@
             </div>
           </section>
 
-          {{if .SelectedRun.Privacy}}
-          <section class="panel" style="margin-bottom:16px;" id="privacy-esi-panel" aria-label="Privacy and ESI exposure analysis">
+          <section class="panel" id="privacy-esi-panel" aria-label="Privacy analysis"
+              {{if or (eq .SelectedRun.PrivacyStatus.Status "pending") (eq .SelectedRun.PrivacyStatus.Status "running")}}
+              hx-get="/ui/runs/{{.SelectedRun.Meta.RunID}}" hx-trigger="load delay:4s" hx-select="#privacy-esi-panel" hx-swap="outerHTML"
+              {{end}}>
             <div class="panel-header">
-              <div>
-                <h2 class="panel-title">Privacy &amp; ESI Boundary Exposure Analysis</h2>
-                <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">
-                  Post-process crowd-blending (k-anonymity) &amp; SEP2 schema exposure across all 5 ESI lifecycle phases vs. withheld behind-the-meter physical state.
-                </div>
-              </div>
-              <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                {{if .SelectedRun.PrivacyReportPath}}
-                  <a id="btn-export-privacy-json" href="/ui/api/runs/{{.SelectedRun.Meta.RunID}}/privacy_report.json" class="btn btn-sm">Download privacy_report.json</a>
-                {{end}}
-                {{if .SelectedRun.PrivacyTableTexPath}}
-                  <a id="btn-export-privacy-tex" href="/ui/api/runs/{{.SelectedRun.Meta.RunID}}/privacy_table.tex" class="btn btn-primary btn-sm">Download privacy_table.tex</a>
-                {{end}}
-              </div>
+              <h2 class="panel-title">Privacy &amp; ESI Boundary Exposure Analysis</h2>
+              <span role="status">{{.SelectedRun.PrivacyStatus.Status}}</span>
+              {{if and (eq .SelectedRun.Meta.Status "completed") (or (eq .SelectedRun.PrivacyStatus.Status "failed") (eq .SelectedRun.PrivacyStatus.Status "missing"))}}
+              <form method="post" action="/ui/api/runs/{{.SelectedRun.Meta.RunID}}/privacy/retry">
+                <button class="btn btn-sm" type="submit">Retry Privacy Analysis</button>
+              </form>
+              {{end}}
             </div>
             <div class="panel-body">
-              <div class="kpi-strip" style="margin-bottom:14px;">
-                <div class="kpi-card">
-                  <div class="kpi-label">ESI Crowd-Blending (k-Anonymity)</div>
-                  <div class="kpi-value">k<sub>min</sub>={{.SelectedRun.Privacy.ESICrowdBlending.KMin}} · k<sub>med</sub>={{fmtFloat .SelectedRun.Privacy.ESICrowdBlending.KMedian 1}}</div>
-                  <div class="kpi-sub">{{.SelectedRun.Privacy.ESICrowdBlending.EquivalenceClassCount}} equivalence class(es) across {{.SelectedRun.Privacy.DERCount}} DER(s)</div>
-                </div>
-                <div class="kpi-card">
-                  <div class="kpi-label">ESI vs. Raw Entropy (H)</div>
-                  <div class="kpi-value">{{fmtFloat .SelectedRun.Privacy.ESICrowdBlending.ShannonEntropyBits 2}} <span style="font-size:13px;">bits</span></div>
-                  <div class="kpi-sub">Raw physical trace: {{fmtFloat .SelectedRun.Privacy.RawPhysicalDistinguishability.ShannonEntropyBits 2}} bits (ΔH={{fmtSigned .SelectedRun.Privacy.RawVsESIComparison.EntropyReductionBits 2}})</div>
-                </div>
-                <div class="kpi-card">
-                  <div class="kpi-label">Withheld State / PII Protection</div>
-                  <div class="kpi-value">{{fmtPct .SelectedRun.Privacy.Totals.OverallWithheldRatio}}</div>
-                  <div class="kpi-sub">{{.SelectedRun.Privacy.Totals.TotalExposedFields}} SEP2 fields exposed · {{.SelectedRun.Privacy.Totals.TotalWithheldFields}} local attributes withheld</div>
-                </div>
-                <div class="kpi-card">
-                  <div class="kpi-label">Scrutiny Outliers (ESI vs. Raw)</div>
-                  <div class="kpi-value">{{len .SelectedRun.Privacy.ESICrowdBlending.OutlierDERs}} <span style="font-size:13px;color:var(--text-muted);">/ {{len .SelectedRun.Privacy.RawPhysicalDistinguishability.OutlierDERs}} raw</span></div>
-                  <div class="kpi-sub">Blending score: {{fmtPct .SelectedRun.Privacy.ESICrowdBlending.CrowdBlendingScore}}</div>
-                </div>
-              </div>
-
-              {{if .SelectedRun.Privacy.ESICrowdBlending.OutlierDERs}}
-              <div class="notice" style="margin-bottom:14px;">
-                <strong>Outlier DERs Flagged Under Envelope Scrutiny:</strong>
-                {{range .SelectedRun.Privacy.ESICrowdBlending.OutlierDERs}}
-                  <span class="badge badge-warn mono" style="margin-left:6px;">{{.DERID}} ({{joinStrings .Reasons ", "}})</span>
-                {{end}}
-              </div>
-              {{end}}
-
+            {{with .SelectedRun.PrivacyStatus.Error}}<p role="alert" class="notice notice-warn">{{.}}</p>{{end}}
+            {{with .SelectedRun.Privacy}}
+              <a class="btn btn-sm" href="/ui/api/runs/{{$.SelectedRun.Meta.RunID}}/privacy_report.json">Download privacy report</a>
+              {{if $.SelectedRun.PrivacyTableTexPath}}<a class="btn btn-sm" href="/ui/api/runs/{{$.SelectedRun.Meta.RunID}}/privacy_table.tex">Download LaTeX table</a>{{end}}
+              <h3>Payload distinguishability and identifier linkability</h3>
+              <p>Payload-only signatures omit identifiers. Identifier-aware signatures include available persistent identifiers and the bus. Larger equivalence classes mean more cohort members share a signature.</p>
+              {{with .QuantizationBins}}<p>Matched bins · {{.delta_p_kw}} kW · {{.delta_e_kwh}} kWh · {{.delta_t_s}} s</p>{{end}}
               <div class="table-wrap">
-                <table class="data-table" id="run-privacy-phase-table">
-                  <thead>
-                    <tr>
-                      <th>ESI Lifecycle Phase</th>
-                      <th>SEP2 Resources</th>
-                      <th class="right">Endpoints</th>
-                      <th class="right">Requests</th>
-                      <th class="right">Wire Volume</th>
-                      <th class="right">p95 (ms)</th>
-                      <th class="right">Exposed / Withheld</th>
-                      <th class="right">Withheld %</th>
-                    </tr>
-                  </thead>
+                <table class="data-table">
+                  <thead><tr><th>Population and signature</th><th>Cohort</th><th>Classes</th><th>Min k</th><th>Median k</th><th>Entropy (bits)</th><th>Within-class anonymity (bits)</th><th>Blending</th></tr></thead>
                   <tbody>
-                    {{range .SelectedRun.Privacy.PhaseExposure}}
-                    <tr>
-                      <td><span class="badge {{phaseBadge .Phase}}">{{.Phase}}</span></td>
-                      <td style="font-size:12px;">
-                        <div>{{joinStrings .SEPResources ", "}}</div>
-                        <div style="color:var(--text-muted);font-size:11px;margin-top:2px;">
-                          <strong>Withheld:</strong> {{joinStrings .WithheldFields "; "}}
-                        </div>
-                      </td>
-                      <td class="right mono">{{.EndpointCount}}</td>
-                      <td class="right mono">{{.RequestCount}}</td>
-                      <td class="right mono">{{humanBytes .TotalBytes}}</td>
-                      <td class="right mono">{{fmtFloat .P95Ms 2}}</td>
-                      <td class="right mono">{{.ExposedFieldCount}} / {{.WithheldFieldCount}}</td>
-                      <td class="right"><span class="badge badge-ok">{{fmtPct .WithheldProtectionRatio}}</span></td>
-                    </tr>
+                    {{with .PayloadOnly.DER}}
+                    <tr><td>DER · physical</td>{{template "privacy-metrics" .Raw}}</tr>
+                    <tr><td>DER · payload only</td>{{template "privacy-metrics" .ESI}}</tr>
+                    {{else}}
+                    <tr><td>DER · legacy physical</td>{{template "privacy-metrics" .RawPhysicalDistinguishability}}</tr>
+                    <tr><td>DER · legacy ESI</td>{{template "privacy-metrics" .ESICrowdBlending}}</tr>
                     {{end}}
+                    <tr><td>DER · identifier-aware</td>{{template "privacy-metrics" .IdentifierAware.DER}}</tr>
+                    {{with .PayloadOnly.Household}}
+                    <tr><td>Household · physical</td>{{template "privacy-metrics" .Raw}}</tr>
+                    <tr><td>Household · payload only</td>{{template "privacy-metrics" .ESI}}</tr>
+                    {{else}}<tr><td>Household · payload only</td><td colspan="7">N/A</td></tr>{{end}}
+                    <tr><td>Household · identifier-aware</td>{{template "privacy-metrics" .IdentifierAware.Household}}</tr>
                   </tbody>
                 </table>
               </div>
+              <h3>Schema inventory</h3>
+              <p>Catalog share available across active phases · {{optionalPct .Totals.OverallExposureRatio}}. These counts describe possible fields in the schema.</p>
+              <details><summary>Catalog by phase</summary>
+                {{range $phase,$row:=.SchemaCatalog}}<p><strong>{{$phase}}</strong> · Available {{joinStrings $row.ExposedFields ", "}} · Withheld {{joinStrings $row.WithheldFields ", "}}</p>
+                {{else}}{{range .PhaseExposure}}<p>{{.Phase}} · {{optionalInt .ExposedFieldCount}} available · {{optionalInt .WithheldFieldCount}} withheld</p>{{else}}N/A{{end}}{{end}}
+              </details>
+              <h3>Observed activity</h3>
+              <p>Traffic source · {{or .TrafficSource "N/A"}} · {{optionalInt .Totals.TotalRequests}} requests · p95 {{optional .Totals.OverallP95Ms 2}} ms</p>
+              <div class="table-wrap"><table class="data-table" id="run-privacy-phase-table">
+                <thead><tr><th>Active phase</th><th>Requests</th><th>Observed endpoints</th><th>Measured payload field counts</th></tr></thead>
+                <tbody>
+                {{$fields:=.PayloadFields}}
+                {{range $phase,$activity:=.ObservedActivity}}
+                  <tr><td>{{$phase}}</td><td>{{$activity.Requests}}</td><td>{{or (joinStrings $activity.Endpoints ", ") "N/A"}}</td>
+                  <td>{{range $key,$n:=index $fields $phase}}<div>{{$key}} · {{$n}}</div>{{else}}N/A{{end}}</td></tr>
+                {{else}}<tr><td colspan="4">N/A</td></tr>{{end}}
+                </tbody>
+              </table></div>
+            {{end}}
             </div>
           </section>
-          {{end}}
         {{else}}
           <div class="notice">Run status is <strong>{{.SelectedRun.Meta.Status}}</strong>. Summary metrics will appear once execution completes.</div>
         {{end}}
@@ -244,19 +219,23 @@
 <script src="/ui/static/charts.js"></script>
 <script>
   (function () {
-    var steps = {{toJSON .SelectedRun.Summary.StepRecords}} || [];
+    var steps = {{toJSON .ChartSteps}} || [];
     var labels = steps.map(function (s) { return "S" + (s.step + 1); });
+    const voltageSteps = steps.map(s =>
+      [s.bus_min_pu,s.bus_avg_pu,s.bus_max_pu].every(Number.isFinite) &&
+      s.bus_min_pu > 0 && s.bus_avg_pu >= s.bus_min_pu && s.bus_max_pu >= s.bus_avg_pu
+        ? s : {...s, bus_min_pu:null, bus_avg_pu:null, bus_max_pu:null});
     window.EGoTCharts.drawLineChart("chart-run-voltage", {
-      labels: labels,
+      labels: voltageSteps.map(s => s.iso_time || "S" + (s.step+1)),
       decimals: 4,
       refLines: [
         { value: 0.95, color: "#d97706", label: "0.95 pu min" },
         { value: 1.05, color: "#dc2626", label: "1.05 pu max" }
       ],
       series: [
-        { name: "Min pu", color: "#d97706", values: steps.map(function (s) { return s.bus_min_pu; }) },
-        { name: "Avg pu", color: "#0d9488", values: steps.map(function (s) { return s.bus_avg_pu; }) },
-        { name: "Max pu", color: "#0284c7", values: steps.map(function (s) { return s.bus_max_pu; }) }
+        { name: "Min pu", color: "#d97706", values: voltageSteps.map(function (s) { return s.bus_min_pu; }) },
+        { name: "Avg pu", color: "#0d9488", values: voltageSteps.map(function (s) { return s.bus_avg_pu; }) },
+        { name: "Max pu", color: "#0284c7", values: voltageSteps.map(function (s) { return s.bus_max_pu; }) }
       ]
     });
     window.EGoTCharts.drawLineChart("chart-run-losses", {
@@ -278,4 +257,12 @@
   })();
 </script>
 {{end}}
+{{end}}
+
+{{define "privacy-metrics"}}
+{{with .}}
+<td>{{if .HouseholdCount}}{{optionalInt .HouseholdCount}}{{else}}{{optionalInt .DERCount}}{{end}}</td>
+<td>{{optionalInt .EquivalenceClassCount}}</td><td>{{optionalInt .KMin}}</td><td>{{optional .KMedian 1}}</td>
+<td>{{optional .ShannonEntropyBits 3}}</td><td>{{optional .WithinClassAnonymityBits 3}}</td><td>{{optionalPct .CrowdBlendingScore}}</td>
+{{else}}<td colspan="7">N/A</td>{{end}}
 {{end}}

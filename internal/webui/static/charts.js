@@ -3,6 +3,29 @@
 (function () {
   "use strict";
 
+  // One observer per chart container. Replace its data on subsequent draws.
+  const charts = new Map();
+  const observer = new ResizeObserver(entries => {
+    for (const {target} of entries) charts.get(target)?.();
+  });
+  function observe(draw) {
+    return (id, data) => {
+      const canvas = document.getElementById(id);
+      if (!canvas) return;
+      const parent = canvas.parentElement;
+      charts.set(parent, () => draw(id, data));
+      observer.observe(parent);
+      draw(id, data);
+    };
+  }
+  function watchDPR() {
+    matchMedia("(resolution: " + window.devicePixelRatio + "dppx)").addEventListener("change", () => {
+      charts.forEach(redraw => redraw());
+      watchDPR();
+    }, {once: true});
+  }
+  watchDPR();
+
   function drawLineChart(canvasId, cfg) {
     var canvas = document.getElementById(canvasId);
     if (!canvas) return;
@@ -19,19 +42,20 @@
 
     var labels = cfg.labels || [];
     var series = cfg.series || [];
-    var refLines = cfg.refLines || [];
+    var refLines = (cfg.refLines || []).filter(line => Number.isFinite(line.value));
 
     var allVals = [];
     series.forEach(function (s) {
       (s.values || []).forEach(function (v) {
-        if (v !== null && v !== undefined && !isNaN(v)) allVals.push(v);
+        if (Number.isFinite(v)) allVals.push(v);
       });
     });
+    const observed = allVals.length > 0;
     refLines.forEach(function (rl) {
       allVals.push(rl.value);
     });
 
-    if (!labels.length || !allVals.length) {
+    if (!labels.length || !observed) {
       ctx.fillStyle = "#64748b";
       ctx.font = "12px -apple-system, BlinkMacSystemFont, sans-serif";
       ctx.fillText("No step telemetry available.", 18, h / 2);
@@ -115,9 +139,10 @@
       if (s.dashed) ctx.setLineDash([5, 4]);
       ctx.beginPath();
       for (var i = 0; i < vals.length; i++) {
+        if (!Number.isFinite(vals[i])) continue;
         var px = xFor(i);
         var py = yFor(vals[i]);
-        if (i === 0) ctx.moveTo(px, py);
+        if (!Number.isFinite(vals[i - 1])) ctx.moveTo(px, py);
         else ctx.lineTo(px, py);
       }
       ctx.stroke();
@@ -127,6 +152,7 @@
         ctx.fillStyle = s.color || "#0284c7";
         for (var j = 0; j < vals.length; j++) {
           ctx.beginPath();
+          if (!Number.isFinite(vals[j])) continue;
           ctx.arc(xFor(j), yFor(vals[j]), 2.6, 0, Math.PI * 2);
           ctx.fill();
         }
@@ -453,7 +479,7 @@
   }
 
   window.EGoTCharts = {
-    drawLineChart: drawLineChart,
+    drawLineChart: observe(drawLineChart),
     drawHouseDisaggChart: drawHouseDisaggChart,
     drawHouseDHWStrip: drawHouseDHWStrip
   };
