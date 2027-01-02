@@ -224,7 +224,7 @@
 {{end}}
 
 {{define "partial_house_profile_preview"}}
-<div id="house-profile-preview-inner">
+<div id="house-profile-preview-inner" {{if .Preview}}data-preview='{{toJSON .Preview}}'{{end}}>
   {{if .Error}}
     <div class="notice notice-warn">{{.Error}}</div>
   {{else if .Preview}}
@@ -261,7 +261,7 @@
     <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;font-size:12px;">
       <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
         <span class="badge">Hot Water: {{fmtFloat .Preview.Summary.TotalHotGal 1}} gal/day</span>
-        <span class="badge">Mains: {{fmtFloat .Preview.Summary.MeanMainsTempF 1}} °F</span>
+        <span class="badge">Mains: {{optional .Preview.Summary.MeanMainsTempF 1}} °F</span>
         {{if gt .Preview.Summary.MaxTankTempC 0.0}}
           <span class="badge">Tank ETP: {{fmtFloat .Preview.Summary.MinTankTempC 1}}–{{fmtFloat .Preview.Summary.MaxTankTempC 1}} °C</span>
         {{end}}
@@ -280,19 +280,7 @@
       </div>
     </div>
 
-    <script>
-      (function () {
-        var pv = {{toJSON .Preview}};
-        var seedInput = document.getElementById("house-seed-input");
-        if (seedInput && pv && pv.dhw_profile && pv.dhw_profile.seed !== undefined) {
-          seedInput.value = String(pv.dhw_profile.seed);
-        }
-        if (window.EGoTCharts && pv) {
-          window.EGoTCharts.drawHouseDisaggChart("canvas-house-disagg", pv);
-          window.EGoTCharts.drawHouseDHWStrip("canvas-house-dhw-strip", pv);
-        }
-      })();
-    </script>
+
   {{else}}
     <div style="padding:28px;text-align:center;color:var(--text-muted);font-size:13px;">
       Select a house and click <strong>Preview Profile</strong> (or <strong>New Seed</strong>) to inspect the 24-hour 5-minute Original vs. Disaggregated Base Load curve, hot-water draws, and <code>cw</code> / <code>dw</code> / <code>dryer</code> cycle timeline.
@@ -301,3 +289,11 @@
 </div>
 {{end}}
 
+
+{{define "inventory_nav"}}
+<nav class="inventory-search" aria-label="Inventory pages">
+  {{if .Previous}}<a href="{{.Previous}}">← Previous</a>{{end}}
+  <span>{{.Total}} matches · Page {{.Number}} of {{.Pages}}</span>
+  {{if .Next}}<a href="{{.Next}}">Next →</a>{{end}}
+</nav>
+{{end}}

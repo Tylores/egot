@@ -454,16 +454,12 @@ func resolveResidentialBuses(graph *FeederGraph) []FeederBus {
 	return fallback
 }
 
-// AssignBusLaterals deterministically partitions residential buses into feeder lateral /
-// distribution-transformer clusters in O(V + E) time and returns:
-//   - busLateral: lowercase bus ID -> lateral cluster ID
-//   - lateralOrder: sorted unique lateral cluster IDs
-//   - lateralCentroids: optional (x, y) centroid per lateral when coordinates exist
-//   - lateralDistMatrix: pairwise lateral distance (Euclidean when coords exist, else hop distance)
-func AssignBusLaterals(graph *FeederGraph, resBuses []FeederBus) (map[string]string, []string, map[string]map[string]float64) {
+// lateralMembership propagates upstream assignments in BFS order. Canvas
+// enrichment only needs membership, never a spatial index.
+func lateralMembership(graph *FeederGraph, resBuses []FeederBus) map[string]string {
 	busLateral := make(map[string]string, len(resBuses))
-	if graph == nil || len(resBuses) == 0 {
-		return busLateral, nil, nil
+	if graph == nil || len(graph.Buses) == 0 || len(resBuses) == 0 {
+		return busLateral
 	}
 
 	resSet := make(map[string]FeederBus, len(resBuses))
@@ -507,16 +503,14 @@ func AssignBusLaterals(graph *FeederGraph, resBuses []FeederBus) (map[string]str
 		}
 	}
 
-	// BFS from root to compute parent, depth, and parent edge.
+	// BFS records each parent before its children.
 	parent := make(map[string]string, len(busMap))
 	parentEdge := make(map[string]graphEdge, len(busMap))
-	depth := make(map[string]int, len(busMap))
 	bfsOrder := make([]string, 0, len(busMap))
 	visited := make(map[string]bool, len(busMap))
 
 	bfsFrom := func(start string) {
 		visited[start] = true
-		depth[start] = 0
 		queue := []string{start}
 		for len(queue) > 0 {
 			cur := queue[0]
@@ -527,7 +521,6 @@ func AssignBusLaterals(graph *FeederGraph, resBuses []FeederBus) (map[string]str
 					visited[e.to] = true
 					parent[e.to] = cur
 					parentEdge[e.to] = e
-					depth[e.to] = depth[cur] + 1
 					queue = append(queue, e.to)
 				}
 			}
@@ -563,72 +556,34 @@ func AssignBusLaterals(graph *FeederGraph, resBuses []FeederBus) (map[string]str
 		branchRoot = kids[0]
 	}
 
-	// Candidate 1: Nearest upstream non-substation service transformer per residential bus.
-	txCandidate := make(map[string]string, len(resBuses))
-	txCounts := make(map[string]int)
-	for _, b := range resBuses {
-		low := strings.ToLower(b.ID)
-		cur := low
-		found := ""
-		for cur != "" && cur != root {
-			e, ok := parentEdge[cur]
-			if !ok {
-				break
+	transformer, branch := map[string]string{}, map[string]string{}
+	txIDs := map[string]bool{}
+	for _, id := range bfsOrder {
+		par := parent[id]
+		edge := parentEdge[id]
+		transformer[id] = transformer[par]
+		if edge.kind == "transformer" && par != root && busMap[par].KVBase < 30 {
+			name := strings.ToLower(edge.name)
+			if name == "" {
+				name = par
 			}
-			par := parent[cur]
-			if e.kind == "transformer" && par != root && busMap[par].KVBase < 30.0 {
-				if e.name != "" {
-					found = "tx:" + strings.ToLower(e.name)
-				} else {
-					found = "tx:" + par
-				}
-				break
-			}
-			cur = par
+			transformer[id] = "tx:" + name
 		}
-		if found != "" {
-			txCandidate[low] = found
-			txCounts[found]++
+		branch[id] = branch[par]
+		if par == "" || par == branchRoot || id == branchRoot {
+			branch[id] = "lat:" + id
+		}
+		if _, res := resSet[id]; res && transformer[id] != "" {
+			busLateral[id] = transformer[id]
+			txIDs[transformer[id]] = true
 		}
 	}
-
-	// Check if transformer grouping yields multi-home clusters (average >= 2 homes per transformer and >= 2 groups).
-	useTx := false
-	if len(txCandidate) == len(resBuses) && len(txCounts) >= 2 && float64(len(resBuses))/float64(len(txCounts)) >= 2.0 {
-		useTx = true
-	}
-
-	// Candidate 2: Subtree branch under branchRoot (primary lateral).
-	if useTx {
-		for k, lat := range txCandidate {
-			busLateral[k] = lat
+	if len(busLateral) != len(resSet) || len(txIDs) < 2 || len(txIDs)*2 > len(resSet) {
+		latCounts := map[string]int{}
+		for low := range resSet {
+			busLateral[low] = branch[low]
+			latCounts[branch[low]]++
 		}
-	} else {
-		// Assign each node the child of branchRoot that is its ancestor.
-		latCounts := make(map[string]int)
-		for _, b := range resBuses {
-			low := strings.ToLower(b.ID)
-			cur := low
-			lat := ""
-			for cur != "" && cur != branchRoot {
-				par, ok := parent[cur]
-				if !ok {
-					lat = "lat:" + cur
-					break
-				}
-				if par == branchRoot {
-					lat = "lat:" + cur
-					break
-				}
-				cur = par
-			}
-			if lat == "" {
-				lat = "lat:" + low
-			}
-			busLateral[low] = lat
-			latCounts[lat]++
-		}
-
 		// If every residential bus fell into a single lateral (or 1 bus per lateral when N >= 8),
 		// partition deterministically along BFS/spatial order into neighborhood clusters.
 		if len(resBuses) >= 4 && (len(latCounts) < 2 || len(latCounts) == len(resBuses)) {
@@ -656,61 +611,137 @@ func AssignBusLaterals(graph *FeederGraph, resBuses []FeederBus) (map[string]str
 		}
 	}
 
-	// Collect unique sorted lateral IDs and compute pairwise lateral distance.
-	latMembers := make(map[string][]string)
-	for low, lat := range busLateral {
-		latMembers[lat] = append(latMembers[lat], low)
-	}
-	lateralOrder := make([]string, 0, len(latMembers))
-	for lat := range latMembers {
-		lateralOrder = append(lateralOrder, lat)
-	}
-	sort.Strings(lateralOrder)
+	return busLateral
+}
 
-	// Compute centroids when coordinates are available; otherwise use index distance along lateralOrder.
-	type pt struct {
-		x, y float64
-		ok   bool
-	}
-	centroids := make(map[string]pt, len(lateralOrder))
-	allCoords := true
-	for _, lat := range lateralOrder {
-		var sx, sy float64
-		cnt := 0
-		for _, low := range latMembers[lat] {
-			b := resSet[low]
-			if b.HasCoord && b.X != nil && b.Y != nil {
-				sx += *b.X
-				sy += *b.Y
-				cnt++
-			}
+// LateralPoints stores one centroid per group, or an ordinal coordinate
+// for every group when only part of the feeder is georeferenced.
+type LateralPoints map[string][2]float64
+
+func AssignBusLaterals(graph *FeederGraph, resBuses []FeederBus) (map[string]string, []string, LateralPoints) {
+	membership := lateralMembership(graph, resBuses)
+	points := LateralPoints{}
+	counts := map[string]int{}
+	var order []string
+	for _, b := range resBuses {
+		id, ok := membership[strings.ToLower(b.ID)]
+		if !ok {
+			continue
 		}
-		if cnt > 0 {
-			centroids[lat] = pt{x: sx / float64(cnt), y: sy / float64(cnt), ok: true}
+		pt, seen := points[id]
+		if !seen {
+			order = append(order, id)
+		}
+		if b.HasCoord && b.X != nil && b.Y != nil {
+			pt[0] += *b.X
+			pt[1] += *b.Y
+			counts[id]++
+		}
+		points[id] = pt
+	}
+	sort.Strings(order)
+	for i, id := range order {
+		p, n := points[id], float64(counts[id])
+		if len(counts) == len(order) {
+			points[id] = [2]float64{p[0] / n, p[1] / n}
 		} else {
-			allCoords = false
+			points[id] = [2]float64{float64(i), 0}
 		}
 	}
+	return membership, order, points
+}
 
-	distMat := make(map[string]map[string]float64, len(lateralOrder))
-	for i, a := range lateralOrder {
-		distMat[a] = make(map[string]float64, len(lateralOrder))
-		for j, b := range lateralOrder {
-			if i == j {
-				distMat[a][b] = 0
-				continue
+// Diameter returns the greatest inter-lateral distance, preserving the
+// clustering kernel even for non-rectangular feeders. Build the convex hull
+// with monotone chains, then visit antipodal pairs using rotating calipers.
+// This takes O(L log L) time and O(L) space, independent of feeder density.
+func (points LateralPoints) Diameter() float64 {
+	type point = [2]float64
+	pts := make([]point, 0, len(points))
+	for _, p := range points {
+		pts = append(pts, p)
+	}
+	if len(pts) < 2 {
+		return 0
+	}
+	sort.Slice(pts, func(i, j int) bool {
+		if pts[i][0] == pts[j][0] {
+			return pts[i][1] < pts[j][1]
+		}
+		return pts[i][0] < pts[j][0]
+	})
+	cross := func(a, b, c point) float64 {
+		return (b[0]-a[0])*(c[1]-a[1]) - (b[1]-a[1])*(c[0]-a[0])
+	}
+	hull := make([]point, 0, len(pts)+1)
+	chain := func(start, end, inc int) {
+		base := len(hull)
+		for i := start; i != end; i += inc {
+			for len(hull) >= base+2 && cross(hull[len(hull)-2], hull[len(hull)-1], pts[i]) <= 0 {
+				hull = hull[:len(hull)-1]
 			}
-			if allCoords && centroids[a].ok && centroids[b].ok {
-				dx := centroids[a].x - centroids[b].x
-				dy := centroids[a].y - centroids[b].y
-				distMat[a][b] = math.Hypot(dx, dy)
-			} else {
-				distMat[a][b] = math.Abs(float64(i - j))
-			}
+			hull = append(hull, pts[i])
+		}
+		hull = hull[:len(hull)-1] // next chain includes this endpoint
+	}
+	chain(0, len(pts), 1)
+	chain(len(pts)-1, -1, -1)
+	n, j := len(hull), 1
+	var diameter float64
+	for i, a := range hull {
+		b := hull[(i+1)%n]
+		for cross(a, b, hull[(j+1)%n]) > cross(a, b, hull[j]) {
+			j = (j + 1) % n
+		}
+		p := hull[j]
+		diameter = max(diameter, math.Hypot(a[0]-p[0], a[1]-p[1]), math.Hypot(b[0]-p[0], b[1]-p[1]))
+	}
+	return diameter
+}
+
+// A median-split k-d tree bounds memory to the adopter set. For ordinal
+// coordinates split only along the non-degenerate axis.
+type seedTree struct {
+	point       [2]float64
+	axis        int
+	left, right *seedTree
+}
+
+func indexSeeds(pts [][2]float64) *seedTree {
+	if len(pts) == 0 {
+		return nil
+	}
+	lo, hi := pts[0], pts[0]
+	for _, p := range pts {
+		for i, v := range p {
+			lo[i] = math.Min(lo[i], v)
+			hi[i] = math.Max(hi[i], v)
 		}
 	}
+	axis := 0
+	if hi[1]-lo[1] > hi[0]-lo[0] {
+		axis = 1
+	}
+	sort.Slice(pts, func(i, j int) bool { return pts[i][axis] < pts[j][axis] })
+	m := len(pts) / 2
+	return &seedTree{pts[m], axis, indexSeeds(pts[:m]), indexSeeds(pts[m+1:])}
+}
 
-	return busLateral, lateralOrder, distMat
+func (t *seedTree) nearest(p [2]float64, best float64) float64 {
+	if t == nil {
+		return best
+	}
+	best = math.Min(best, math.Hypot(t.point[0]-p[0], t.point[1]-p[1]))
+	d := p[t.axis] - t.point[t.axis]
+	first, other := t.left, t.right
+	if d > 0 {
+		first, other = other, first
+	}
+	best = first.nearest(p, best)
+	if math.Abs(d) < best {
+		best = other.nearest(p, best)
+	}
+	return best
 }
 
 // Sample a clipped Gaussian and solve for a common shift that makes the
@@ -795,7 +826,7 @@ func buildClusteredWeights(
 	rng *rand.Rand,
 	homeLaterals []string,
 	lateralOrder []string,
-	distMat map[string]map[string]float64,
+	points LateralPoints,
 	penetrationFrac float64,
 	alpha float64,
 ) []float64 {
@@ -819,33 +850,18 @@ func buildClusteredWeights(
 	if numSeeds >= numLat {
 		numSeeds = numLat - 1
 	}
-	seeds := make([]string, numSeeds)
-	for i := 0; i < numSeeds; i++ {
-		seeds[i] = lateralOrder[perm[i]]
+	seeds := make([][2]float64, numSeeds)
+	for i := range seeds {
+		seeds[i] = points[lateralOrder[perm[i]]]
 	}
-
-	// Characteristic distance scale for exponential proximity decay.
-	var maxDist float64
-	for _, a := range lateralOrder {
-		for _, b := range lateralOrder {
-			if d := distMat[a][b]; d > maxDist {
-				maxDist = d
-			}
-		}
-	}
-	sigma := maxDist * 0.22
+	index := indexSeeds(seeds)
+	sigma := points.Diameter() * 0.22
 	if sigma <= 1e-9 {
-		sigma = 1.0
+		sigma = 1
 	}
-
 	latWeight := make(map[string]float64, numLat)
 	for _, lat := range lateralOrder {
-		minD := math.Inf(1)
-		for _, sd := range seeds {
-			if d := distMat[lat][sd]; d < minD {
-				minD = d
-			}
-		}
+		minD := index.nearest(points[lat], math.Inf(1))
 		prox := math.Exp(-minD / sigma)
 		// Smoothly interpolate from uniform (alpha=0 -> 1.0) to strong lateral hotspots (alpha=1).
 		latWeight[lat] = (1.0 - alpha) + alpha*(0.03+25.0*prox*prox)
@@ -933,7 +949,7 @@ func DistributeFleetOnGraph(
 		return nil, DistributionSummary{}, errors.New("no confirmed OpenDSS load services on residential buses")
 	}
 
-	busLateral, lateralOrder, distMat := AssignBusLaterals(graph, resBuses)
+	busLateral, lateralOrder, points := AssignBusLaterals(graph, resBuses)
 	homeIDs := make([]string, nHomes)
 	homeLaterals := make([]string, nHomes)
 	houses := make(map[string]HouseSpec, nHomes)
@@ -1000,7 +1016,7 @@ func DistributeFleetOnGraph(
 			targetK := int(math.Round(float64(nHomes) * p))
 			var weights []float64
 			if cfg.SpatialMode == SpatialModeClustered {
-				weights = buildClusteredWeights(rng, homeLaterals, lateralOrder, distMat, p, cfg.PeerAlpha)
+				weights = buildClusteredWeights(rng, homeLaterals, lateralOrder, points, p, cfg.PeerAlpha)
 			} else {
 				weights = make([]float64, nHomes)
 				for i := range weights {
@@ -1031,7 +1047,7 @@ func DistributeFleetOnGraph(
 				adopted[idx] = true
 			}
 		} else {
-			weights := buildClusteredWeights(rng, homeLaterals, lateralOrder, distMat, p, cfg.PeerAlpha)
+			weights := buildClusteredWeights(rng, homeLaterals, lateralOrder, points, p, cfg.PeerAlpha)
 			for _, idx := range weightedSelectWithoutReplacement(rng, allIdx, weights, targetK) {
 				adopted[idx] = true
 			}
@@ -1155,7 +1171,7 @@ func EnrichFeederGraphWithTopology(graph *FeederGraph, doc *TopologyDoc) {
 		return
 	}
 	resBuses := resolveResidentialBuses(graph)
-	busLateral, _, _ := AssignBusLaterals(graph, resBuses)
+	busLateral := lateralMembership(graph, resBuses)
 
 	derCountByBus := make(map[string]int)
 	derKWByBus := make(map[string]float64)

@@ -208,9 +208,9 @@
 
     var maxV = 1.0;
     for (var i = 0; i < n; i++) {
-      if (orig[i] > maxV) maxV = orig[i];
-      if (disagg[i] > maxV) maxV = disagg[i];
-      if (uncoord[i] && uncoord[i] > maxV) maxV = uncoord[i];
+      if (Number.isFinite(orig[i]) && orig[i] > maxV) maxV = orig[i];
+      if (Number.isFinite(disagg[i]) && disagg[i] > maxV) maxV = disagg[i];
+      if (Number.isFinite(uncoord[i]) && uncoord[i] > maxV) maxV = uncoord[i];
     }
     maxV = maxV * 1.12;
     var minV = 0.0;
@@ -254,18 +254,16 @@
     // Shaded highlight band between Original Load (top) and Disaggregated Base Load (bottom)
     ctx.save();
     ctx.fillStyle = "rgba(245, 158, 11, 0.28)";
-    ctx.beginPath();
-    for (var f = 0; f < n; f++) {
-      var fx = xFor(f);
-      var fy = yFor(orig[f]);
-      if (f === 0) ctx.moveTo(fx, fy);
-      else ctx.lineTo(fx, fy);
+    for (let i = 1; i < n; i++) {
+      if (![orig[i-1], orig[i], disagg[i-1], disagg[i]].every(Number.isFinite)) continue;
+      ctx.beginPath();
+      ctx.moveTo(xFor(i-1), yFor(orig[i-1]));
+      ctx.lineTo(xFor(i), yFor(orig[i]));
+      ctx.lineTo(xFor(i), yFor(disagg[i]));
+      ctx.lineTo(xFor(i-1), yFor(disagg[i-1]));
+      ctx.closePath();
+      ctx.fill();
     }
-    for (var b = n - 1; b >= 0; b--) {
-      ctx.lineTo(xFor(b), yFor(disagg[b]));
-    }
-    ctx.closePath();
-    ctx.fill();
     ctx.restore();
 
     // Optional thin dotted trace for raw uncoordinated DHW + Appliance kW (shows spikes exceeding P_orig)
@@ -276,9 +274,10 @@
       ctx.setLineDash([2, 3]);
       ctx.beginPath();
       for (var u = 0; u < n; u++) {
-        var ux = xFor(u);
+        if (!Number.isFinite(uncoord[u])) continue;
+      var ux = xFor(u);
         var uy = yFor(uncoord[u]);
-        if (u === 0) ctx.moveTo(ux, uy);
+        if (!Number.isFinite(uncoord[u - 1])) ctx.moveTo(ux, uy);
         else ctx.lineTo(ux, uy);
       }
       ctx.stroke();
@@ -292,9 +291,10 @@
     ctx.setLineDash([6, 4]);
     ctx.beginPath();
     for (var o = 0; o < n; o++) {
+      if (!Number.isFinite(orig[o])) continue;
       var ox = xFor(o);
       var oy = yFor(orig[o]);
-      if (o === 0) ctx.moveTo(ox, oy);
+      if (!Number.isFinite(orig[o - 1])) ctx.moveTo(ox, oy);
       else ctx.lineTo(ox, oy);
     }
     ctx.stroke();
@@ -306,9 +306,10 @@
     ctx.lineWidth = 2.2;
     ctx.beginPath();
     for (var d = 0; d < n; d++) {
+      if (!Number.isFinite(disagg[d])) continue;
       var dx = xFor(d);
       var dy = yFor(disagg[d]);
-      if (d === 0) ctx.moveTo(dx, dy);
+      if (!Number.isFinite(disagg[d - 1])) ctx.moveTo(dx, dy);
       else ctx.lineTo(dx, dy);
     }
     ctx.stroke();
@@ -397,7 +398,7 @@
 
     var maxGal = 0.5;
     for (var i = 0; i < n; i++) {
-      if (hotGal[i] > maxGal) maxGal = hotGal[i];
+      if (Number.isFinite(hotGal[i]) && hotGal[i] > maxGal) maxGal = hotGal[i];
     }
     maxGal *= 1.15;
 
@@ -413,7 +414,7 @@
     // Header label
     ctx.fillStyle = "#475569";
     ctx.font = "600 10.5px -apple-system, BlinkMacSystemFont, sans-serif";
-    var mainsAvg = preview.summary && preview.summary.mean_mains_temp_f ? preview.summary.mean_mains_temp_f.toFixed(1) : "58.0";
+    var mainsAvg = Number.isFinite(preview.summary?.mean_mains_temp_f) ? preview.summary.mean_mains_temp_f.toFixed(1) : "N/A";
     ctx.fillText("Hot-Water Draws (gal / 5-min) · Mains " + mainsAvg + " °F", padL, 12);
 
     // Baseline for bars
@@ -435,7 +436,7 @@
     ctx.fillStyle = "#0ea5e9";
     for (var j = 0; j < n; j++) {
       var g = hotGal[j];
-      if (g <= 0) continue;
+      if (!Number.isFinite(g) || g <= 0) continue;
       var bh = Math.max(1.5, (g / maxGal) * barAreaH);
       ctx.fillRect(xFor(j), barBaseY - bh, barW, bh);
     }
@@ -478,10 +479,99 @@
     }
   }
 
+  // A preview is a read-only snapshot. It includes disabled editor values
+  // during a live run and never enables or submits a mutation control.
+  function housePreview(box, form) {
+    let revision = 0, controller = null, selected = "";
+    box.setAttribute("aria-live", "polite");
+    function invalidate() {
+      ++revision;
+      controller?.abort();
+      controller = null;
+      selected = "";
+      for (const parent of charts.keys()) {
+        if (box.contains(parent)) {
+          observer.unobserve(parent);
+          charts.delete(parent);
+        }
+      }
+      box.classList.remove("notice", "notice-warn");
+      box.replaceChildren();
+    }
+    function snapshot(houseID, regen) {
+      const body = new URLSearchParams({ house_id: houseID, regen_seed: regen ? "1" : "0" });
+      if (form) {
+        for (const field of form.elements) {
+          if (!field.name || field.name === "house_id" || field.type === "submit" ||
+              (field.type === "checkbox" && !field.checked)) continue;
+          body.set(field.name, field.value);
+        }
+      }
+      return body;
+    }
+    async function request({houseID, dss, topology, regen = false}) {
+      invalidate();
+      const id = (form ? form.elements.house_id.value : houseID).trim();
+      if (!id) {
+        box.textContent = "Select a house to preview.";
+        return;
+      }
+      selected = id;
+      const ticket = String(revision);
+      const current = () => ticket === String(revision) && selected === id &&
+        (!form || form.elements.house_id.value.trim() === id);
+      const body = snapshot(id, regen);
+      body.set("form_revision", ticket);
+      if (!form) {
+        body.set("topology", topology);
+        body.set("dss", dss);
+      }
+      controller = new AbortController();
+      box.textContent = "Generating profile for " + id + "…";
+      try {
+        const response = await fetch("/ui/partials/ders/profile-preview", {
+          method: "POST", body, signal: controller.signal
+        });
+        const html = await response.text();
+        if (!current()) return;
+        if (!response.ok) throw new Error(new DOMParser().parseFromString(html, "text/html").body.textContent.trim() || response.statusText);
+        const fragment = new DOMParser().parseFromString(html, "text/html").getElementById("house-profile-preview-inner");
+        if (!fragment?.dataset.preview) throw new Error(fragment?.textContent.trim() || "Invalid preview");
+        const pv = JSON.parse(fragment.dataset.preview);
+        if (pv.house_id !== id || pv.form_revision !== ticket) throw new Error("Preview identity mismatch");
+        fragment.removeAttribute("data-preview");
+        box.replaceChildren(fragment);
+        window.EGoTCharts.drawHouseDisaggChart("canvas-house-disagg", pv);
+        window.EGoTCharts.drawHouseDHWStrip("canvas-house-dhw-strip", pv);
+        if (form && regen && Number.isInteger(pv.dhw_profile?.seed)) {
+          form.elements.seed.value = String(pv.dhw_profile.seed);
+        }
+      } catch (err) {
+        if (current() && err.name !== "AbortError") {
+          box.classList.add("notice", "notice-warn");
+          box.textContent = "Preview failed — " + err.message + " ";
+          const retry = document.createElement("button");
+          retry.type = "button";
+          retry.className = "btn btn-sm";
+          retry.textContent = "Retry";
+          retry.addEventListener("click", () => request({houseID, dss, topology, regen}));
+          box.append(retry);
+        }
+      }
+    }
+    if (form) {
+      form.addEventListener("input", invalidate);
+      form.addEventListener("change", invalidate);
+    }
+    window.addEventListener("pagehide", invalidate);
+    return {request, invalidate};
+  }
+
   window.EGoTCharts = {
+    housePreview,
     drawLineChart: observe(drawLineChart),
-    drawHouseDisaggChart: drawHouseDisaggChart,
-    drawHouseDHWStrip: drawHouseDHWStrip
+    drawHouseDisaggChart: observe(drawHouseDisaggChart),
+    drawHouseDHWStrip: observe(drawHouseDHWStrip)
   };
 })();
 

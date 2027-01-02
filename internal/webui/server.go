@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -156,6 +157,7 @@ func (wb *Workbench) NewHTTPServer() *http.Server {
 
 func (wb *Workbench) parseTemplates() error {
 	funcMap := template.FuncMap{
+		"houseEditor": func(h HouseView) HouseView { h.MemberDERs = nil; return h },
 		"toJSON": func(v any) (template.JS, error) {
 			b, err := json.Marshal(v)
 			return template.JS(b), err
@@ -252,8 +254,7 @@ func (wb *Workbench) parseTemplates() error {
 		if err != nil {
 			return err
 		}
-		// Share the revision control across static editor forms and the
-		// canvas-generated delete form before contextual template escaping.
+		// Add the revision to static editor forms before contextual escaping.
 		if name == "feeders" || name == "ders" {
 			field := []byte(`<input type="hidden" name="topology"`)
 			source = bytes.ReplaceAll(source, field, append([]byte(`<input type="hidden" name="topology_revision" value="{{$.TopologyRevision}}">`), field...))
@@ -340,6 +341,7 @@ func (wb *Workbench) registerRoutes() {
 
 	// JSON, Form & SSE APIs
 	mux.HandleFunc("GET /ui/api/feeders/graph", wb.handleFeederGraphAPI)
+	mux.HandleFunc("GET /ui/api/feeders/bus", wb.handleBusInventory)
 	mux.HandleFunc("POST /ui/api/smartds/download", wb.handleSmartDSDownload)
 
 	mux.HandleFunc("POST /ui/api/ders/distribute", wb.topologyEdit(wb.handleDERDistribute))
@@ -506,7 +508,6 @@ type feedersPageData struct {
 	TopologyRevision   string
 	TopologyPath       string
 	TopologyDoc        *TopologyDoc
-	DERViews           []DERView
 	Graph              *FeederGraph
 	GraphError         string
 	SecondaryBusCount  int
@@ -538,7 +539,6 @@ func (wb *Workbench) handleFeedersPage(w http.ResponseWriter, r *http.Request) {
 		wb.renderPage(w, "feeders", feedersPageData{basePageData: wb.newBaseData(r, "feeders", "Topology unavailable", ""), TopologyError: err.Error()})
 		return
 	}
-	derViews := wb.Configs.BuildDERViews(topoDoc)
 
 	savedRuns := wb.Runs.ListRuns()
 	selectedRunID := strings.TrimSpace(r.URL.Query().Get("run"))
@@ -581,7 +581,6 @@ func (wb *Workbench) handleFeedersPage(w http.ResponseWriter, r *http.Request) {
 		TopologyPath:       topoRel,
 		TopologyRevision:   topoDoc.revision,
 		TopologyDoc:        topoDoc,
-		DERViews:           derViews,
 		Graph:              graph,
 		GraphError:         graphErr,
 		SecondaryBusCount:  secCount,
@@ -609,8 +608,91 @@ func (wb *Workbench) handleFeederGraphAPI(w http.ResponseWriter, r *http.Request
 	if topoDoc, _, tErr := wb.Configs.LoadTopology(topoPath); tErr == nil && topoDoc != nil {
 		EnrichFeederGraphWithTopology(graph, topoDoc)
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(graph)
+	writeJSON(w, http.StatusOK, graph)
+}
+
+// Only return the selected bus and page. Do not expose credential paths
+// or unrelated devices in the inspector.
+func (wb *Workbench) handleBusInventory(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	bus := strings.ToLower(strings.TrimSpace(q.Get("bus")))
+	if bus == "" {
+		writeJSONError(w, 400, "bus is required")
+		return
+	}
+	doc, _, err := wb.Configs.LoadTopology(q.Get("topology"))
+	if err != nil {
+		writeJSONError(w, 400, err.Error())
+		return
+	}
+	if rev := q.Get("revision"); rev != "" && rev != doc.revision {
+		writeJSONError(w, 409, "Topology changed. Reload the feeder.")
+		return
+	}
+	matches := func(v string) bool {
+		base, _, _ := strings.Cut(strings.TrimSpace(v), ".")
+		return strings.EqualFold(base, bus)
+	}
+	var devices, homes []string
+	houseSpecs := map[string]HouseSpec{}
+	for id, h := range doc.Houses {
+		if matches(h.Bus) {
+			houseSpecs[id] = h
+		}
+	}
+	for id, d := range doc.DERs {
+		if matches(d.Bus) {
+			devices = append(devices, id)
+			hid := EffectiveDERHouseID(d)
+			if _, ok := houseSpecs[hid]; !ok && hid != "" {
+				spec := doc.Houses[hid]
+				if spec.Bus == "" {
+					spec.Bus = d.Bus
+				}
+				houseSpecs[hid] = spec
+			}
+		}
+	}
+	for id := range houseSpecs {
+		homes = append(homes, id)
+	}
+	sort.Strings(devices)
+	sort.Strings(homes)
+	pg := inventoryPage(r, "page", max(len(devices), len(homes)), 50)
+	ders, houses := []any{}, []any{}
+	for _, id := range devices[min(len(devices), pg.Start):min(len(devices), pg.End)] {
+		d := doc.DERs[id]
+		ders = append(ders, map[string]any{"id": id, "spec": map[string]any{"bus": d.Bus, "house_id": d.HouseID, "kv": d.KV, "phases": d.Phases, "conn": d.Conn, "der_type": d.DERType, "rated_kw": d.RatedKW, "rated_kvar": d.RatedKVar, "capacity_kwh": d.CapacityKWh}})
+	}
+	for _, id := range homes[min(len(homes), pg.Start):min(len(homes), pg.End)] {
+		houses = append(houses, map[string]any{"id": id, "spec": houseSpecs[id]})
+	}
+	writeJSON(w, 200, map[string]any{"ders": ders, "houses": houses, "page": pg.Number, "pages": pg.Pages})
+}
+
+type inventoryWindow struct {
+	Start, End, Total, Number, Pages int
+	Previous, Next                   string
+}
+
+func inventoryPage(r *http.Request, key string, total, size int) inventoryWindow {
+	q := r.URL.Query()
+	n, _ := strconv.Atoi(q.Get(key))
+	pages := max(1, (total+size-1)/size)
+	n = min(pages, max(1, n))
+	pg := inventoryWindow{Start: (n - 1) * size, End: min(total, n*size), Total: total, Number: n, Pages: pages}
+	q.Del("house")
+	q.Del("msg")
+	q.Del("err")
+	if n > 1 {
+		q.Set(key, strconv.Itoa(n-1))
+		pg.Previous = "?" + q.Encode()
+	}
+	if n < pages {
+		q.Set(key, strconv.Itoa(n+1))
+		pg.Next = "?" + q.Encode()
+	}
+	return pg
 }
 
 type smartdsBrowsePartialData struct {
@@ -685,27 +767,27 @@ var commonClimateLocations = []string{
 type dersPageData struct {
 	TopologyError string
 	basePageData
-	TopologyFiles      []string
-	TopologyRevision   string
-	TopologyPath       string
-	TopologyDoc        *TopologyDoc
-	DERViews           []DERView
-	TotalDERCount      int
-	DERTableTruncated  bool
-	HouseViews         []HouseView
-	QuickHouseViews    []HouseView
-	SelectedHouse      HouseView
-	Feeders            []FeederEntry
-	SelectedDSS        string
-	ClimateLocations   []string
-	DistConfig         FleetDistributionConfig
-	DistPresets        map[string]FleetDistributionConfig
-	FleetSummary       DistributionSummary
-	TotalRatedKW       float64
-	TotalRatedKVar     float64
-	AuthorizedCount    int
-	SuggestedCertCount int
-	SuggestedNextDERID string
+	TopologyFiles          []string
+	TopologyRevision       string
+	TopologyPath           string
+	TopologyDoc            *TopologyDoc
+	DERViews               []DERView
+	TotalDERCount          int
+	DERPage, HousePage     inventoryWindow
+	DERSearch, HouseSearch string
+	QuickHouseViews        []HouseView
+	SelectedHouse          HouseView
+	Feeders                []FeederEntry
+	SelectedDSS            string
+	ClimateLocations       []string
+	DistConfig             FleetDistributionConfig
+	DistPresets            map[string]FleetDistributionConfig
+	FleetSummary           DistributionSummary
+	TotalRatedKW           float64
+	TotalRatedKVar         float64
+	AuthorizedCount        int
+	SuggestedCertCount     int
+	SuggestedNextDERID     string
 }
 
 type housePreviewPartialData struct {
@@ -720,8 +802,34 @@ func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
 		wb.renderPage(w, "ders", dersPageData{basePageData: wb.newBaseData(r, "ders", "Topology unavailable", ""), TopologyError: err.Error()})
 		return
 	}
-	allViews := wb.Configs.BuildDERViews(topoDoc)
+	q := r.URL.Query()
+	derQuery, houseQuery := strings.TrimSpace(q.Get("der_q")), strings.TrimSpace(q.Get("house_q"))
+	derFilter, houseFilter := strings.ToLower(derQuery), strings.ToLower(houseQuery)
+	var ids []string
+	authCount := 0
+	for id, d := range topoDoc.DERs {
+		if derFilter == "" || strings.Contains(strings.ToLower(strings.Join([]string{id, d.Bus, d.HouseID, d.DERType, d.LFDI, d.SFDI}, " ")), derFilter) {
+			ids = append(ids, id)
+		}
+		if wb.Configs.reg != nil && d.LFDI != "" && wb.Configs.reg.IsAuthorized(strings.ToUpper(d.LFDI)) {
+			authCount++
+		}
+	}
+	sort.Strings(ids)
+	derPage := inventoryPage(r, "der_page", len(ids), 50)
+	shownViews := wb.Configs.derViews(topoDoc, ids[derPage.Start:derPage.End])
 	houseViews := wb.Configs.BuildHouseViews(topoDoc)
+	if houseFilter != "" {
+		filtered := houseViews[:0]
+		for _, h := range houseViews {
+			if strings.Contains(strings.ToLower(h.ID+" "+h.Spec.Bus+" "+h.Spec.LoadName), houseFilter) {
+				filtered = append(filtered, h)
+			}
+		}
+		houseViews = filtered
+	}
+	housePage := inventoryPage(r, "house_page", len(houseViews), 20)
+	quickHouses := houseViews[housePage.Start:housePage.End]
 	fleetSummary := ComputeFleetSummary(topoDoc)
 
 	feeders := wb.Configs.ListLocalFeeders()
@@ -749,7 +857,7 @@ func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
 	reqHouseID := strings.TrimSpace(r.URL.Query().Get("house"))
 	var selectedHouse HouseView
 	if len(houseViews) > 0 {
-		selectedHouse = houseViews[0]
+		selectedHouse = quickHouses[0]
 		for _, hv := range houseViews {
 			if hv.ID == reqHouseID {
 				selectedHouse = hv
@@ -764,27 +872,7 @@ func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var totalKW, totalKVar float64
-	var authCount int
-	for _, v := range allViews {
-		totalKW += v.Spec.RatedKW
-		totalKVar += v.Spec.RatedKVar
-		if v.Authorized {
-			authCount++
-		}
-	}
 	certCount := max(1, fleetSummary.MTLSClients)
-	const maxTableDERs = 200
-	shownViews := allViews
-	truncated := false
-	if len(allViews) > maxTableDERs {
-		shownViews = allViews[:maxTableDERs]
-		truncated = true
-	}
-	quickHouses := houseViews
-	if len(quickHouses) > 20 {
-		quickHouses = quickHouses[:20]
-	}
 
 	data := dersPageData{
 		basePageData: wb.newBaseData(
@@ -793,14 +881,12 @@ func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
 			"DER Fleet & Schedules",
 			"House-centric statistical DER fleet distributor, interactive residential cutaway studio, Option B NREL DHW schedules, and per-bus debug overrides.",
 		),
-		TopologyFiles:      files,
-		TopologyPath:       topoRel,
-		TopologyRevision:   topoDoc.revision,
-		TopologyDoc:        topoDoc,
-		DERViews:           shownViews,
-		TotalDERCount:      len(allViews),
-		DERTableTruncated:  truncated,
-		HouseViews:         houseViews,
+		TopologyFiles:    files,
+		TopologyPath:     topoRel,
+		TopologyRevision: topoDoc.revision,
+		TopologyDoc:      topoDoc,
+		DERViews:         shownViews,
+		TotalDERCount:    len(topoDoc.DERs), DERPage: derPage, HousePage: housePage, DERSearch: derQuery, HouseSearch: houseQuery,
 		QuickHouseViews:    quickHouses,
 		SelectedHouse:      selectedHouse,
 		Feeders:            feeders,
@@ -809,8 +895,8 @@ func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
 		DistConfig:         distCfg,
 		DistPresets:        presets,
 		FleetSummary:       fleetSummary,
-		TotalRatedKW:       totalKW,
-		TotalRatedKVar:     totalKVar,
+		TotalRatedKW:       fleetSummary.TotalRatedKW,
+		TotalRatedKVar:     fleetSummary.TotalRatedKVar,
 		AuthorizedCount:    authCount,
 		SuggestedCertCount: certCount,
 		SuggestedNextDERID: nextDERID(topoDoc),
@@ -1134,18 +1220,28 @@ func (wb *Workbench) handleDERRegenCerts(w http.ResponseWriter, r *http.Request)
 	redirectWithFlash(w, r, "/ui/ders?topology="+url.QueryEscape(savedRel), "msg", fmt.Sprintf("Minted client certs, updated SQLite registry, and synced LFDI/SFDI in %s", savedRel))
 }
 
-func parseHouseSpecFromForm(r *http.Request) HouseSpec {
-	bedrooms, _ := strconv.Atoi(r.FormValue("bedrooms"))
-	startDay, _ := strconv.Atoi(r.FormValue("start_day"))
-	numDays, _ := strconv.Atoi(r.FormValue("num_days"))
-	seedVal, seedErr := strconv.Atoi(strings.TrimSpace(r.FormValue("seed")))
-	if seedErr != nil {
-		seedVal = 42
+func parseHouseSpecFromForm(r *http.Request) (HouseSpec, error) {
+	dhw := DefaultDHWProfileSpec()
+	for key, dst := range map[string]*int{"bedrooms": &dhw.Bedrooms, "start_day": &dhw.StartDay, "num_days": &dhw.NumDays, "seed": &dhw.Seed} {
+		if !r.Form.Has(key) {
+			continue
+		}
+		v, err := strconv.Atoi(strings.TrimSpace(r.Form.Get(key)))
+		if err != nil || key != "seed" && v <= 0 {
+			return HouseSpec{}, fmt.Errorf("invalid %s", key)
+		}
+		*dst = v
 	}
-	tankF, _ := strconv.ParseFloat(r.FormValue("tank_temp_f"), 64)
-	mixedF, _ := strconv.ParseFloat(r.FormValue("mixed_temp_f"), 64)
-	dryerDelay, _ := strconv.ParseFloat(r.FormValue("dryer_delay_min"), 64)
-	dryerDur, _ := strconv.ParseFloat(r.FormValue("dryer_duration_min"), 64)
+	for key, dst := range map[string]*float64{"tank_temp_f": &dhw.TankTempF, "mixed_temp_f": &dhw.MixedTempF, "dryer_delay_min": &dhw.DryerDelayMin, "dryer_duration_min": &dhw.DryerDurationMin} {
+		if !r.Form.Has(key) {
+			continue
+		}
+		v, err := strconv.ParseFloat(r.Form.Get(key), 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return HouseSpec{}, fmt.Errorf("invalid %s", key)
+		}
+		*dst = v
+	}
 
 	enabled := r.FormValue("dhw_enabled") == "on" || r.FormValue("dhw_enabled") == "true" || r.FormValue("dhw_enabled") == "1"
 	if r.FormValue("dhw_enabled_present") == "" && r.FormValue("dhw_enabled") == "" {
@@ -1156,19 +1252,8 @@ func parseHouseSpecFromForm(r *http.Request) HouseSpec {
 		incDryer = true
 	}
 
-	dhw := DHWProfileSpec{
-		Enabled:          enabled,
-		Bedrooms:         bedrooms,
-		ClimateLocation:  strings.TrimSpace(r.FormValue("climate_location")),
-		TankTempF:        tankF,
-		MixedTempF:       mixedF,
-		StartDay:         startDay,
-		NumDays:          numDays,
-		Seed:             seedVal,
-		IncludeDryer:     incDryer,
-		DryerDelayMin:    dryerDelay,
-		DryerDurationMin: dryerDur,
-	}
+	dhw.Enabled, dhw.IncludeDryer = enabled, incDryer
+	dhw.ClimateLocation = strings.TrimSpace(r.FormValue("climate_location"))
 	bus := strings.TrimSpace(r.FormValue("bus"))
 	loadName := strings.TrimSpace(r.FormValue("load_name"))
 	if bus == "" {
@@ -1179,19 +1264,23 @@ func parseHouseSpecFromForm(r *http.Request) HouseSpec {
 		Bus:        bus,
 		LoadName:   loadName,
 		DHWProfile: &dhw,
-	}
+	}, nil
 }
 
 func (wb *Workbench) handleHouseUpsert(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form", http.StatusBadRequest)
+		requestError(w, r, "invalid form", http.StatusBadRequest)
 		return
 	}
 	topoRel := r.FormValue("topology")
 	houseID := strings.TrimSpace(r.FormValue("house_id"))
 	redir := "/ui/ders?topology=" + url.QueryEscape(topoRel)
 
-	spec := parseHouseSpecFromForm(r)
+	spec, err := parseHouseSpecFromForm(r)
+	if err != nil {
+		requestError(w, r, err.Error(), 400)
+		return
+	}
 	if spec.DHWProfile.Enabled {
 		g, err := wb.Configs.ExtractFeederGraph(r.Context(), r.FormValue("dss"), "")
 		if err == nil {
@@ -1230,13 +1319,14 @@ func (wb *Workbench) handleHouseDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 type housePreviewPayload struct {
-	DSS         string     `json:"dss"`
-	Topology    string     `json:"topology"`
-	HouseID     string     `json:"house_id"`
-	StepSeconds int        `json:"step_seconds"`
-	Steps       int        `json:"steps"`
-	RegenSeed   bool       `json:"regen_seed"`
-	HouseSpec   *HouseSpec `json:"house_spec,omitempty"`
+	FormRevision string     `json:"form_revision"`
+	DSS          string     `json:"dss"`
+	Topology     string     `json:"topology"`
+	HouseID      string     `json:"house_id"`
+	StepSeconds  int        `json:"step_seconds"`
+	Steps        int        `json:"steps"`
+	RegenSeed    bool       `json:"regen_seed"`
+	HouseSpec    *HouseSpec `json:"house_spec,omitempty"`
 }
 
 func nextPreviewSeed(prev int) int {
@@ -1249,7 +1339,7 @@ func nextPreviewSeed(prev int) int {
 
 func (wb *Workbench) runHousePreviewFromRequest(r *http.Request) (*HouseProfilePreview, error) {
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
-	var dssPath, topoRel, houseID string
+	var dssPath, topoRel, houseID, revision string
 	stepSeconds := 300
 	steps := 288
 	var override *HouseSpec
@@ -1263,6 +1353,10 @@ func (wb *Workbench) runHousePreviewFromRequest(r *http.Request) (*HouseProfileP
 		dssPath = body.DSS
 		topoRel = body.Topology
 		houseID = body.HouseID
+		revision = body.FormRevision
+		if body.StepSeconds < 0 || body.Steps < 0 {
+			return nil, errors.New("invalid preview horizon")
+		}
 		if body.StepSeconds > 0 {
 			stepSeconds = body.StepSeconds
 		}
@@ -1272,19 +1366,26 @@ func (wb *Workbench) runHousePreviewFromRequest(r *http.Request) (*HouseProfileP
 		regenSeed = body.RegenSeed
 		override = body.HouseSpec
 	} else {
-		_ = r.ParseForm()
-		dssPath = r.FormValue("dss")
-		topoRel = r.FormValue("topology")
-		houseID = r.FormValue("house_id")
-		if v, err := strconv.Atoi(r.FormValue("step_seconds")); err == nil && v > 0 {
-			stepSeconds = v
+		if err := r.ParseForm(); err != nil {
+			return nil, err
 		}
-		if v, err := strconv.Atoi(r.FormValue("steps")); err == nil && v > 0 {
-			steps = v
+		dssPath, topoRel, houseID, revision = r.FormValue("dss"), r.FormValue("topology"), r.FormValue("house_id"), r.FormValue("form_revision")
+		for key, dst := range map[string]*int{"step_seconds": &stepSeconds, "steps": &steps} {
+			if !r.Form.Has(key) {
+				continue
+			}
+			n, err := strconv.Atoi(r.Form.Get(key))
+			if err != nil || n <= 0 {
+				return nil, fmt.Errorf("invalid %s", key)
+			}
+			*dst = n
 		}
 		regenSeed = r.FormValue("regen_seed") == "true" || r.FormValue("regen_seed") == "1" || r.URL.Query().Get("regen_seed") == "1"
 		if r.Method == http.MethodPost && (r.FormValue("bedrooms") != "" || r.FormValue("climate_location") != "" || r.FormValue("seed") != "" || regenSeed) {
-			sp := parseHouseSpecFromForm(r)
+			sp, err := parseHouseSpecFromForm(r)
+			if err != nil {
+				return nil, err
+			}
 			if sp.Bus == "" {
 				sp.Bus = houseID
 			}
@@ -1308,31 +1409,42 @@ func (wb *Workbench) runHousePreviewFromRequest(r *http.Request) (*HouseProfileP
 		override.DHWProfile.Seed = nextPreviewSeed(override.DHWProfile.Seed)
 	}
 
-	return wb.Configs.PreviewHouseProfile(r.Context(), dssPath, topoRel, houseID, stepSeconds, steps, override)
+	if steps > 2000 || stepSeconds > 64800 {
+		return nil, errors.New("preview horizon too large")
+	}
+	preview, err := wb.Configs.PreviewHouseProfile(r.Context(), dssPath, topoRel, houseID, stepSeconds, steps, override)
+	if err != nil {
+		return nil, err
+	}
+	if preview == nil || preview.HouseID != strings.TrimSpace(houseID) {
+		return nil, errors.New("unexpected house in preview response")
+	}
+	result := *preview
+	result.FormRevision = revision
+	return &result, nil
 }
 
 func (wb *Workbench) handleHouseProfilePreviewAPI(w http.ResponseWriter, r *http.Request) {
 	preview, err := wb.runHousePreviewFromRequest(r)
 	if r.Header.Get("HX-Request") == "true" || r.URL.Query().Get("format") == "html" {
 		if err != nil {
-			wb.renderPartial(w, "partial_house_profile_preview", housePreviewPartialData{Error: err.Error()})
+			requestError(w, r, err.Error(), 400)
 			return
 		}
 		wb.renderPartial(w, "partial_house_profile_preview", housePreviewPartialData{Preview: preview})
 		return
 	}
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		requestError(w, r, err.Error(), http.StatusBadRequest)
 		return
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(preview)
+	writeJSON(w, http.StatusOK, preview)
 }
 
 func (wb *Workbench) handleHouseProfilePreviewPartial(w http.ResponseWriter, r *http.Request) {
 	preview, err := wb.runHousePreviewFromRequest(r)
 	if err != nil {
-		wb.renderPartial(w, "partial_house_profile_preview", housePreviewPartialData{Error: err.Error()})
+		requestError(w, r, err.Error(), 400)
 		return
 	}
 	wb.renderPartial(w, "partial_house_profile_preview", housePreviewPartialData{Preview: preview})

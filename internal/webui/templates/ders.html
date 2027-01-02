@@ -357,6 +357,15 @@
     </div>
   </section>
 
+  <form method="get" class="inventory-search">
+    <input type="hidden" name="topology" value="{{.TopologyPath}}">
+    <input type="hidden" name="dss" value="{{.SelectedDSS}}">
+    <label>Find a house <input name="house_q" placeholder="House, bus or load" value="{{.HouseSearch}}"></label>
+    <label>Find a DER <input name="der_q" placeholder="ID, bus, house, type or identity" value="{{.DERSearch}}"></label>
+    <button class="btn btn-sm" type="submit">Search inventories</button>
+    <a href="/ui/ders?topology={{.TopologyPath}}&dss={{.SelectedDSS}}">Clear</a>
+  </form>
+
   <!-- House DHW & Option B Load Disaggregation Preview -->
   <section class="panel" aria-label="House DHW and Load Disaggregation Preview">
     <div class="panel-header">
@@ -369,13 +378,11 @@
       <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
         {{range .QuickHouseViews}}
           <button type="button" class="btn btn-sm {{if eq .ID $.SelectedHouse.ID}}btn-primary{{end}}"
-                  onclick='populateHouseForm({{toJSON .}})'>
+                  data-house='{{toJSON (houseEditor .)}}'>
             {{.ID}} ({{len .MemberDERs}})
           </button>
         {{end}}
-        {{if gt (len .HouseViews) (len .QuickHouseViews)}}
-          <span class="badge">+{{len .HouseViews}} total homes</span>
-        {{end}}
+        {{template "inventory_nav" .HousePage}}
       </div>
     </div>
 
@@ -464,16 +471,10 @@
 
             <div style="margin-top:14px;display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;">
               <div style="display:flex;gap:8px;align-items:center;">
-                <button type="button" id="btn-preview-house" class="btn btn-primary"
-                        hx-post="/ui/partials/ders/profile-preview"
-                        hx-include="#form-house-dhw"
-                        hx-target="#house-profile-preview-box">
+                <button type="button" id="btn-preview-house" class="btn btn-primary">
                   Preview Profile
                 </button>
-                <button type="button" id="btn-new-seed-house" class="btn"
-                        hx-post="/ui/partials/ders/profile-preview?regen_seed=1"
-                        hx-include="#form-house-dhw"
-                        hx-target="#house-profile-preview-box">
+                <button type="button" id="btn-new-seed-house" class="btn">
                   New Seed
                 </button>
               </div>
@@ -500,7 +501,7 @@
   </section>
 
   <!-- Bus Debug Overrides & Active Fleet Inventory (Collapsed when large) -->
-  <details class="panel" {{if le .TotalDERCount 30}}open{{end}}>
+  <details class="panel" {{if or (le .TotalDERCount 30) .DERSearch (gt .DERPage.Number 1)}}open{{end}}>
     <summary class="panel-header" style="cursor:pointer;list-style:none;">
       <div>
         <h2 class="panel-title">Bus Debug Overrides &amp; Active DER Inventory ({{.TotalDERCount}} DERs in {{.TopologyPath}})</h2>
@@ -508,9 +509,10 @@
           Inspect sampled per-bus ratings or manually override individual DER specs. For large SMART-DS feeders, click any bus directly on <a href="/ui/feeders?dss={{.SelectedDSS}}&topology={{.TopologyPath}}">Feeder Topology Canvas</a>.
         </div>
       </div>
-      <span class="badge">{{if .DERTableTruncated}}Showing first {{len .DERViews}} of {{.TotalDERCount}}{{else}}{{.TotalDERCount}} rows{{end}}</span>
+      <span class="badge">{{.DERPage.Total}} matching DERs</span>
     </summary>
     <div class="panel-body">
+      {{template "inventory_nav" .DERPage}}
       <div class="split-2">
         <div class="table-wrap">
           <table class="data-table" id="ders-fleet-table">
@@ -545,7 +547,7 @@
                   <td class="mono" style="font-size:11px;" title="LFDI: {{.Spec.LFDI}} | Cert: {{.Spec.Cert}}">
                     <div>{{if .Spec.SFDI}}{{.Spec.SFDI}}{{else}}pending cert{{end}}</div>
                     <div>
-                      {{if .Authorized}}<span class="badge badge-ok">Auth</span>{{else}}<span class="badge badge-warn">Unregistered</span>{{end}}
+                      {{if or (not .CertExists) (not .KeyExists)}}<span class="badge badge-warn">Missing files</span>{{else if .Authorized}}<span class="badge badge-ok">Auth</span>{{else}}<span class="badge badge-warn">Unregistered</span>{{end}}
                     </div>
                   </td>
                   <td class="right" style="white-space:nowrap;">
@@ -997,7 +999,19 @@
     document.getElementById("edit-der-sched").value = "";
   }
 
+  const houseForm = document.getElementById("form-house-dhw");
+  const preview = houseForm && EGoTCharts.housePreview(document.getElementById("house-profile-preview-box"), houseForm);
+  if (preview) {
+    document.getElementById("btn-preview-house").addEventListener("click", () => preview.request({}));
+    document.getElementById("btn-new-seed-house").addEventListener("click", () => preview.request({regen: true}));
+  }
+
+  document.querySelectorAll("button[data-house]").forEach(button => {
+    button.addEventListener("click", () => populateHouseForm(JSON.parse(button.dataset.house)));
+  });
+
   function populateHouseForm(hv) {
+    preview?.invalidate();
     if (!hv) return;
     document.getElementById("house-id-input").value = hv.id || "";
     document.getElementById("house-bus-input").value = (hv.spec && hv.spec.bus) || "";

@@ -15,14 +15,14 @@
   <div class="header-actions">
     <form method="get" action="/ui/feeders" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:0;">
       <label for="select-feeder-dss" style="font-size:12px;font-weight:600;color:var(--text-secondary);">Feeder</label>
-      <select id="select-feeder-dss" name="dss" class="inline-select" onchange="this.form.submit()">
+      <select id="select-feeder-dss" name="dss" class="inline-select">
         {{range .Feeders}}
           <option value="{{.RelPath}}" {{if eq .RelPath $.SelectedDSS}}selected{{end}}>{{.Name}} [{{.Source}}]</option>
         {{end}}
       </select>
 
       <label for="select-overlay-run" style="font-size:12px;font-weight:600;color:var(--text-secondary);">Voltage Overlay</label>
-      <select id="select-overlay-run" name="run" class="inline-select" onchange="this.form.submit()">
+      <select id="select-overlay-run" name="run" class="inline-select">
         <option value="">None (DER Density Heatmap)</option>
         {{range .SavedRuns}}
           <option value="{{.RunID}}" {{if eq .RunID $.SelectedRunID}}selected{{end}}>{{.RunID}} ({{.Scenario}})</option>
@@ -52,7 +52,7 @@
     </div>
     <div class="kpi-card">
       <div class="kpi-label">Distributed Fleet</div>
-      <div class="kpi-value">{{len .DERViews}} DERs</div>
+      <div class="kpi-value">{{len .TopologyDoc.DERs}} DERs</div>
       <div class="kpi-sub mono">{{len .TopologyDoc.Houses}} homes · {{.TopologyPath}}</div>
     </div>
   </div>
@@ -87,6 +87,7 @@
 
       <div class="canvas-stage">
         <canvas id="feeder-topology-canvas"></canvas>
+        <div id="canvas-empty" role="status" hidden>No buses to display. Check the feeder and bus tier.</div>
         <div id="feeder-canvas-tooltip" class="canvas-tooltip"></div>
 
         <div id="legend-der-density" class="voltage-legend" {{if ne .SelectedRunID ""}}style="display:none;"{{end}}>
@@ -147,6 +148,7 @@
             <div id="insp-bus-homes-list" style="display:flex;flex-direction:column;gap:6px;"></div>
           </div>
 
+          <div id="bus-pages" class="inventory-search"></div>
           <!-- Assigned DERs & Sampled Ratings with inline Edit / Remove -->
           <div style="margin-bottom:12px;">
             <div class="kpi-label" style="margin-bottom:5px;">Assigned DERs &amp; Sampled Ratings</div>
@@ -217,7 +219,7 @@
         <h2 class="panel-title" id="feeder-bus-dhw-title">Bus Option B DHW Profile Preview</h2>
         <div style="font-size:12px;color:var(--text-secondary);">24-hour (5-minute) Original vs. Disaggregated Base Load preview from <code>dhw-event-gen</code>.</div>
       </div>
-      <button type="button" class="btn btn-sm" onclick="document.getElementById('feeder-bus-dhw-section').style.display='none';">Close Preview</button>
+      <button type="button" class="btn btn-sm" id="btn-close-preview">Close Preview</button>
     </div>
     <div class="panel-body" id="feeder-bus-dhw-preview"></div>
   </section>
@@ -253,62 +255,40 @@
 
 <script src="/ui/static/feeder_canvas.js"></script>
 <script>
+  for (const id of ["select-feeder-dss", "select-overlay-run"]) {
+    document.getElementById(id)?.addEventListener("change", event => event.target.form.submit());
+  }
   (function () {
     var graphData = {{toJSON .Graph}};
-    var dersMap = {{toJSON .TopologyDoc.DERs}};
-    var housesMap = {{toJSON .TopologyDoc.Houses}};
+    let busRequest;
     var activeTopology = {{toJSON .TopologyPath}};
     var activeDSS = {{toJSON .SelectedDSS}};
     var activeRunID = {{toJSON .SelectedRunID}};
     var isRunning = {{toJSON .IsRunning}};
     var suggestedNextDERID = {{toJSON .SuggestedNextDERID}};
 
-    function escapeHtml(s) {
-      return String(s || "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
+    const revision = {{toJSON .TopologyRevision}};
+    const previewSection = document.getElementById("feeder-bus-dhw-section");
+    const preview = EGoTCharts.housePreview(document.getElementById("feeder-bus-dhw-preview"));
+    function closePreview() {
+      preview.invalidate();
+      previewSection.style.display = "none";
+    }
+    document.getElementById("btn-close-preview").addEventListener("click", closePreview);
+    function previewBusHouseDHW(houseID) {
+      previewSection.style.display = "block";
+      document.getElementById("feeder-bus-dhw-title").textContent = "Option B DHW Profile Preview — " + houseID;
+      previewSection.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      preview.request({houseID, dss: activeDSS, topology: activeTopology});
     }
 
-    window.previewBusHouseDHW = function (houseId) {
-      var section = document.getElementById("feeder-bus-dhw-section");
-      var box = document.getElementById("feeder-bus-dhw-preview");
-      var title = document.getElementById("feeder-bus-dhw-title");
-      section.style.display = "block";
-      title.textContent = "Option B DHW Profile Preview — " + houseId;
-      box.innerHTML = '<div class="notice">Running <code>dhw-event-gen</code> Option B disaggregation preview for <code>' + escapeHtml(houseId) + '</code>...</div>';
-      section.scrollIntoView({ behavior: "smooth", block: "nearest" });
-
-      var body = new URLSearchParams({
-        dss: activeDSS,
-        topology: activeTopology,
-        house_id: houseId,
-        step_seconds: "300",
-        steps: "288"
-      });
-      fetch("/ui/partials/ders/profile-preview", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/x-www-form-urlencoded",
-          "HX-Request": "true"
-        },
-        body: body.toString()
-      })
-        .then(function (r) { return r.text(); })
-        .then(function (html) {
-          box.innerHTML = html;
-          // Execute inline chart script tags returned in the preview partial
-          box.querySelectorAll("script").forEach(function (oldScript) {
-            var s = document.createElement("script");
-            s.textContent = oldScript.textContent;
-            oldScript.parentNode.replaceChild(s, oldScript);
-          });
-        })
-        .catch(function (err) {
-          box.innerHTML = '<div class="notice notice-warn">Preview failed: ' + escapeHtml(err) + '</div>';
-        });
-    };
+    function append(parent, tag, css, text) {
+      const element = document.createElement(tag);
+      element.className = css;
+      if (text != null) element.textContent = text;
+      parent.append(element);
+      return element;
+    }
 
     var busServices = new Map(((graphData && graphData.buses) || []).map(b => [b.id, b.services || []]));
     function fillPlacement(sp, id) {
@@ -327,7 +307,7 @@
       fields.der_id.readOnly = !!id;
       fields.der_id.value = id || suggestedNextDERID;
     }
-    window.editBusDEROverride = function (derObj) {
+    function editBusDEROverride(derObj) {
       if (!derObj || isRunning) return;
       document.getElementById("place-service").value = "";
       fillPlacement(derObj.spec, derObj.id);
@@ -338,7 +318,10 @@
       canvasId: "feeder-topology-canvas",
       tooltipId: "feeder-canvas-tooltip",
       initialColorMode: initialMode,
-      onSelectBus: function (node) {
+      onSelectBus: selectBus
+    });
+
+    async function selectBus(node, page = 1) {
         document.getElementById("bus-inspector-empty").style.display = "none";
         document.getElementById("bus-inspector-details").style.display = "block";
         document.getElementById("insp-bus-id").textContent = node.id;
@@ -348,67 +331,82 @@
         document.getElementById("insp-bus-summary").textContent = node.der_count + " DERs (" + node.der_kw.toFixed(1) + " kW) · " + puStr;
         document.getElementById("insp-primary-warning").style.display = (!node.is_secondary && node.kv_base > 0.65) ? "block" : "none";
 
-        // Render Home(s) on this bus
-        var homesEl = document.getElementById("insp-bus-homes-list");
-        var homes = node.houses || [];
-        if (homes.length === 0) {
-          homesEl.innerHTML = '<div style="font-size:12px;color:var(--text-muted);">No explicit HouseSpec mapped on this bus yet.</div>';
-        } else {
-          homesEl.innerHTML = homes.map(function (h) {
-            var dhw = (h.spec && h.spec.dhw_profile) || {};
-            var seed = dhw.seed !== undefined ? dhw.seed : 42;
-            var dhwBadge = dhw.enabled ? '<span class="badge badge-ok">dhw-event-gen · seed ' + escapeHtml(seed) + '</span>' : '<span class="badge">DHW off</span>';
-            var studioUrl = "/ui/ders?topology=" + encodeURIComponent(activeTopology) + "&dss=" + encodeURIComponent(activeDSS) + "&house=" + encodeURIComponent(h.id);
-            return (
-              '<div class="bus-home-card">' +
-                '<div>' +
-                  '<div class="mono" style="font-weight:700;">' + escapeHtml(h.id) + '</div>' +
-                  '<div style="margin-top:2px;">' + dhwBadge + '</div>' +
-                '</div>' +
-                '<div style="display:flex;gap:5px;flex-wrap:wrap;">' +
-                  '<button type="button" class="btn btn-sm btn-primary" onclick="previewBusHouseDHW(\'' + escapeHtml(h.id) + '\')">Preview DHW</button>' +
-                  '<a href="' + studioUrl + '" class="btn btn-sm">Studio</a>' +
-                '</div>' +
-              '</div>'
-            );
-          }).join("");
+        closePreview();
+        busRequest?.abort();
+        const request = new AbortController();
+        busRequest = request;
+        const homesEl = document.getElementById("insp-bus-homes-list");
+        const dersEl = document.getElementById("insp-bus-ders-list");
+        const nav = document.getElementById("bus-pages");
+        const form = document.getElementById("form-canvas-place-der");
+        form.hidden = true;
+        nav.replaceChildren();
+        homesEl.textContent = "Loading bus inventory…";
+        dersEl.replaceChildren();
+        let data;
+        try {
+          const query = new URLSearchParams({topology: activeTopology, bus: node.id, page, revision});
+          const response = await fetch("/ui/api/feeders/bus?" + query, {signal: request.signal});
+          data = await response.json();
+          if (!response.ok) throw new Error(data.error);
+        } catch (error) {
+          if (!request.signal.aborted) homesEl.textContent = "Inventory unavailable — " + error.message;
+          return;
+        }
+        if (request.signal.aborted) return;
+        form.hidden = false;
+        if (data.pages > 1) {
+          for (const [label, target] of [["Previous",page-1],["Next",page+1]]) {
+            const button = append(nav, "button", "btn btn-sm", label);
+            button.disabled = target < 1 || target > data.pages;
+            button.addEventListener("click", () => selectBus(node, target));
+          }
+          nav.append("Page " + page + " of " + data.pages);
+        }
+        const homes = data.houses;
+        homesEl.textContent = homes.length ? "" : "No explicit HouseSpec mapped on this bus yet.";
+        for (const h of homes) {
+          const card = append(homesEl, "div", "bus-home-card");
+          const info = append(card, "div", "");
+          append(info, "div", "mono", h.id);
+          const dhw = h.spec?.dhw_profile;
+          append(info, "span", dhw?.enabled ? "badge badge-ok" : "badge",
+            dhw?.enabled ? "dhw-event-gen · seed " + (dhw.seed ?? 42) : "DHW off");
+          const actions = append(card, "div", "");
+          const button = append(actions, "button", "btn btn-sm btn-primary", "Preview DHW");
+          button.type = "button";
+          button.addEventListener("click", () => previewBusHouseDHW(h.id));
+          const link = append(actions, "a", "btn btn-sm", "Studio");
+          link.href = "/ui/ders?" + new URLSearchParams({topology: activeTopology, dss: activeDSS, house: h.id});
         }
 
-        // Render Assigned DERs & Sampled Ratings with inline Edit + Remove
-        var dersEl = document.getElementById("insp-bus-ders-list");
-        var busDERs = node.ders || [];
-        var redirUrl = "/ui/feeders?dss=" + encodeURIComponent(activeDSS) + "&run=" + encodeURIComponent(activeRunID) + "&topology=" + encodeURIComponent(activeTopology);
-        if (busDERs.length === 0) {
-          dersEl.innerHTML = '<div style="font-size:12px;color:var(--text-muted);">No DERs assigned to this bus. Use the override form below to add one.</div>';
-        } else {
-          dersEl.innerHTML = busDERs.map(function (d, idx) {
-            var sp = d.spec || {};
-            var capStr = sp.capacity_kwh ? (" · " + Number(sp.capacity_kwh).toFixed(1) + " kWh") : "";
-            var disabledAttr = isRunning ? "disabled" : "";
-            return (
-              '<div class="bus-der-card">' +
-                '<div>' +
-                  '<div class="mono" style="font-weight:600;">' + escapeHtml(d.id) + '</div>' +
-                  '<div><span class="badge badge-accent">' + escapeHtml(sp.der_type || "generic") + '</span> <span class="mono">' + Number(sp.rated_kw || 0).toFixed(2) + ' kW' + capStr + '</span></div>' +
-                '</div>' +
-                '<div style="display:flex;gap:4px;">' +
-                  '<button type="button" class="btn btn-sm" ' + disabledAttr + ' data-bus-der-idx="' + idx + '">Edit</button>' +
-                  '<form method="post" action="/ui/api/ders/delete" style="display:inline;margin:0;">' +
-                    '<input type="hidden" name="topology" value="' + escapeHtml(activeTopology) + '">' +
-                    '<input type="hidden" name="der_id" value="' + escapeHtml(d.id) + '">' +
-                    '<input type="hidden" name="redirect" value="' + escapeHtml(redirUrl) + '">' +
-                    '<button type="submit" class="btn btn-sm" ' + disabledAttr + '>Remove</button>' +
-                  '</form>' +
-                '</div>' +
-              '</div>'
-            );
-          }).join("");
-          dersEl.querySelectorAll("button[data-bus-der-idx]").forEach(function (btn) {
-            btn.addEventListener("click", function () {
-              var i = parseInt(btn.getAttribute("data-bus-der-idx"), 10);
-              if (!isNaN(i) && busDERs[i]) window.editBusDEROverride(busDERs[i]);
-            });
-          });
+        const busDERs = data.ders;
+        const redirect = "/ui/feeders?" + new URLSearchParams({dss: activeDSS, run: activeRunID, topology: activeTopology});
+        dersEl.textContent = busDERs.length ? "" : "No DERs assigned to this bus. Use the override form below to add one.";
+        for (const d of busDERs) {
+          const sp = d.spec || {};
+          const card = append(dersEl, "div", "bus-der-card");
+          const info = append(card, "div", "");
+          append(info, "div", "mono", d.id);
+          append(info, "span", "badge badge-accent", sp.der_type || "generic");
+          const capacity = sp.capacity_kwh == null ? "" : " · " + Number(sp.capacity_kwh).toFixed(1) + " kWh";
+          append(info, "span", "mono", " " + Number(sp.rated_kw ?? 0).toFixed(2) + " kW" + capacity);
+          const edit = append(card, "button", "btn btn-sm", "Edit");
+          edit.type = "button";
+          edit.disabled = isRunning;
+          edit.addEventListener("click", () => editBusDEROverride(d));
+          const form = append(card, "form", "");
+          form.method = "post";
+          form.action = "/ui/api/ders/delete";
+          for (const [name, value] of Object.entries({topology: activeTopology, topology_revision: revision, der_id: d.id, redirect})) {
+            const input = append(form, "input", "");
+            input.type = "hidden";
+            input.name = name;
+            input.value = value;
+          }
+          const remove = append(form, "button", "btn btn-sm", "Remove");
+          remove.type = "submit";
+          remove.disabled = isRunning;
         }
 
         if (isRunning) return;
@@ -427,11 +425,10 @@
         };
         if (services.length === 1) selector.value = "0";
         selector.onchange();
-      }
-    });
+    }
 
-    if (viewer && graphData) {
-      viewer.setData(graphData, dersMap, housesMap);
+    if (viewer) {
+      viewer.setData(graphData);
       document.getElementById("canvas-color-mode").addEventListener("change", function (e) {
         var mode = e.target.value;
         viewer.setColorMode(mode);

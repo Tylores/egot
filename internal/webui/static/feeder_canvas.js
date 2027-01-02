@@ -6,7 +6,7 @@
   "use strict";
 
   function puToColor(pu) {
-    if (pu === null || pu === undefined || isNaN(pu)) {
+    if (!Number.isFinite(pu)) {
       return "#64748b"; // neutral slate when unsolved
     }
     // Piecewise linear interpolation: 0.94 (amber #d97706) -> 1.00 (teal #0d9488) -> 1.06 (crimson #dc2626)
@@ -43,11 +43,7 @@
   }
 
   function computeFallbackLayout(buses, branches) {
-    var byId = {};
-    buses.forEach(function (b) {
-      byId[b.id.toLowerCase()] = b;
-    });
-    var adj = {};
+    var adj = Object.create(null);
     buses.forEach(function (b) {
       adj[b.id.toLowerCase()] = [];
     });
@@ -74,17 +70,16 @@
       }
     });
 
-    var depth = {};
+    var depth = Object.create(null);
     var layers = [];
-    var visited = {};
-    var queue = [];
+    var visited = Object.create(null);
 
     function bfsFrom(start) {
       visited[start] = true;
       depth[start] = 0;
-      queue.push(start);
-      while (queue.length > 0) {
-        var cur = queue.shift();
+      const queue = [start];
+      for (let head = 0; head < queue.length; head++) {
+        var cur = queue[head];
         var d = depth[cur];
         if (!layers[d]) layers[d] = [];
         layers[d].push(cur);
@@ -106,7 +101,7 @@
       if (!visited[id]) bfsFrom(id);
     });
 
-    var coords = {};
+    var coords = Object.create(null);
     for (var lvl = 0; lvl < layers.length; lvl++) {
       var row = layers[lvl] || [];
       for (var j = 0; j < row.length; j++) {
@@ -125,8 +120,9 @@
 
     var state = {
       graph: null,
-      dersByBus: {},
-      housesByBus: {},
+      fitted: 1,
+      dirty: true,
+      frame: null,
       maxBusDERKW: 20,
       nodes: [],
       nodeByKey: {},
@@ -153,51 +149,42 @@
       canvas.width = Math.max(300, Math.floor(rect.width * dpr));
       canvas.height = Math.max(300, Math.floor(rect.height * dpr));
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      render();
+      fitView();
     }
 
-    function setData(graph, dersMap, housesMap) {
+    function setData(graph) {
       state.graph = graph;
-      state.dersByBus = {};
-      state.housesByBus = {};
       state.maxBusDERKW = 15;
-
-      Object.keys(dersMap || {}).sort().forEach(function (derId) {
-        var d = dersMap[derId];
-        var bKey = String(d.bus || "").split(".")[0].toLowerCase();
-        if (!state.dersByBus[bKey]) state.dersByBus[bKey] = [];
-        state.dersByBus[bKey].push({ id: derId, spec: d });
-      });
-
-      Object.keys(housesMap || {}).sort().forEach(function (houseId) {
-        var h = housesMap[houseId];
-        var bKey = String((h && h.bus) || "").split(".")[0].toLowerCase();
-        if (!bKey) return;
-        if (!state.housesByBus[bKey]) state.housesByBus[bKey] = [];
-        state.housesByBus[bKey].push({ id: houseId, spec: h });
-      });
-
-      var buses = (graph && graph.buses) || [];
-      var branches = (graph && graph.branches) || [];
-      var fallback = computeFallbackLayout(buses, branches);
-
-      state.nodes = [];
-      state.nodeByKey = {};
-      buses.forEach(function (b) {
-        var key = b.id.toLowerCase();
-        var wx = b.has_coord && b.x !== null ? b.x : (fallback[key] ? fallback[key].x : 0);
-        var wy = b.has_coord && b.y !== null ? -b.y : (fallback[key] ? fallback[key].y : 0);
-        var busDERs = state.dersByBus[key] || [];
-        var busHouses = state.housesByBus[key] || [];
-        var derCount = busDERs.length || b.der_count || 0;
-        var derKW = 0;
-        if (busDERs.length > 0) {
-          for (var k = 0; k < busDERs.length; k++) {
-            derKW += Number(busDERs[k].spec.rated_kw) || 0;
-          }
-        } else {
-          derKW = Number(b.der_kw) || 0;
+      state.selectedBusKey = state.hoverNode = null;
+      const buses = graph?.buses || [];
+      const branches = graph?.branches || [];
+      const located = b => b.has_coord && Number.isFinite(b.x) && Number.isFinite(b.y);
+      const missing = buses.filter(b => !located(b));
+      const fallback = missing.length ? computeFallbackLayout(buses, branches) : null;
+      // Normalize synthetic coordinates into the measured extent, retaining
+      // the aspect ratio of each layout. Never mix raw BFS units with degrees.
+      function bounds(points) {
+        let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+        for (const {x, y} of points) {
+          x0 = Math.min(x0, x); x1 = Math.max(x1, x);
+          y0 = Math.min(y0, y); y1 = Math.max(y1, y);
         }
+        return {x: (x0+x1)/2, y: (y0+y1)/2, span: Math.max(x1-x0, y1-y0) || 1};
+      }
+      const real = missing.length < buses.length ? bounds(buses.filter(located)) : null;
+      const virtual = fallback && bounds(missing.map(b => fallback[b.id.toLowerCase()]));
+      state.nodes = [];
+      state.nodeByKey = Object.create(null);
+      buses.forEach(function (b) {
+        const key = b.id.toLowerCase();
+        const pos = located(b) ? b : fallback[key];
+        const extent = located(b) ? real : virtual;
+        // Give unmapped buses their own band so fallback nodes cannot
+        // obscure measured ones, even when both sets contain one bus.
+        const wx = (pos.x - extent.x) / extent.span + (!located(b) && real ? 1.1 : 0);
+        const wy = (pos.y - extent.y) / extent.span * (located(b) ? -1 : 1);
+        const derCount = b.der_count || 0;
+        const derKW = b.der_kw || 0;
         if (derKW > state.maxBusDERKW) state.maxBusDERKW = derKW;
 
         var node = {
@@ -214,8 +201,7 @@
           lateral_id: b.lateral_id || "",
           der_count: derCount,
           der_kw: Math.round(derKW * 100) / 100,
-          ders: busDERs,
-          houses: busHouses,
+
         };
         state.nodes.push(node);
         state.nodeByKey[key] = node;
@@ -241,12 +227,15 @@
 
     function fitView() {
       var vis = state.nodes.filter(isNodeVisible);
-      if (!vis.length) vis = state.nodes;
+      state.dirty = true;
+      const empty = document.getElementById("canvas-empty");
+      if (empty) empty.hidden = vis.length > 0;
+      state.empty = !vis.length;
       var rect = canvas.parentElement.getBoundingClientRect();
-      var w = Math.max(300, rect.width);
-      var h = Math.max(300, rect.height);
+      var w = rect.width;
+      var h = rect.height;
       if (!vis.length) {
-        state.scale = 1;
+        state.scale = state.fitted = 1;
         state.offsetX = w / 2;
         state.offsetY = h / 2;
         render();
@@ -267,7 +256,8 @@
       var sx = (w - pad * 2) / spanX;
       var sy = (h - pad * 2) / spanY;
       state.scale = Math.min(sx, sy);
-      if (!isFinite(state.scale) || state.scale <= 0) state.scale = 1;
+      if (!Number.isFinite(state.scale) || state.scale <= 0 || vis.length === 1) state.scale = 1;
+      state.fitted = state.scale;
 
       var cx = (minX + maxX) / 2;
       var cy = (minY + maxY) / 2;
@@ -290,7 +280,18 @@
       }
     }
 
+    function project() {
+      if (!state.dirty) return;
+      state.dirty = false;
+      for (const n of state.nodes) {
+        n.sx = n.wx * state.scale + state.offsetX;
+        n.sy = n.wy * state.scale + state.offsetY;
+      }
+      rebuildSpatialIndex();
+    }
+
     function hitTest(mx, my) {
+      project();
       var cs = state.cellSize;
       var gx = Math.floor(mx / cs);
       var gy = Math.floor(my / cs);
@@ -314,17 +315,19 @@
     }
 
     function render() {
+      if (state.frame === null) state.frame = requestAnimationFrame(paint);
+    }
+
+    function paint() {
+      state.frame = null;
+      canvas.dataset.zoom = String(state.scale / state.fitted);
       var rect = canvas.parentElement.getBoundingClientRect();
       var w = rect.width;
       var h = rect.height;
       ctx.clearRect(0, 0, w, h);
 
-      for (var i = 0; i < state.nodes.length; i++) {
-        var nd = state.nodes[i];
-        nd.sx = nd.wx * state.scale + state.offsetX;
-        nd.sy = nd.wy * state.scale + state.offsetY;
-      }
-      rebuildSpatialIndex();
+      if (state.empty) return;
+      project();
 
       // Draw branches
       ctx.lineWidth = 1.35;
@@ -401,6 +404,8 @@
     canvas.addEventListener("mousedown", function (ev) {
       state.dragging = true;
       state.dragMoved = false;
+      state.downX = ev.clientX;
+      state.downY = ev.clientY;
       state.lastX = ev.clientX;
       state.lastY = ev.clientY;
     });
@@ -417,7 +422,9 @@
       if (state.dragging) {
         var dx = ev.clientX - state.lastX;
         var dy = ev.clientY - state.lastY;
-        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) state.dragMoved = true;
+        if (Math.hypot(ev.clientX - state.downX, ev.clientY - state.downY) > 3) state.dragMoved = true;
+        if (!state.dragMoved) return;
+        state.dirty = true;
         state.offsetX += dx;
         state.offsetY += dy;
         state.lastX = ev.clientX;
@@ -470,7 +477,9 @@
       var mx = ev.clientX - rect.left;
       var my = ev.clientY - rect.top;
       var factor = ev.deltaY < 0 ? 1.16 : 1 / 1.16;
-      var nextScale = state.scale * factor;
+      const nextScale = Math.max(state.fitted / 4, Math.min(state.fitted * 64, state.scale * factor));
+      if (state.empty || nextScale === state.scale) return;
+      state.dirty = true;
       state.offsetX = mx - ((mx - state.offsetX) / state.scale) * nextScale;
       state.offsetY = my - ((my - state.offsetY) / state.scale) * nextScale;
       state.scale = nextScale;
@@ -478,14 +487,14 @@
     }, { passive: false });
 
     window.addEventListener("resize", resizeCanvas);
-    setTimeout(resizeCanvas, 0);
+    new ResizeObserver(resizeCanvas).observe(canvas.parentElement);
 
     return {
       setData: setData,
       fitView: fitView,
       setFilterMode: function (mode) {
         state.filterMode = mode;
-        render();
+        fitView();
       },
       setColorMode: function (mode) {
         state.colorMode = mode === "voltage" ? "voltage" : "der_density";
@@ -509,6 +518,8 @@
         }
         if (!target) return false;
         var rect = canvas.parentElement.getBoundingClientRect();
+        if (!isNodeVisible(target)) return false;
+        state.dirty = true;
         state.selectedBusKey = target.key;
         state.offsetX = rect.width / 2 - target.wx * state.scale;
         state.offsetY = rect.height / 2 - target.wy * state.scale;

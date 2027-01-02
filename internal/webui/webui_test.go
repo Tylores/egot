@@ -465,9 +465,11 @@ func TestPreRunCleanSlateReset(t *testing.T) {
 	}
 
 	// Execute clean-slate reset.
-	if err := opSvc.ResetOperationalState(sslDir); err != nil {
-		t.Fatalf("ResetOperationalState: %v", err)
+	wb, err := webui.New(webui.Options{RepoRoot: tmp, SSLDir: sslDir, Operator: opSvc, Registry: reg})
+	if err != nil {
+		t.Fatal(err)
 	}
+	routeRequest(t, wb, "/ui/api/system/reset", url.Values{}, 303)
 
 	if _, exists := repo.Get("123:frq-stale-1"); exists {
 		t.Fatal("stale operational FRQ row survived ResetOperationalState")
@@ -966,7 +968,7 @@ func TestHouseProfilePreviewEndpointsWithMockRunner(t *testing.T) {
 				DERUncoordKWh:    0.442,
 				SubtractedKWh:    0.400,
 				TotalHotGal:      10.5,
-				MeanMainsTempF:   64.5,
+				MeanMainsTempF:   floatPtr(64.5),
 				MinTankTempC:     49.2,
 				MaxTankTempC:     54.0,
 				ClampedStepCount: 1,
@@ -986,6 +988,10 @@ func TestHouseProfilePreviewEndpointsWithMockRunner(t *testing.T) {
 		t.Fatalf("GET /ui/ders missing House DHW preview panel")
 	}
 
+	partial := routeRequest(t, wb, "/ui/partials/ders/profile-preview?dss=model/IEEE13Nodeckt.dss&topology=config/der_topology.example.json&house_id=house_671", nil, 200)
+	if !strings.Contains(partial.Body.String(), "data-preview=") {
+		t.Fatal(partial.Body)
+	}
 	// 2. POST /ui/api/ders/profile-preview JSON contract (with regen_seed=true).
 	jsonBody := `{"dss":"model/IEEE13Nodeckt.dss","topology":"config/der_topology.example.json","house_id":"house_671","step_seconds":300,"steps":288,"regen_seed":true}`
 	apiReq := httptest.NewRequest(http.MethodPost, "/ui/api/ders/profile-preview", strings.NewReader(jsonBody))
@@ -1008,6 +1014,7 @@ func TestHouseProfilePreviewEndpointsWithMockRunner(t *testing.T) {
 
 	// 3. POST /ui/partials/ders/profile-preview HTML fragment contract.
 	form := url.Values{
+		"form_revision":    {"27"},
 		"dss":              {"model/IEEE13Nodeckt.dss"},
 		"topology":         {"config/der_topology.example.json"},
 		"house_id":         {"house_671"},
@@ -1030,10 +1037,13 @@ func TestHouseProfilePreviewEndpointsWithMockRunner(t *testing.T) {
 		t.Fatalf("POST /ui/partials/ders/profile-preview status = %d, body = %s", partRec.Code, partRec.Body.String())
 	}
 	htmlOut := partRec.Body.String()
+	if strings.Contains(htmlOut, "<script") {
+		t.Fatal("preview should be data only")
+	}
 	for _, want := range []string{
 		"canvas-house-disagg",
 		"canvas-house-dhw-strip",
-		"drawHouseDisaggChart",
+		"data-preview=", "form_revision",
 		"Clamped: 1 / 4 steps",
 		"cw · step 2–8",
 		"dryer · step 10–19",
@@ -2734,6 +2744,47 @@ func routeRequest(t *testing.T, wb *webui.Workbench, path string, form url.Value
 	return rec
 }
 
+func TestWorkbenchMutationAndLifecycleRoutes(t *testing.T) {
+	_, wb, req := simulationFixture(t, "exec sleep 30")
+	for _, p := range []string{"/", "/ui", "/ui/"} {
+		if got := routeRequest(t, wb, p, nil, 302).Header().Get("Location"); got != "/ui/feeders" {
+			t.Fatal(got)
+		}
+	}
+	edit := func(op string, form url.Values) {
+		form.Set("topology", req.TopologyPath)
+		routeRequest(t, wb, "/ui/api/ders/"+op, form, 303)
+	}
+	edit("houses/upsert", url.Values{"house_id": {"h"}, "house_bus": {"671"}, "bus": {"671"}, "dhw_enabled_present": {"1"}})
+	edit("upsert", url.Values{"der_id": {"extra"}, "operation": {"create"}, "rated_kw": {"7"}, "bus": {"671"}, "house_id": {"h"}})
+	edit("regen-certs", url.Values{"count": {"2"}})
+	doc, _, err := wb.Configs.LoadTopology(req.TopologyPath)
+	if err != nil || doc.DERs["extra"].LFDI == "" || doc.DERs["extra"].LFDI == doc.DERs["d"].LFDI || doc.Houses["h"].Bus != "671" {
+		t.Fatalf("missing house or unique certificate: %v %+v", err, doc)
+	}
+	edit("delete", url.Values{"der_id": {"extra"}})
+	edit("houses/delete", url.Values{"house_id": {"h"}})
+	doc, _, err = wb.Configs.LoadTopology(req.TopologyPath)
+	if err != nil || len(doc.DERs) != 1 || len(doc.Houses) != 0 {
+		t.Fatalf("failed deletes %v %+v", err, doc)
+	}
+	wb.Traffic.Record(webui.TrafficEntry{Path: "/dcap", Status: 200})
+	routeRequest(t, wb, "/ui/api/traffic/clear", url.Values{}, 303)
+	if entries, _ := wb.Traffic.Query(webui.TrafficFilter{}); len(entries) != 0 {
+		t.Fatal("traffic retained")
+	}
+	started := routeRequest(t, wb, "/ui/api/runs/start", url.Values{"scenario": {"baseline"}, "feeder_dss": {req.FeederDSS}, "topology_path": {req.TopologyPath}, "workers": {"1"}, "step_seconds": {"300"}, "steps": {"1"}, "mup_post_rate": {"300"}}, 202)
+	var run webui.RunMeta
+	if err := json.Unmarshal(started.Body.Bytes(), &run); err != nil || run.RunID == "" {
+		t.Fatal(started.Body)
+	}
+	routeRequest(t, wb, "/ui/api/system/reset", url.Values{}, 409)
+	stopped := routeRequest(t, wb, "/ui/api/runs/stop", url.Values{"run_id": {run.RunID}}, 200)
+	if !strings.Contains(stopped.Body.String(), "terminated") {
+		t.Fatal(stopped.Body)
+	}
+}
+
 func TestSmartDSRoutesAndIntegrity(t *testing.T) {
 	const prefix = "SMART-DS/v1.0/2018/AUS/P1R/scenarios/base_timeseries/opendss/"
 	started := make(chan struct{}, 4)
@@ -2870,5 +2921,26 @@ func TestSmartDSRoutesAndIntegrity(t *testing.T) {
 	waitJob("cancel", "failed")
 	if _, err := wb.SmartDS.StartDownload(prefix + "late/"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("start after shutdown: %v", err)
+	}
+}
+
+func TestLateralDiameter(t *testing.T) {
+	// Compare with the original all-pairs definition on small fixtures.
+	points := webui.LateralPoints{}
+	for n := 0; n < 90; n++ {
+		var want float64
+		for _, p := range points {
+			for _, q := range points {
+				want = max(want, math.Hypot(p[0]-q[0], p[1]-q[1]))
+			}
+		}
+		if got := points.Diameter(); got != want {
+			t.Fatalf("n=%d diameter %g want %g", n, got, want)
+		}
+		y := 0
+		if n > 10 {
+			y = (n * 7) % 23
+		}
+		points[fmt.Sprint(n)] = [2]float64{float64(n * n % 29), float64(y)}
 	}
 }

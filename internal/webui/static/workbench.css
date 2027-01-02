@@ -1361,6 +1361,22 @@ html, body {
 
 
 
+.inventory-search {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-block: 8px;
+  font-size: 13px;
+}
+.inventory-search input { padding: 7px; border: 1px solid var(--border-subtle); border-radius: 4px; }
+#canvas-empty {
+  position: absolute;
+  inset: 45% 0 auto;
+  text-align: center;
+  color: var(--text-secondary);
+  pointer-events: none;
+}
 #request-pending {
   position: fixed;
   z-index: 100;

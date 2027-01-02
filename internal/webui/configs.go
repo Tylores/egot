@@ -110,7 +110,7 @@ func NormalizeAndValidateDHWProfile(p *DHWProfileSpec) error {
 	if p.NumDays == 0 {
 		p.NumDays = 1
 	}
-	if p.NumDays < 1 || p.StartDay+p.NumDays-1 > 365 {
+	if p.NumDays < 1 || p.NumDays > 366-p.StartDay {
 		return fmt.Errorf("dhw_profile.num_days (%d) from start_day %d exceeds 365-day year", p.NumDays, p.StartDay)
 	}
 	if p.DryerDelayMin < 0 {
@@ -155,19 +155,20 @@ type HouseApplianceEvent struct {
 
 // HouseProfileSummary holds 24h energy, water, and clamping KPIs for a house preview.
 type HouseProfileSummary struct {
-	OrigKWh          float64 `json:"orig_kwh"`
-	DisaggBaseKWh    float64 `json:"disagg_base_kwh"`
-	DERUncoordKWh    float64 `json:"der_uncoord_kwh"`
-	SubtractedKWh    float64 `json:"subtracted_kwh"`
-	TotalHotGal      float64 `json:"total_hot_gal"`
-	MeanMainsTempF   float64 `json:"mean_mains_temp_f"`
-	MinTankTempC     float64 `json:"min_tank_temp_c"`
-	MaxTankTempC     float64 `json:"max_tank_temp_c"`
-	ClampedStepCount int     `json:"clamped_count"`
+	OrigKWh          float64  `json:"orig_kwh"`
+	DisaggBaseKWh    float64  `json:"disagg_base_kwh"`
+	DERUncoordKWh    float64  `json:"der_uncoord_kwh"`
+	SubtractedKWh    float64  `json:"subtracted_kwh"`
+	TotalHotGal      float64  `json:"total_hot_gal"`
+	MeanMainsTempF   *float64 `json:"mean_mains_temp_f"`
+	MinTankTempC     float64  `json:"min_tank_temp_c"`
+	MaxTankTempC     float64  `json:"max_tank_temp_c"`
+	ClampedStepCount int      `json:"clamped_count"`
 }
 
 // HouseProfilePreview mirrors the JSON payload returned by scripts/preview_house_profile.py.
 type HouseProfilePreview struct {
+	FormRevision    string                `json:"form_revision,omitempty"`
 	HouseID         string                `json:"house_id"`
 	Bus             string                `json:"bus"`
 	LoadName        string                `json:"load_name"`
@@ -421,6 +422,8 @@ type GraphExtractorFunc func(ctx context.Context, dssPath, runSummaryPath string
 // ConfigStore manages local OpenDSS feeders, DER/house topology JSONs, SSL client certificate
 // regeneration, house DHW profile previews, and scenario presets.
 type ConfigStore struct {
+	metadataMu sync.Mutex
+	metadata   map[string]fileMetadata
 	// Lock order: operations (editor request/reset/start), edits (store RMW),
 	// mu (file writes and run reservation), then RunManager.mu.
 	operations        sync.Mutex
@@ -731,6 +734,32 @@ func EffectiveDERHouseID(sp DERSpec) string {
 	return strings.TrimSpace(sp.Bus)
 }
 
+// Short-lived display metadata only. Run preflight always verifies the files.
+type fileMetadata struct {
+	exists  bool
+	expires time.Time
+}
+
+func (cs *ConfigStore) fileExists(path string) bool {
+	if path == "" {
+		return false
+	}
+	path = cs.absolute(path)
+	cs.metadataMu.Lock()
+	defer cs.metadataMu.Unlock()
+	now := time.Now()
+	if cached, ok := cs.metadata[path]; ok && now.Before(cached.expires) {
+		return cached.exists
+	}
+	info, err := os.Stat(path)
+	ok := err == nil && info.Mode().IsRegular()
+	if cs.metadata == nil || len(cs.metadata) >= 2048 {
+		cs.metadata = make(map[string]fileMetadata)
+	}
+	cs.metadata[path] = fileMetadata{ok, now.Add(15 * time.Second)}
+	return ok
+}
+
 // BuildDERViews returns sorted DERView records enriched with cert/key file checks and registry status.
 func (cs *ConfigStore) BuildDERViews(doc *TopologyDoc) []DERView {
 	if doc == nil {
@@ -741,23 +770,16 @@ func (cs *ConfigStore) BuildDERViews(doc *TopologyDoc) []DERView {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
+	return cs.derViews(doc, ids)
+}
 
+func (cs *ConfigStore) derViews(doc *TopologyDoc, ids []string) []DERView {
 	views := make([]DERView, 0, len(ids))
 	for _, id := range ids {
 		sp := doc.DERs[id]
 		if sp.Phases <= 0 {
 			sp.Phases = 1
 		}
-		certAbs := sp.Cert
-		if !filepath.IsAbs(certAbs) {
-			certAbs = filepath.Join(cs.repoRoot, filepath.FromSlash(sp.Cert))
-		}
-		keyAbs := sp.Key
-		if !filepath.IsAbs(keyAbs) {
-			keyAbs = filepath.Join(cs.repoRoot, filepath.FromSlash(sp.Key))
-		}
-		_, certErr := os.Stat(certAbs)
-		_, keyErr := os.Stat(keyAbs)
 		auth := false
 		if cs.reg != nil && sp.LFDI != "" {
 			auth = cs.reg.IsAuthorized(strings.ToUpper(sp.LFDI))
@@ -776,8 +798,8 @@ func (cs *ConfigStore) BuildDERViews(doc *TopologyDoc) []DERView {
 			ID:               id,
 			Spec:             sp,
 			EffectiveHouseID: EffectiveDERHouseID(sp),
-			CertExists:       certErr == nil,
-			KeyExists:        keyErr == nil,
+			CertExists:       cs.fileExists(sp.Cert),
+			KeyExists:        cs.fileExists(sp.Key),
 			Authorized:       auth,
 			ScheduleText:     schedText,
 			VoltVarText:      vvText,
@@ -1209,12 +1231,18 @@ func (cs *ConfigStore) PreviewHouseProfile(
 		}
 		tmpName := tmpFile.Name()
 		defer os.Remove(tmpName)
-		enc, _ := json.MarshalIndent(tmpDoc, "", "  ")
+		enc, err := json.MarshalIndent(tmpDoc, "", "  ")
+		if err != nil {
+			_ = tmpFile.Close()
+			return nil, fmt.Errorf("encode preview: %w", err)
+		}
 		if _, wErr := tmpFile.Write(enc); wErr != nil {
 			_ = tmpFile.Close()
 			return nil, wErr
 		}
-		_ = tmpFile.Close()
+		if err := tmpFile.Close(); err != nil {
+			return nil, err
+		}
 		targetTopoPath = tmpName
 	}
 
@@ -1471,6 +1499,7 @@ func (cs *ConfigStore) CertificateProgress() (int64, int64) {
 // Generate a new batch under unused names. Existing client files remain valid
 // for saved runs. Publish the new topology only after every worker has joined.
 func (cs *ConfigStore) RegenerateCertsAndSync(ctx context.Context, relPath string, count int) (string, error) {
+	defer func() { cs.metadataMu.Lock(); cs.metadata = nil; cs.metadataMu.Unlock() }()
 	cs.edits.Lock()
 	defer cs.edits.Unlock()
 	if cs.runReserved() {
