@@ -1,7 +1,6 @@
 package webui
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -14,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -42,21 +40,6 @@ var ValidApplianceRoles = map[string]bool{
 	"battery":      true,
 	"hvac":         true,
 	"ev":           true,
-}
-
-// uvPythonCommand builds an *exec.Cmd executing `uv run python <scriptAndArgs...>`
-// rooted at repoRoot, honoring optional EGOT_UV_BIN (defaulting to "uv").
-func uvPythonCommand(ctx context.Context, repoRoot string, scriptAndArgs ...string) *exec.Cmd {
-	uvBin := strings.TrimSpace(os.Getenv("EGOT_UV_BIN"))
-	if uvBin == "" {
-		uvBin = "uv"
-	}
-	fullArgs := make([]string, 0, 2+len(scriptAndArgs))
-	fullArgs = append(fullArgs, "run", "python")
-	fullArgs = append(fullArgs, scriptAndArgs...)
-	cmd := exec.CommandContext(ctx, uvBin, fullArgs...)
-	cmd.Dir = repoRoot
-	return cmd
 }
 
 // DHWProfileSpec configures house-level NREL/Building America DHW & appliance
@@ -1110,16 +1093,13 @@ print(json.dumps(graph, allow_nan=False))
 	args := []string{"-c", extract, absDSS, runSummaryPath}
 	cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	cmd := uvPythonCommand(cctx, cs.repoRoot, args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("extract feeder services: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	stdout, err := runPython(cctx, cs.repoRoot, args...)
+	if err != nil {
+		return nil, fmt.Errorf("extract feeder services: %w", err)
 	}
 
 	var graph FeederGraph
-	if err := json.Unmarshal(stdout.Bytes(), &graph); err != nil {
+	if err := json.Unmarshal(stdout, &graph); err != nil {
 		return nil, fmt.Errorf("parse feeder graph JSON: %w", err)
 	}
 	return &graph, nil
@@ -1212,7 +1192,7 @@ func (cs *ConfigStore) PreviewHouseProfile(
 	scriptPath := filepath.Join(cs.repoRoot, "scripts", "preview_house_profile.py")
 	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	cmd := uvPythonCommand(
+	stdout, err := runPython(
 		cctx,
 		cs.repoRoot,
 		scriptPath,
@@ -1222,15 +1202,12 @@ func (cs *ConfigStore) PreviewHouseProfile(
 		"--step-seconds", fmt.Sprintf("%d", stepSeconds),
 		"--steps", fmt.Sprintf("%d", steps),
 	)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("preview_house_profile.py failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+	if err != nil {
+		return nil, fmt.Errorf("preview_house_profile.py failed: %w", err)
 	}
 
 	var preview HouseProfilePreview
-	if err := json.Unmarshal(stdout.Bytes(), &preview); err != nil {
+	if err := json.Unmarshal(stdout, &preview); err != nil {
 		return nil, fmt.Errorf("parse house profile preview JSON: %w", err)
 	}
 	return &preview, nil

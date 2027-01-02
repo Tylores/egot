@@ -434,7 +434,7 @@ func (wb *Workbench) handleFeedersPage(w http.ResponseWriter, r *http.Request) {
 	selectedRunID := strings.TrimSpace(r.URL.Query().Get("run"))
 	var runSummaryPath string
 	if selectedRunID != "" {
-		if rd, lErr := wb.Runs.LoadRun(selectedRunID); lErr == nil {
+		if rd, lErr := wb.Runs.loadRun(r.Context(), selectedRunID); lErr == nil {
 			runSummaryPath = rd.SummaryPath
 		}
 	}
@@ -486,7 +486,7 @@ func (wb *Workbench) handleFeederGraphAPI(w http.ResponseWriter, r *http.Request
 	topoPath := r.URL.Query().Get("topology")
 	var sumPath string
 	if runID != "" {
-		if rd, err := wb.Runs.LoadRun(runID); err == nil {
+		if rd, err := wb.Runs.loadRun(r.Context(), runID); err == nil {
 			sumPath = rd.SummaryPath
 		}
 	}
@@ -1556,7 +1556,7 @@ func (wb *Workbench) handleRunsPage(w http.ResponseWriter, r *http.Request) {
 	var detail *RunDetail
 	var minPU, maxPU, meanLoss, verKWh, billUSD, ppyUSD float64
 	if runID != "" && runID != "latest" {
-		if rd, err := wb.Runs.LoadRun(runID); err == nil {
+		if rd, err := wb.Runs.loadRun(r.Context(), runID); err == nil {
 			detail = rd
 			if rd.Summary != nil && len(rd.Summary.StepRecords) > 0 {
 				sr := rd.Summary.StepRecords
@@ -1602,7 +1602,7 @@ func (wb *Workbench) handleRunsPage(w http.ResponseWriter, r *http.Request) {
 
 func (wb *Workbench) handleRunExportCSV(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("runID")
-	rd, err := wb.Runs.LoadRun(runID)
+	rd, err := wb.Runs.loadRun(r.Context(), runID)
 	if err != nil || rd.CSVPath == "" {
 		http.Error(w, "run CSV not found", http.StatusNotFound)
 		return
@@ -1614,7 +1614,7 @@ func (wb *Workbench) handleRunExportCSV(w http.ResponseWriter, r *http.Request) 
 
 func (wb *Workbench) handleRunExportJSON(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("runID")
-	rd, err := wb.Runs.LoadRun(runID)
+	rd, err := wb.Runs.loadRun(r.Context(), runID)
 	if err != nil || rd.SummaryPath == "" {
 		http.Error(w, "run summary JSON not found", http.StatusNotFound)
 		return
@@ -1626,7 +1626,7 @@ func (wb *Workbench) handleRunExportJSON(w http.ResponseWriter, r *http.Request)
 
 func (wb *Workbench) handleRunExportTrafficJSON(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("runID")
-	rd, err := wb.Runs.LoadRun(runID)
+	rd, err := wb.Runs.loadRun(r.Context(), runID)
 	if err != nil || rd.TrafficStatsPath == "" {
 		http.Error(w, "run traffic_stats.json not found", http.StatusNotFound)
 		return
@@ -1638,7 +1638,7 @@ func (wb *Workbench) handleRunExportTrafficJSON(w http.ResponseWriter, r *http.R
 
 func (wb *Workbench) handleRunExportPrivacyJSON(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("runID")
-	rd, err := wb.Runs.LoadRun(runID)
+	rd, err := wb.Runs.loadRun(r.Context(), runID)
 	if err != nil || rd.PrivacyReportPath == "" {
 		http.Error(w, "run privacy_report.json not found", http.StatusNotFound)
 		return
@@ -1650,7 +1650,7 @@ func (wb *Workbench) handleRunExportPrivacyJSON(w http.ResponseWriter, r *http.R
 
 func (wb *Workbench) handleRunExportPrivacyTex(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("runID")
-	rd, err := wb.Runs.LoadRun(runID)
+	rd, err := wb.Runs.loadRun(r.Context(), runID)
 	if err != nil || rd.PrivacyTableTexPath == "" {
 		http.Error(w, "run privacy_table.tex not found", http.StatusNotFound)
 		return
@@ -1699,8 +1699,8 @@ func (wb *Workbench) handleComparePage(w http.ResponseWriter, r *http.Request) {
 	var report *ComparisonReport
 	var cmpErr string
 	if runAID != "" && runBID != "" {
-		rdA, errA := wb.Runs.LoadRun(runAID)
-		rdB, errB := wb.Runs.LoadRun(runBID)
+		rdA, errA := wb.Runs.loadRun(r.Context(), runAID)
+		rdB, errB := wb.Runs.loadRun(r.Context(), runBID)
 		switch {
 		case errA != nil:
 			cmpErr = errA.Error()
@@ -1735,8 +1735,8 @@ func (wb *Workbench) handleComparePage(w http.ResponseWriter, r *http.Request) {
 func (wb *Workbench) handleCompareExportCSV(w http.ResponseWriter, r *http.Request) {
 	runAID := r.URL.Query().Get("runA")
 	runBID := r.URL.Query().Get("runB")
-	rdA, errA := wb.Runs.LoadRun(runAID)
-	rdB, errB := wb.Runs.LoadRun(runBID)
+	rdA, errA := wb.Runs.loadRun(r.Context(), runAID)
+	rdB, errB := wb.Runs.loadRun(r.Context(), runBID)
 	if errA != nil || errB != nil {
 		http.Error(w, "both runA and runB must be valid completed runs", http.StatusBadRequest)
 		return
@@ -1775,17 +1775,19 @@ func (wb *Workbench) handleCompareExportFigures(w http.ResponseWriter, r *http.R
 	}
 
 	scriptPath := filepath.Join(wb.opts.RepoRoot, "scripts", "generate_dissertation_plots.py")
-	cmd := uvPythonCommand(
-		r.Context(),
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Minute)
+	defer cancel()
+	_, err := runPython(
+		ctx,
 		wb.opts.RepoRoot,
 		scriptPath,
 		"--baseline", dirA,
 		"--service", dirB,
 		"--out-dir", figDir,
 	)
-	out, err := cmd.CombinedOutput()
+
 	if err != nil {
-		http.Error(w, fmt.Sprintf("generate_dissertation_plots.py failed: %v\n%s", err, string(out)), http.StatusInternalServerError)
+		http.Error(w, fmt.Sprintf("generate_dissertation_plots.py failed: %v", err), http.StatusInternalServerError)
 		return
 	}
 

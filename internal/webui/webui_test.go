@@ -1875,3 +1875,29 @@ func TestStudioInspectorAndHouseValidation(t *testing.T) {
 		t.Fatal("enabled Option B for unmatched load")
 	}
 }
+
+func stubSimulation(t *testing.T, root, script string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(root, "scripts"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "scripts", "egot_sim.py"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	uv := filepath.Join(root, "uv")
+	if err := os.WriteFile(uv, []byte("#!/bin/sh\n"+script+"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EGOT_UV_BIN", uv)
+	t.Setenv("EGOT_CLIENT_BIN", "/bin/true")
+}
+
+func TestExplorerBoundedDiagnostics(t *testing.T) {
+	root := t.TempDir()
+	stubSimulation(t, root, "printf '%0200000d' 0 >&2; exit 7")
+	em := webui.NewExplorerManager(root, nil)
+	_, err := em.GetSchemas(t.Context(), true)
+	if err == nil || !strings.Contains(err.Error(), "exit status 7") || len(err.Error()) > 66000 {
+		t.Fatal("missing failure or unbounded diagnostic output")
+	}
+}

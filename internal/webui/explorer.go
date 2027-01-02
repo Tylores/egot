@@ -107,14 +107,8 @@ func (em *ExplorerManager) execExploreScript(ctx context.Context, args []string)
 
 	scriptPath := filepath.Join(em.repoRoot, "scripts", "explore_service.py")
 	fullArgs := append([]string{scriptPath}, args...)
-	cmd := uvPythonCommand(ctx, em.repoRoot, fullArgs...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("explore_service.py failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
-	}
-	return stdout.Bytes(), nil
+	return runPython(ctx, em.repoRoot, fullArgs...)
+
 }
 
 // GetSchemas returns the auto-discovered Python PARAM_SCHEMA list, caching it in memory unless refresh is true.

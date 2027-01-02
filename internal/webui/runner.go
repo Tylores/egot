@@ -1,7 +1,7 @@
 package webui
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -19,6 +21,159 @@ import (
 	"syscall"
 	"time"
 )
+
+// A single supervisor owns Start, pipe drainage, process-group shutdown and
+// Wait. os/exec copies output to our writers and closes the pipes on Wait.
+// Writers must continue to accept bytes after reaching their display limit.
+type boundedOutput struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	n := min(len(p), b.limit-b.buf.Len())
+	b.overflow = b.overflow || n < len(p)
+	b.buf.Write(p[:n])
+	return len(p), nil
+}
+
+type lineWriter struct {
+	line      []byte
+	truncated bool
+	emit      func(string)
+}
+
+func (w *lineWriter) Write(p []byte) (int, error) {
+	const limit = 8 << 10
+	total := len(p)
+	for len(p) > 0 {
+		part, rest, newline := bytes.Cut(p, []byte{'\n'})
+		n := min(len(part), limit-len(w.line))
+		w.line = append(w.line, part[:n]...)
+		w.truncated = w.truncated || n < len(part)
+		if newline {
+			w.flush()
+		}
+		p = rest
+	}
+	return total, nil
+}
+
+func (w *lineWriter) flush() {
+	line := strings.TrimSuffix(string(w.line), "\r")
+	if w.truncated {
+		line += " … [truncated]"
+	}
+	w.emit(line)
+	w.line, w.truncated = w.line[:0], false
+}
+
+func uvExecutable() (string, error) {
+	bin := strings.TrimSpace(os.Getenv("EGOT_UV_BIN"))
+	if bin == "" {
+		bin = "uv"
+	}
+	path, err := exec.LookPath(bin)
+	if err != nil {
+		return "", fmt.Errorf("locate uv: %w", err)
+	}
+	return filepath.Abs(path)
+}
+
+func runPython(ctx context.Context, root string, args ...string) ([]byte, error) {
+	bin, err := uvExecutable()
+	if err != nil {
+		return nil, err
+	}
+	stdout := &boundedOutput{limit: 64 << 20}
+	stderr := &boundedOutput{limit: 64 << 10}
+	if err := supervise(ctx, root, bin, args, stdout, stderr, "", nil); err != nil {
+		if diagnostic := strings.TrimSpace(stderr.buf.String()); diagnostic != "" {
+			if stderr.overflow {
+				diagnostic += " … [truncated]"
+			}
+			return nil, fmt.Errorf("%w: %s", err, diagnostic)
+		}
+		return nil, err
+	}
+	if stdout.overflow {
+		return nil, errors.New("Python output exceeds 64 MiB")
+	}
+	return stdout.buf.Bytes(), nil
+}
+
+// Linux can adopt orphaned descendants when the group leader exits first.
+var adoptDescendants = func() error { return nil }
+
+func supervise(ctx context.Context, root, bin string, args []string, stdout, stderr io.Writer, client string, started func()) error {
+	if _, ok := ctx.Deadline(); !ok {
+		return errors.New("missing operation deadline")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := adoptDescendants(); err != nil {
+		return err
+	}
+	cmd := exec.Command(bin, append([]string{"run", "python"}, args...)...)
+	cmd.Dir = root
+	if client != "" {
+		cmd.Env = append(cmd.Environ(), "EGOT_CLIENT_BIN="+client)
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.WaitDelay = time.Second
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if started != nil {
+		started()
+	}
+	group := -cmd.Process.Pid
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	waited := false
+	var err error
+	select {
+	case err = <-done:
+		waited = true
+	case <-ctx.Done():
+	}
+	// A leader may exit before its descendants, including while they hold
+	// output pipes open. Signal the entire group even in that case.
+	if syscall.Kill(group, syscall.SIGTERM) == nil {
+		until := time.Now().Add(750 * time.Millisecond)
+		for time.Now().Before(until) && syscall.Kill(group, 0) == nil {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if e := syscall.Kill(group, syscall.SIGKILL); e != nil && !errors.Is(e, syscall.ESRCH) {
+			err = errors.Join(err, e)
+		}
+	}
+	if !waited {
+		err = errors.Join(err, <-done)
+	}
+	// Wait only on adopted children of this operation, never another job.
+	until := time.Now().Add(time.Second)
+	for {
+		pid, e := syscall.Wait4(group, nil, syscall.WNOHANG, nil)
+		if errors.Is(e, syscall.EINTR) || pid > 0 {
+			continue
+		}
+		if errors.Is(e, syscall.ECHILD) {
+			break
+		}
+		if e != nil {
+			return errors.Join(err, e)
+		}
+		if time.Now().After(until) {
+			return errors.Join(err, errors.New("child cleanup timed out"))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return errors.Join(ctx.Err(), err)
+}
 
 // ErrRunAlreadyActive is returned when StartRun is invoked while another run is executing.
 var ErrRunAlreadyActive = errors.New("another simulation run is already active")
@@ -463,7 +618,7 @@ func (rm *RunManager) StartRun(req RunRequest) (*RunMeta, error) {
 	}
 	_ = writeRunMeta(runDir, meta)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Hour)
 	rm.activeMeta = meta
 	rm.activeCancel = cancel
 	done := make(chan struct{})
@@ -538,73 +693,50 @@ func (rm *RunManager) executeProcess(
 		args = append(args, "--power-kw", fmt.Sprintf("%.4f", *powerKW))
 	}
 
-	logFile, _ := os.Create(filepath.Join(runDir, "run.log"))
-	defer func() {
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-	}()
-
-	cmd := uvPythonCommand(ctx, rm.repoRoot, args...)
-	// Signal uv, Python and its fleet worker together. Bound Wait even if a
-	// descendant keeps the output pipes open after cancellation.
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
-	cmd.WaitDelay = 3 * time.Second
-	pr, pw := io.Pipe()
-	cmd.Stdout = pw
-	cmd.Stderr = pw
-
-	startErr := cmd.Start()
-	if startErr != nil {
-		_ = pw.Close()
-		_ = pr.Close()
-		rm.finishRun(runDir, meta, "failed", startErr.Error())
+	logFile, err := os.Create(filepath.Join(runDir, "run.log"))
+	if err != nil {
+		rm.finishRun(runDir, meta, "failed", err.Error())
 		return
 	}
-
-	var scanWG sync.WaitGroup
-	scanWG.Add(1)
-	go func() {
-		defer scanWG.Done()
-		scanner := bufio.NewScanner(pr)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if logFile != nil {
-				_, _ = fmt.Fprintln(logFile, line)
-			}
-			curStep := 0
-			if m := stepProgressRe.FindStringSubmatch(line); len(m) == 3 {
-				if v, err := strconv.Atoi(m[1]); err == nil {
-					curStep = v
-				}
-			}
-			rm.mu.Lock()
-			if curStep > meta.CurrentStep {
-				meta.CurrentStep = curStep
-			}
-			if len(rm.activeLogs) >= 300 {
-				rm.activeLogs = rm.activeLogs[1:]
-			}
-			rm.activeLogs = append(rm.activeLogs, line)
-			stepSnap := meta.CurrentStep
-			totalSnap := meta.Steps
-			rm.mu.Unlock()
-
-			rm.broadcast(RunEvent{
-				RunID:       meta.RunID,
-				Status:      "running",
-				CurrentStep: stepSnap,
-				TotalSteps:  totalSnap,
-				Line:        line,
-			})
+	var logErr error
+	writer := &lineWriter{emit: func(line string) {
+		if logErr == nil {
+			_, logErr = fmt.Fprintln(logFile, line)
 		}
-	}()
+		curStep := 0
+		if m := stepProgressRe.FindStringSubmatch(line); len(m) == 3 {
+			if v, err := strconv.Atoi(m[1]); err == nil {
+				curStep = v
+			}
+		}
+		rm.mu.Lock()
+		if curStep > meta.CurrentStep {
+			meta.CurrentStep = curStep
+		}
+		if len(rm.activeLogs) >= 300 {
+			rm.activeLogs = rm.activeLogs[1:]
+		}
+		rm.activeLogs = append(rm.activeLogs, line)
+		stepSnap := meta.CurrentStep
+		totalSnap := meta.Steps
+		rm.mu.Unlock()
 
-	waitErr := cmd.Wait()
-	_ = pw.Close()
-	scanWG.Wait()
-	_ = pr.Close()
+		rm.broadcast(RunEvent{
+			RunID:       meta.RunID,
+			Status:      "running",
+			CurrentStep: stepSnap,
+			TotalSteps:  totalSnap,
+			Line:        line,
+		})
+	}}
+	bin, waitErr := uvExecutable()
+	if waitErr == nil {
+		waitErr = supervise(ctx, rm.repoRoot, bin, args, writer, writer, "", nil)
+	}
+	if len(writer.line) > 0 {
+		writer.flush()
+	}
+	waitErr = errors.Join(waitErr, logErr, logFile.Close())
 
 	if ctx.Err() == context.Canceled {
 		rm.finishRun(runDir, meta, "cancelled", "cancelled by user")
@@ -636,8 +768,9 @@ func (rm *RunManager) postProcessCompletedRun(ctx context.Context, runDir string
 	if _, err := os.Stat(analyzer); err == nil {
 		cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		cmd := uvPythonCommand(cctx, rm.repoRoot, analyzer, "--run-dir", runDir)
-		_ = cmd.Run()
+		if _, err := runPython(cctx, rm.repoRoot, analyzer, "--run-dir", runDir); err != nil {
+			slog.Warn("privacy analysis failed", "error", err)
+		}
 	}
 }
 
@@ -721,6 +854,10 @@ func (rm *RunManager) ListRuns() []RunMeta {
 
 // LoadRun reads run_meta.json, <scenario>_summary.json, privacy_report.json, and run.log for runID.
 func (rm *RunManager) LoadRun(runID string) (*RunDetail, error) {
+	return rm.loadRun(context.Background(), runID)
+}
+
+func (rm *RunManager) loadRun(ctx context.Context, runID string) (*RunDetail, error) {
 	runID = strings.TrimSpace(runID)
 	if !safeIDPattern.MatchString(runID) {
 		return nil, fmt.Errorf("invalid run ID %q", runID)
@@ -757,10 +894,11 @@ func (rm *RunManager) LoadRun(runID string) (*RunDetail, error) {
 	if _, pErr := os.Stat(privPath); pErr != nil && meta.Status == "completed" && detail.Summary != nil {
 		analyzer := filepath.Join(rm.repoRoot, "scripts", "analyze_privacy.py")
 		if _, aErr := os.Stat(analyzer); aErr == nil {
-			cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			cmd := uvPythonCommand(cctx, rm.repoRoot, analyzer, "--run-dir", runDir)
-			_ = cmd.Run()
+			if _, err := runPython(cctx, rm.repoRoot, analyzer, "--run-dir", runDir); err != nil {
+				slog.Warn("privacy analysis failed", "error", err)
+			}
 		}
 	}
 	if privBytes, pErr := os.ReadFile(privPath); pErr == nil {
@@ -775,7 +913,13 @@ func (rm *RunManager) LoadRun(runID string) (*RunDetail, error) {
 		detail.PrivacyTableTexPath = texPath
 	}
 
-	if logBytes, lErr := os.ReadFile(filepath.Join(runDir, "run.log")); lErr == nil {
+	if f, err := os.Open(filepath.Join(runDir, "run.log")); err == nil {
+		defer f.Close()
+		const maxTail = 2 << 20
+		if st, err := f.Stat(); err == nil && st.Size() > maxTail {
+			_, _ = f.Seek(-maxTail, io.SeekEnd)
+		}
+		logBytes, _ := io.ReadAll(io.LimitReader(f, maxTail))
 		lines := strings.Split(strings.TrimRight(string(logBytes), "\n"), "\n")
 		if len(lines) > 200 {
 			lines = lines[len(lines)-200:]
