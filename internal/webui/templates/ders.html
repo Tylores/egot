@@ -68,6 +68,17 @@
     </div>
   </div>
 
+  {{if .TopologyDoc.Distribution}}
+  <details class="panel"><summary class="panel-header">Configured and realized fleet</summary>
+    <div class="table-wrap"><table class="data-table">
+      <thead><tr><th>Category</th><th>Target</th><th>Realized</th><th>Devices</th><th>Mean kW</th><th>Total kW</th><th>Mean kWh</th><th>Total kWh</th></tr></thead>
+      <tbody>{{range $key,$v := .FleetSummary.Categories}}
+        <tr><td>{{$key}}</td><td>{{fmtFloat $v.ConfiguredPct 2}}%</td><td>{{fmtFloat $v.RealizedPct 2}}%</td><td>{{$v.Count}}</td>
+        <td>{{fmtFloat $v.MeanKW 2}}</td><td>{{fmtFloat $v.TotalKW 2}}</td><td>{{fmtFloat $v.MeanKWh 2}}</td><td>{{fmtFloat $v.TotalKWh 2}}</td></tr>
+      {{end}}</tbody>
+    </table></div>
+  </details>
+  {{end}}
   <!-- Residential Home DER Profile & Feeder Distribution Studio -->
   <section class="panel" aria-label="Residential Home DER Profile and Feeder Distribution Studio">
     <div class="panel-header">

@@ -1718,6 +1718,72 @@ func TestCanvasOverrideAndSnapshot(t *testing.T) {
 	}
 }
 
+func TestMatchedDistributionAndServiceTerminals(t *testing.T) {
+	cfg := webui.DefaultFleetDistributionConfig()
+	cfg.Seed = 0
+	wh := cfg.Devices["wh"]
+	wh.MeanKW = 3.75
+	cfg.Devices["wh"] = wh
+	graph := makeSyntheticSMARTDSGraph(17, 11)
+	cfg.SpatialMode = webui.SpatialModeUniform
+	a, x, err := webui.DistributeFleetOnGraph(graph, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.SpatialMode = webui.SpatialModeClustered
+	_, y, err := webui.DistributeFleetOnGraph(graph, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Distribution.Seed != 0 {
+		t.Fatal("zero seed lost")
+	}
+	for k, spec := range cfg.Devices {
+		u, c := x.Categories[k], y.Categories[k]
+		if u.Count != c.Count || u.Count != int(math.Round(187*spec.PenetrationPct/100)) ||
+			math.Abs(u.MeanKW-spec.MeanKW) > 1e-9 || math.Abs(c.MeanKW-spec.MeanKW) > 1e-9 ||
+			math.Abs(c.TotalKW-u.TotalKW) > 1e-9 || math.Abs(u.MeanKWh-spec.MeanKWh) > 1e-9 {
+			t.Fatalf("%s: %+v %+v", k, u, c)
+		}
+	}
+	for _, d := range a.DERs {
+		h := a.Houses[d.HouseID]
+		if h.LoadName != "load_"+h.Bus || d.Bus != h.Bus+".1.2" || d.KV != .24 || d.Phases != 1 || d.Conn != "delta" {
+			t.Fatalf("bad service %+v %+v", h, d)
+		}
+		if d.DERType == "water_heater" && (d.RatedKW < wh.MinKW || d.RatedKW > wh.MaxKW) {
+			t.Fatal("rating out of bounds")
+		}
+	}
+	graph = &webui.FeederGraph{Buses: []webui.FeederBus{{ID: "671", KVBase: 4.16}}}
+	if _, _, err := webui.DistributeFleetOnGraph(graph, cfg, nil); err == nil {
+		t.Fatal("accepted unconfirmed load")
+	}
+	graph.Buses[0].Services = []webui.FeederService{
+		{LoadName: "water", Conductors: []int{2, 0}, Phases: 1, Conn: "wye", KV: 2.4},
+		{LoadName: "equipment", Conductors: []int{1, 2, 3}, Phases: 3, Conn: "delta", KV: 4.16},
+	}
+	for k, v := range cfg.Devices {
+		v.PenetrationPct = 100
+		cfg.Devices[k] = v
+	}
+	cfg.EnforceAllDHW = false
+	doc, summary, err := webui.DistributeFleetOnGraph(graph, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.DHWHomes != 0 || summary.FeederHomes != 2 || len(doc.DERs) != 12 {
+		t.Fatalf("unexpected summary: %+v", summary)
+	}
+	for _, d := range doc.DERs {
+		h := doc.Houses[d.HouseID]
+		if h.LoadName == "water" && d.Bus == "671.2.0" && d.Phases == 1 && d.KV == 2.4 || h.LoadName == "equipment" && d.Bus == "671.1.2.3" && d.Phases == 3 && d.KV == 4.16 {
+			continue
+		}
+		t.Fatalf("wrong load service: %+v %+v", h, d)
+	}
+}
+
 func TestTopologyErrorDisablesEditors(t *testing.T) {
 	root := t.TempDir()
 	wb, err := webui.New(webui.Options{RepoRoot: root})

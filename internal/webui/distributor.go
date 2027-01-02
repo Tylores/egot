@@ -66,21 +66,22 @@ type FleetDistributionConfig struct {
 
 // DistributionSummary reports fleet KPIs computed from a TopologyDoc or distribution run.
 type DistributionSummary struct {
-	FeederHomes     int            `json:"feeder_homes"`
-	DHWHomes        int            `json:"dhw_homes"`
-	DistributedDERs int            `json:"distributed_ders"`
-	MTLSClients     int            `json:"mtls_clients"`
-	MTLSMode        string         `json:"mtls_mode"`
-	TotalRatedKW    float64        `json:"total_rated_kw"`
-	TotalRatedKVar  float64        `json:"total_rated_kvar"`
-	TotalBESSKWh    float64        `json:"total_bess_kwh"`
-	BESSCount       int            `json:"bess_count"`
-	BESSPairedPV    int            `json:"bess_paired_pv"`
-	PVCount         int            `json:"pv_count"`
-	LateralCount    int            `json:"lateral_count"`
-	SpatialMode     string         `json:"spatial_mode"`
-	PeerAlpha       float64        `json:"peer_alpha"`
-	DeviceCounts    map[string]int `json:"device_counts"`
+	Categories      map[string]CategoryStats `json:"categories"`
+	FeederHomes     int                      `json:"feeder_homes"`
+	DHWHomes        int                      `json:"dhw_homes"`
+	DistributedDERs int                      `json:"distributed_ders"`
+	MTLSClients     int                      `json:"mtls_clients"`
+	MTLSMode        string                   `json:"mtls_mode"`
+	TotalRatedKW    float64                  `json:"total_rated_kw"`
+	TotalRatedKVar  float64                  `json:"total_rated_kvar"`
+	TotalBESSKWh    float64                  `json:"total_bess_kwh"`
+	BESSCount       int                      `json:"bess_count"`
+	BESSPairedPV    int                      `json:"bess_paired_pv"`
+	PVCount         int                      `json:"pv_count"`
+	LateralCount    int                      `json:"lateral_count"`
+	SpatialMode     string                   `json:"spatial_mode"`
+	PeerAlpha       float64                  `json:"peer_alpha"`
+	DeviceCounts    map[string]int           `json:"device_counts"`
 }
 
 // LiteratureDeviceDefaults returns literature-backed residential DER nameplate rating defaults
@@ -273,10 +274,21 @@ func CountMTLSClients(doc *TopologyDoc) int {
 	return len(doc.DERs)
 }
 
+type CategoryStats struct {
+	ConfiguredPct float64 `json:"configured_pct"`
+	Count         int     `json:"count"`
+	RealizedPct   float64 `json:"realized_pct"`
+	MeanKW        float64 `json:"mean_kw"`
+	TotalKW       float64 `json:"total_kw"`
+	MeanKWh       float64 `json:"mean_kwh"`
+	TotalKWh      float64 `json:"total_kwh"`
+}
+
 // ComputeFleetSummary summarizes residential homes, DER breakdown, BESS-PV pairing,
 // mTLS clients, and nameplate capacity for /ui/ders KPIs.
 func ComputeFleetSummary(doc *TopologyDoc) DistributionSummary {
 	s := DistributionSummary{
+		Categories:   make(map[string]CategoryStats),
 		MTLSMode:     MTLSModePerDER,
 		SpatialMode:  SpatialModeClustered,
 		PeerAlpha:    0.70,
@@ -314,6 +326,11 @@ func ComputeFleetSummary(doc *TopologyDoc) DistributionSummary {
 		cat := classifyDistributorCategory(sp)
 		if cat != "" {
 			s.DeviceCounts[cat]++
+			stats := s.Categories[cat]
+			stats.Count++
+			stats.TotalKW += sp.RatedKW
+			stats.TotalKWh += sp.CapacityKWh
+			s.Categories[cat] = stats
 		}
 		switch cat {
 		case "pv":
@@ -329,6 +346,18 @@ func ComputeFleetSummary(doc *TopologyDoc) DistributionSummary {
 	}
 
 	s.FeederHomes = len(houseSet)
+	for _, k := range OrderedDistributorDeviceKeys {
+		v := s.Categories[k]
+		if doc.Distribution != nil {
+			v.ConfiguredPct = doc.Distribution.Devices[k].PenetrationPct
+		}
+		if v.Count > 0 {
+			v.RealizedPct = 100 * float64(v.Count) / float64(s.FeederHomes)
+			v.MeanKW = v.TotalKW / float64(v.Count)
+			v.MeanKWh = v.TotalKWh / float64(v.Count)
+		}
+		s.Categories[k] = v
+	}
 	s.PVCount = len(pvHomes)
 	s.BESSCount = len(bessHomes)
 	for hid := range bessHomes {
@@ -684,23 +713,38 @@ func AssignBusLaterals(graph *FeederGraph, resBuses []FeederBus) (map[string]str
 	return busLateral, lateralOrder, distMat
 }
 
-// sampleRating samples a nameplate rating according to RatingMode ("average" vs "distribution").
-func sampleRating(rng *rand.Rand, mode string, mean, minV, maxV float64) float64 {
-	if mode == RatingModeAverage || maxV <= minV+1e-9 {
-		return round2(mean)
+// Sample a clipped Gaussian and solve for a common shift that makes the
+// realized batch mean equal to the requested mean. Endpoint means imply a
+// point mass. Independent rating streams keep paired placements comparable.
+func ratings(rng *rand.Rand, n int, mode string, mean, lo, hi float64) []float64 {
+	values := make([]float64, n)
+	if n < 2 || mode == RatingModeAverage || mean == lo || mean == hi {
+		for i := range values {
+			values[i] = mean
+		}
+		return values
 	}
-	sigma := (maxV - minV) / 4.0
-	if sigma <= 0 {
-		return round2(mean)
+	for i := range values {
+		values[i] = rng.NormFloat64() / 4
 	}
-	val := mean + rng.NormFloat64()*sigma
-	if val < minV {
-		val = minV
+	target := (mean - lo) / (hi - lo)
+	a, b := -10.0, 10.0
+	for range 60 {
+		mid := (a + b) / 2
+		sum := 0.0
+		for _, x := range values {
+			sum += min(1, max(0, x+mid))
+		}
+		if sum < float64(n)*target {
+			a = mid
+		} else {
+			b = mid
+		}
 	}
-	if val > maxV {
-		val = maxV
+	for i, x := range values {
+		values[i] = min(hi, max(lo, lo+(hi-lo)*min(1, max(0, x+a))))
 	}
-	return round2(val)
+	return values
 }
 
 // weightedSelectWithoutReplacement picks exact targetK indices from candidateIndices
@@ -953,20 +997,7 @@ func DistributeFleetOnGraph(
 					nonPVIdx = append(nonPVIdx, i)
 				}
 			}
-			var targetK int
-			if cfg.SpatialMode == SpatialModeUniform {
-				for i := 0; i < nHomes; i++ {
-					if rng.Float64() < p {
-						targetK++
-					}
-				}
-			} else {
-				targetK = int(math.Round(float64(nHomes) * p))
-			}
-			if targetK > nHomes {
-				targetK = nHomes
-			}
-
+			targetK := int(math.Round(float64(nHomes) * p))
 			var weights []float64
 			if cfg.SpatialMode == SpatialModeClustered {
 				weights = buildClusteredWeights(rng, homeLaterals, lateralOrder, distMat, p, cfg.PeerAlpha)
@@ -994,17 +1025,12 @@ func DistributeFleetOnGraph(
 			continue
 		}
 
+		targetK := int(math.Round(float64(nHomes) * p))
 		if cfg.SpatialMode == SpatialModeUniform {
-			for i := 0; i < nHomes; i++ {
-				if rng.Float64() < p {
-					adopted[i] = true
-				}
+			for _, idx := range rng.Perm(nHomes)[:targetK] {
+				adopted[idx] = true
 			}
 		} else {
-			targetK := int(math.Round(float64(nHomes) * p))
-			if targetK > nHomes {
-				targetK = nHomes
-			}
 			weights := buildClusteredWeights(rng, homeLaterals, lateralOrder, distMat, p, cfg.PeerAlpha)
 			for _, idx := range weightedSelectWithoutReplacement(rng, allIdx, weights, targetK) {
 				adopted[idx] = true
@@ -1016,15 +1042,28 @@ func DistributeFleetOnGraph(
 	ders := make(map[string]DERSpec)
 	nextCertIdx := 1
 	used := make(map[string]bool)
-	for i := range homes {
-		hid := homeIDs[i]
-		safeBus := strings.TrimPrefix(hid, "house_")
-		for _, key := range OrderedDistributorDeviceKeys {
-			if !adoptedByCat[key][i] {
+	for category, key := range OrderedDistributorDeviceKeys {
+		spec := cfg.Devices[key]
+		n := 0
+		for _, chosen := range adoptedByCat[key] {
+			if chosen {
+				n++
+			}
+		}
+		rr := rand.New(rand.NewSource(cfg.Seed + int64(category+1)*104729))
+		powers := ratings(rr, n, spec.RatingMode, spec.MeanKW, spec.MinKW, spec.MaxKW)
+		var energies []float64
+		if key == "bess" {
+			energies = ratings(rr, n, spec.RatingMode, spec.MeanKWh, spec.MinKWh, spec.MaxKWh)
+		}
+		j := 0
+		for i, chosen := range adoptedByCat[key] {
+			if !chosen {
 				continue
 			}
-			spec := cfg.Devices[key]
-			kw := sampleRating(rng, spec.RatingMode, spec.MeanKW, spec.MinKW, spec.MaxKW)
+			hid := homeIDs[i]
+			safeBus := strings.TrimPrefix(hid, "house_")
+			kw := powers[j]
 			var kvar, capKWh float64
 			var derType, role, suffix string
 
@@ -1039,7 +1078,7 @@ func DistributeFleetOnGraph(
 				role = "battery"
 				suffix = "bess"
 				kvar = round2(0.44 * kw)
-				capKWh = sampleRating(rng, spec.RatingMode, spec.MeanKWh, spec.MinKWh, spec.MaxKWh)
+				capKWh = energies[j]
 			case "hvac":
 				derType = "hvac"
 				role = "hvac"
@@ -1058,6 +1097,7 @@ func DistributeFleetOnGraph(
 				suffix = "app"
 			}
 
+			j++
 			certRel := fmt.Sprintf("ssl/client-%04d.crt", nextCertIdx)
 			keyRel := fmt.Sprintf("ssl/client-%04d.key", nextCertIdx)
 			nextCertIdx++
