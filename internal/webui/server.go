@@ -1383,31 +1383,62 @@ func (wb *Workbench) handleScenariosPage(w http.ResponseWriter, r *http.Request)
 	wb.renderPage(w, "scenarios", data)
 }
 
-func (wb *Workbench) handleScenarioSave(w http.ResponseWriter, r *http.Request) {
+// Preset saves and launches must interpret the same form identically.
+func runForm(r *http.Request) (RunRequest, error) {
+	var req RunRequest
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form", http.StatusBadRequest)
+		return req, err
+	}
+	f := r.PostForm
+	req.Label, req.Scenario = f.Get("label"), f.Get("scenario")
+	req.FeederDSS, req.TopologyPath = f.Get("feeder_dss"), f.Get("topology_path")
+	for _, key := range []string{"feeder_dss", "topology_path", "scenario"} {
+		if f.Has(key) && strings.TrimSpace(f.Get(key)) == "" {
+			return req, fmt.Errorf("missing %s", key)
+		}
+	}
+	req.defaults()
+	for key, dst := range map[string]*int{"step_seconds": &req.StepSeconds, "mup_post_rate": &req.MUPPostRate, "steps": &req.Steps, "workers": &req.Workers} {
+		if !f.Has(key) {
+			continue
+		}
+		n, err := strconv.Atoi(f.Get(key))
+		if err != nil || n <= 0 {
+			return req, fmt.Errorf("invalid %s", key)
+		}
+		*dst = n
+	}
+	for key, dst := range map[string]*bool{"mock_dss": &req.MockDSS, "reset_db": &req.ResetDB} {
+		if f.Get(key) == "" {
+			continue
+		}
+		v, err := strconv.ParseBool(f.Get(key))
+		if err != nil {
+			return req, fmt.Errorf("invalid %s", key)
+		}
+		*dst = v
+	}
+	if raw := strings.TrimSpace(f.Get("power_kw")); raw != "" {
+		v, err := strconv.ParseFloat(raw, 64)
+		if err != nil {
+			return req, errors.New("invalid power_kw")
+		}
+		req.PowerKW = &v
+	}
+	return req, req.validate()
+}
+
+func (wb *Workbench) handleScenarioSave(w http.ResponseWriter, r *http.Request) {
+	req, err := runForm(r)
+	if err != nil {
+		requestError(w, r, err.Error(), 400)
 		return
 	}
-	stepSec, _ := strconv.Atoi(r.FormValue("step_seconds"))
-	mupPostRate, _ := strconv.Atoi(r.FormValue("mup_post_rate"))
-	steps, _ := strconv.Atoi(r.FormValue("steps"))
-	workers, _ := strconv.Atoi(r.FormValue("workers"))
-
-	preset := ScenarioPreset{
-		ID:           r.FormValue("id"),
-		Label:        r.FormValue("label"),
-		Scenario:     r.FormValue("scenario"),
-		FeederDSS:    r.FormValue("feeder_dss"),
-		TopologyPath: r.FormValue("topology_path"),
-		StepSeconds:  stepSec,
-		MUPPostRate:  mupPostRate,
-		Steps:        steps,
-		Workers:      workers,
-		MockDSS:      r.FormValue("mock_dss") == "true",
-		ResetDB:      r.FormValue("reset_db") == "true",
-	}
+	preset := ScenarioPreset{ID: r.PostForm.Get("id"), Label: req.Label, Scenario: req.Scenario,
+		FeederDSS: req.FeederDSS, TopologyPath: req.TopologyPath, StepSeconds: req.StepSeconds,
+		MUPPostRate: req.MUPPostRate, Steps: req.Steps, Workers: req.Workers, MockDSS: req.MockDSS, ResetDB: req.ResetDB, PowerKW: req.PowerKW}
 	if err := wb.Configs.SaveScenarioPreset(preset); err != nil {
-		redirectWithFlash(w, r, "/ui/scenarios", "err", err.Error())
+		requestError(w, r, err.Error(), 400)
 		return
 	}
 	redirectWithFlash(w, r, "/ui/scenarios", "msg", fmt.Sprintf("Saved scenario preset %q", preset.ID))
@@ -1431,43 +1462,10 @@ func (wb *Workbench) handleSystemReset(w http.ResponseWriter, r *http.Request) {
 }
 
 func (wb *Workbench) handleRunStart(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form", http.StatusBadRequest)
+	req, err := runForm(r)
+	if err != nil {
+		requestError(w, r, err.Error(), 400)
 		return
-	}
-	var stepSec, mupPostRate, steps, workers int
-	for key, ptr := range map[string]*int{"step_seconds": &stepSec, "mup_post_rate": &mupPostRate, "steps": &steps, "workers": &workers} {
-		if !r.PostForm.Has(key) {
-			continue
-		}
-		n, err := strconv.Atoi(r.PostForm.Get(key))
-		if err != nil || n <= 0 {
-			http.Error(w, "invalid "+key, 400)
-			return
-		}
-		*ptr = n
-	}
-	var pkw *float64
-	if rawP := strings.TrimSpace(r.FormValue("power_kw")); rawP != "" {
-		v, err := strconv.ParseFloat(rawP, 64)
-		if err != nil {
-			http.Error(w, "invalid power_kw", 400)
-			return
-		}
-		pkw = &v
-	}
-	req := RunRequest{
-		Label:        r.FormValue("label"),
-		Scenario:     r.FormValue("scenario"),
-		FeederDSS:    r.FormValue("feeder_dss"),
-		TopologyPath: r.FormValue("topology_path"),
-		StepSeconds:  stepSec,
-		MUPPostRate:  mupPostRate,
-		Steps:        steps,
-		Workers:      workers,
-		MockDSS:      r.FormValue("mock_dss") == "true",
-		ResetDB:      r.FormValue("reset_db") == "true",
-		PowerKW:      pkw,
 	}
 	meta, err := wb.Runs.StartRun(req)
 	if strings.Contains(r.Header.Get("Accept"), "application/json") {
@@ -1476,12 +1474,10 @@ func (wb *Workbench) handleRunStart(w http.ResponseWriter, r *http.Request) {
 			if errors.Is(err, ErrRunAlreadyActive) {
 				code = http.StatusConflict
 			}
-			http.Error(w, err.Error(), code)
+			requestError(w, r, err.Error(), code)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusAccepted)
-		_ = json.NewEncoder(w).Encode(meta)
+		writeJSON(w, http.StatusAccepted, meta)
 		return
 	}
 	if err != nil {
@@ -1494,12 +1490,11 @@ func (wb *Workbench) handleRunStart(w http.ResponseWriter, r *http.Request) {
 func (wb *Workbench) handleRunStop(w http.ResponseWriter, r *http.Request) {
 	result := wb.Runs.stopRun(r.PostFormValue("run_id"))
 	if result == "stale" {
-		http.Error(w, "The active run changed. Refresh the run status before stopping.", http.StatusConflict)
+		requestError(w, r, "The active run changed. Refresh the run status before stopping.", http.StatusConflict)
 		return
 	}
 	if strings.Contains(r.Header.Get("Accept"), "application/json") {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{"status": result})
+		writeJSON(w, http.StatusOK, map[string]string{"status": result})
 		return
 	}
 	switch result {
@@ -1516,9 +1511,8 @@ func (wb *Workbench) handleRunState(w http.ResponseWriter, r *http.Request) {
 	state := wb.Runs.state(r.URL.Query().Get("logs") != "0")
 	base := wb.newBaseData(r, "", "", "")
 	state.ClockISO, state.Simulated = base.ClockISO, base.ClockSimulated
-	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(state)
+	writeJSON(w, http.StatusOK, state)
 }
 
 func startSSE(w http.ResponseWriter) bool {

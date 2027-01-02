@@ -1307,18 +1307,22 @@ func (cs *ConfigStore) SaveScenarioPreset(p ScenarioPreset) error {
 	if p.Label == "" {
 		p.Label = p.ID
 	}
-	if p.StepSeconds <= 0 {
-		p.StepSeconds = 300
+	req := RunRequest{Scenario: p.Scenario, StepSeconds: p.StepSeconds, MUPPostRate: p.MUPPostRate,
+		Steps: p.Steps, Workers: p.Workers, PowerKW: p.PowerKW}
+	req.defaults()
+	if err := req.validate(); err != nil {
+		return err
 	}
-	if p.MUPPostRate <= 0 {
-		p.MUPPostRate = 3600
+	p.Scenario, p.StepSeconds, p.MUPPostRate, p.Steps, p.Workers = req.Scenario, req.StepSeconds, req.MUPPostRate, req.Steps, req.Workers
+	_, feeder, err := cs.ResolveFeederDSS(p.FeederDSS)
+	if err != nil {
+		return err
 	}
-	if p.Steps <= 0 {
-		p.Steps = 12
+	_, topology, err := cs.LoadTopology(p.TopologyPath)
+	if err != nil {
+		return fmt.Errorf("topology: %w", err)
 	}
-	if p.Workers <= 0 {
-		p.Workers = 4
-	}
+	p.FeederDSS, p.TopologyPath = feeder, topology
 	p.BuiltIn = false
 
 	dir := filepath.Join(cs.repoRoot, "data", "scenarios")

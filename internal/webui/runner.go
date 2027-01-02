@@ -223,6 +223,7 @@ type RunMeta struct {
 	Workers          int       `json:"workers"`
 	MockDSS          bool      `json:"mock_dss"`
 	ResetDB          bool      `json:"reset_db"`
+	PowerKW          *float64  `json:"power_kw,omitempty"`
 	Status           string    `json:"status"`
 	Error            string    `json:"error,omitempty"`
 	StartedAt        time.Time `json:"started_at"`
@@ -654,15 +655,12 @@ func clientExecutable(root string) (string, error) {
 	return filepath.Abs(path)
 }
 
-// StartRun reserves the fleet and completes all fallible preparation before reset.
-func (rm *RunManager) StartRun(req RunRequest) (_ *RunMeta, resultErr error) {
+func (req *RunRequest) defaults() {
 	scenario := strings.ToLower(strings.TrimSpace(req.Scenario))
 	if scenario == "" {
 		scenario = "eim"
 	}
-	if !ValidScenarios[scenario] {
-		return nil, fmt.Errorf("unsupported scenario %q", req.Scenario)
-	}
+	req.Scenario = scenario
 	if req.StepSeconds == 0 {
 		req.StepSeconds = 300
 	}
@@ -675,6 +673,39 @@ func (rm *RunManager) StartRun(req RunRequest) (_ *RunMeta, resultErr error) {
 	if req.Workers == 0 {
 		req.Workers = 4
 	}
+}
+
+func (req RunRequest) validate() error {
+	if !ValidScenarios[req.Scenario] {
+		return fmt.Errorf("unsupported scenario %q", req.Scenario)
+	}
+	step, rate := req.StepSeconds, req.MUPPostRate
+	if step != 300 && step != 900 && (step <= 0 || step > 65535 || step%3600 != 0) {
+		return errors.New("step must be 300, 900 or a whole number of hours up to 18 hours")
+	}
+	if rate <= 0 || uint64(rate) > math.MaxUint32 || rate > step && rate%step != 0 {
+		return errors.New("MUP post rate must be positive and batches must span whole steps")
+	}
+	if req.Steps < 1 || req.Steps > 2000 || req.Workers < 1 || req.Workers > 512 {
+		return errors.New("expected 1–2000 steps and 1–512 workers")
+	}
+	if req.PowerKW != nil && (math.IsNaN(*req.PowerKW) || math.IsInf(*req.PowerKW, 0)) {
+		return errors.New("invalid target power")
+	}
+	return nil
+}
+
+// StartRun reserves the fleet and completes all fallible preparation before reset.
+func (rm *RunManager) StartRun(req RunRequest) (_ *RunMeta, resultErr error) {
+	req.defaults()
+	if err := req.validate(); err != nil {
+		return nil, err
+	}
+	if req.PowerKW != nil {
+		power := *req.PowerKW
+		req.PowerKW = &power
+	}
+	scenario := req.Scenario
 	now := time.Now().UTC()
 	var suffix [6]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
@@ -684,7 +715,7 @@ func (rm *RunManager) StartRun(req RunRequest) (_ *RunMeta, resultErr error) {
 	m := RunMeta{
 		RunID: runID, Scenario: scenario, StartedAt: now, Status: "preparing",
 		StepSeconds: req.StepSeconds, MUPPostRate: req.MUPPostRate,
-		Steps: req.Steps, Workers: req.Workers, MockDSS: req.MockDSS, ResetDB: req.ResetDB,
+		Steps: req.Steps, Workers: req.Workers, MockDSS: req.MockDSS, ResetDB: req.ResetDB, PowerKW: req.PowerKW,
 	}
 	preparing := m
 	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Hour)
@@ -704,18 +735,6 @@ func (rm *RunManager) StartRun(req RunRequest) (_ *RunMeta, resultErr error) {
 		}
 	}()
 	step, rate := req.StepSeconds, req.MUPPostRate
-	if step != 300 && step != 900 && (step <= 0 || step > 65535 || step%3600 != 0) {
-		return nil, errors.New("step must be 300, 900 or a whole number of hours up to 18 hours")
-	}
-	if rate <= 0 || uint64(rate) > math.MaxUint32 || rate > step && rate%step != 0 {
-		return nil, errors.New("MUP post rate must be positive and batches must span whole steps")
-	}
-	if req.Steps < 1 || req.Steps > 2000 || req.Workers < 1 || req.Workers > 512 {
-		return nil, errors.New("expected 1–2000 steps and 1–512 workers")
-	}
-	if req.PowerKW != nil && (math.IsNaN(*req.PowerKW) || math.IsInf(*req.PowerKW, 0)) {
-		return nil, errors.New("invalid target power")
-	}
 	absDSS, relDSS, err := rm.configs.ResolveFeederDSS(req.FeederDSS)
 	if err != nil {
 		return nil, err
@@ -801,7 +820,7 @@ func (rm *RunManager) StartRun(req RunRequest) (_ *RunMeta, resultErr error) {
 		args = append(args, "--mock-dss")
 	}
 	if req.PowerKW != nil {
-		args = append(args, "--power-kw", fmt.Sprintf("%.4f", *req.PowerKW))
+		args = append(args, "--power-kw", strconv.FormatFloat(*req.PowerKW, 'g', -1, 64))
 	}
 	rm.mu.Lock()
 	if preparing.Status == "preparing" {

@@ -2644,6 +2644,73 @@ func TestExplorerSelectionAndTraceContract(t *testing.T) {
 	}
 }
 
+func TestScenarioPresetExecutionContract(t *testing.T) {
+	root, wb, fixture := simulationFixture(t, `case "$*" in *egot_sim.py*) printf "%s" "$*" > launch.args;; esac`)
+	h := wb.Handler()
+	post := func(path string, f url.Values) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest("POST", "/ui/api/"+path, strings.NewReader(f.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set("Accept", "application/json")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	fields := url.Values{"id": {"roundtrip"}, "label": {"My test"}, "scenario": {"eim"}, "feeder_dss": {fixture.FeederDSS},
+		"topology_path": {fixture.TopologyPath}, "step_seconds": {"900"}, "mup_post_rate": {"3600"}, "steps": {"48"}, "workers": {"8"},
+		"power_kw": {"12.34567"}, "mock_dss": {"true"}, "reset_db": {"false"}}
+	for key, values := range map[string][]string{
+		"power_kw": {"NaN", "-Inf", "+Inf", "nope"}, "step_seconds": {"0", "600", "65536", "xx"}, "mup_post_rate": {"0", "901", "4294967296"},
+		"workers": {"-1", "513", "no"}, "steps": {"2001", "1.5"}, "feeder_dss": {"model/missing.dss"}, "topology_path": {"data/topologies/missing.json"},
+	} {
+		old := fields.Get(key)
+		for _, value := range values {
+			fields.Set(key, value)
+			for _, path := range []string{"scenarios/save", "runs/start"} {
+				if rec := post(path, fields); rec.Code != 400 {
+					t.Fatalf("%s accepted %s=%s: %d %s", path, key, value, rec.Code, rec.Body)
+				}
+			}
+		}
+		fields.Set(key, old)
+	}
+	if rec := post("scenarios/save", fields); rec.Code/100 != 3 {
+		t.Fatalf("save failed: %d %s", rec.Code, rec.Body)
+	}
+	list := wb.Configs.ListScenarioPresets()
+	if len(list) != 1 {
+		t.Fatalf("presets: %+v", list)
+	}
+	p := list[0]
+	if p.PowerKW == nil || *p.PowerKW != 12.34567 || !p.MockDSS || p.ResetDB || p.MUPPostRate != 3600 || p.Workers != 8 || p.StepSeconds != 900 || p.Steps != 48 || p.TopologyPath != fixture.TopologyPath || p.FeederDSS != fixture.FeederDSS {
+		t.Fatalf("saved preset: %+v", p)
+	}
+	page := httptest.NewRecorder()
+	h.ServeHTTP(page, httptest.NewRequest("GET", "/ui/scenarios", nil))
+	if page.Code != 200 || !strings.Contains(page.Body.String(), "data-preset=") || !strings.Contains(page.Body.String(), "12.34567") || strings.Contains(page.Body.String(), "12 readings/POST") {
+		t.Fatal("missing saved preset or stale batch label")
+	}
+	meta, err := wb.Runs.StartRun(webui.RunRequest{Label: p.Label, Scenario: p.Scenario, FeederDSS: p.FeederDSS, TopologyPath: p.TopologyPath, StepSeconds: p.StepSeconds, MUPPostRate: p.MUPPostRate, Steps: p.Steps, Workers: p.Workers, PowerKW: p.PowerKW, MockDSS: p.MockDSS, ResetDB: p.ResetDB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.PowerKW == nil || *meta.PowerKW != 12.34567 {
+		t.Fatal("power override missing from run")
+	}
+	for deadline := time.Now().Add(5 * time.Second); wb.Runs.IsRunning() && time.Now().Before(deadline); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	b, err := os.ReadFile(filepath.Join(root, "launch.args"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, arg := range []string{"--power-kw 12.34567", "--mock-dss", "--steps 48", "--step-seconds 900", "--mup-post-rate 3600", "--workers 8"} {
+		if !strings.Contains(string(b), arg) {
+			t.Fatalf("no %q in %s", arg, b)
+		}
+	}
+}
+
 func routeRequest(t *testing.T, wb *webui.Workbench, path string, form url.Values, status int) *httptest.ResponseRecorder {
 	t.Helper()
 	method := "GET"

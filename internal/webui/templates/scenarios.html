@@ -21,7 +21,7 @@
     </div>
     <div class="panel-body" style="display:flex;gap:8px;flex-wrap:wrap;">
       {{range .Presets}}
-        <button type="button" class="btn btn-sm" onclick='applyPreset({{toJSON .}})'>
+        <button type="button" class="btn btn-sm" data-preset='{{toJSON .}}'>
           {{.Label}}
           <span class="badge {{if eq .Scenario "baseline"}}badge-warn{{else}}badge-accent{{end}}">{{.Scenario}}</span>
         </button>
@@ -29,6 +29,7 @@
     </div>
   </section>
 
+  <div role="alert" id="preset-error" hidden></div>
   <div class="split-2">
     <section class="panel" aria-label="Run configuration form">
       <div class="panel-header">
@@ -43,7 +44,7 @@
             </div>
             <div class="field">
               <label for="run-scenario">Grid Service / Baseline</label>
-              <select id="run-scenario" name="scenario">
+              <select id="run-scenario" name="scenario" required>
                 <option value="baseline">baseline (Zero DER Dispatch Reference)</option>
                 <option value="volt-var" selected>volt-var (Closed-Loop CurveType=11)</option>
                 <option value="eim">eim (5-Min Real-Time Regulation)</option>
@@ -54,7 +55,7 @@
             </div>
             <div class="field">
               <label for="run-feeder-dss">OpenDSS Feeder Circuit</label>
-              <select id="run-feeder-dss" name="feeder_dss">
+              <select id="run-feeder-dss" name="feeder_dss" required>
                 {{range .Feeders}}
                   <option value="{{.RelPath}}">{{.Name}} ({{.RelPath}})</option>
                 {{end}}
@@ -62,7 +63,7 @@
             </div>
             <div class="field">
               <label for="run-topology">DER Topology JSON</label>
-              <select id="run-topology" name="topology_path">
+              <select id="run-topology" name="topology_path" required>
                 {{range .TopologyFiles}}
                   <option value="{{.}}" {{if eq . $.DefaultTopology}}selected{{end}}>{{.}}</option>
                 {{end}}
@@ -74,12 +75,13 @@
             </div>
             <div class="field">
               <label for="run-mup-post-rate">MUP Post Rate (Batching)</label>
-              <select id="run-mup-post-rate" name="mup_post_rate">
-                <option value="300">5m (300s — 1 reading/POST)</option>
-                <option value="900">15m (900s — 3 readings/POST)</option>
-                <option value="3600" selected>1h (3600s — 12 readings/POST, Default)</option>
-                <option value="86400">Daily (86400s — 288 readings/POST)</option>
+              <select id="run-mup-post-rate" name="mup_post_rate" required>
+                <option value="300">5m</option>
+                <option value="900">15m</option>
+                <option value="3600" selected>1h</option>
+                <option value="86400">Daily</option>
               </select>
+              <output id="batch-size" for="run-step-seconds run-mup-post-rate" aria-live="polite"></output>
             </div>
             <div class="field">
               <label for="run-steps">Step Count</label>
@@ -91,7 +93,7 @@
             </div>
             <div class="field">
               <label for="run-power-kw">Target Power Override (kW, optional)</label>
-              <input type="number" step="0.1" id="run-power-kw" name="power_kw" placeholder="Sum of fleet bids">
+              <input type="number" step="any" id="run-power-kw" name="power_kw" placeholder="Sum of fleet bids">
             </div>
           </div>
 
@@ -108,8 +110,8 @@
 
           <div style="margin-top:16px;display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
             <div style="display:flex;gap:8px;align-items:center;">
-              <input type="text" id="preset-save-id" class="inline-input" placeholder="preset_id" style="width:130px;">
-              <button type="button" id="btn-save-preset" class="btn btn-sm" onclick="saveCurrentPreset()">Save Preset</button>
+              <input type="text" name="id" id="preset-save-id" class="inline-input" placeholder="preset_id" style="width:130px;">
+              <button type="submit" id="btn-save-preset" class="btn btn-sm" formaction="/ui/api/scenarios/save">Save Preset</button>
             </div>
             <div style="display:flex;gap:8px;">
               <button type="submit" id="btn-start-run" class="btn btn-primary" {{if .IsRunning}}disabled{{end}}>Start Live mTLS Run</button>
@@ -158,61 +160,55 @@
 </div>
 
 <script>
-  function applyPreset(p) {
-    document.getElementById("run-label").value = p.label || "";
-    document.getElementById("run-scenario").value = p.scenario || "eim";
-    if (p.feeder_dss) {
-      var fsel = document.getElementById("run-feeder-dss");
-      for (var i = 0; i < fsel.options.length; i++) {
-        if (fsel.options[i].value === p.feeder_dss) fsel.value = p.feeder_dss;
-      }
+  (function initScenarioForm() {
+    const form = document.getElementById("form-launch-run");
+    const fields = form.elements;
+    const step = fields.step_seconds, rate = fields.mup_post_rate;
+    const error = document.getElementById("preset-error");
+    const activeTopology = {{toJSON .DefaultTopology}};
+    function updateBatch() {
+      const dt = step.valueAsNumber;
+      const post = Number(rate.value);
+      const validStep = dt === 300 || dt === 900 || (dt > 0 && dt <= 64800 && dt % 3600 === 0);
+      const validBatch = post > 0 && post <= 4294967295 && (post <= dt || post % dt === 0);
+      step.setCustomValidity(validStep ? "" : "Choose 300, 900 or whole hours up to 18 hours.");
+      rate.setCustomValidity(validBatch ? "" : "A batch must contain whole timesteps.");
+      const count = Math.max(1, post / dt);
+      document.getElementById("batch-size").textContent = validStep && validBatch
+        ? count + (count === 1 ? " reading/POST" : " readings/POST")
+        : "Invalid timestep or batch interval";
     }
-    if (p.topology_path) {
-      var tsel = document.getElementById("run-topology");
-      for (var j = 0; j < tsel.options.length; j++) {
-        if (tsel.options[j].value === p.topology_path) tsel.value = p.topology_path;
-      }
-    }
-    document.getElementById("run-step-seconds").value = p.step_seconds || 300;
-    document.getElementById("run-mup-post-rate").value = String(p.mup_post_rate || 3600);
-    document.getElementById("run-steps").value = p.steps || 12;
-    document.getElementById("run-workers").value = p.workers || 4;
-    document.getElementById("run-mock-dss").checked = !!p.mock_dss;
-    document.getElementById("run-reset-db").checked = p.reset_db !== false;
-  }
+    step.addEventListener("input", updateBatch);
+    rate.addEventListener("change", updateBatch);
+    updateBatch();
 
-  function saveCurrentPreset() {
-    var id = document.getElementById("preset-save-id").value.trim();
-    if (!id) {
-      alert("Enter a preset_id (e.g. my_volt_var_test)");
-      return;
+    function applyPreset(p) {
+      fields.label.value = p.label ?? "";
+      fields.namedItem("id").value = p.id;
+      fields.power_kw.value = p.power_kw ?? "";
+      fields.mock_dss.checked = !!p.mock_dss;
+      fields.reset_db.checked = !!p.reset_db;
+      step.value = p.step_seconds;
+      fields.steps.value = p.steps;
+      fields.workers.value = p.workers;
+      const interval = String(p.mup_post_rate ?? 3600);
+      if (![...rate.options].some(o => o.value === interval)) rate.add(new Option(interval + "s", interval));
+      rate.value = interval;
+      const missing = [];
+      for (const [key, value] of Object.entries({
+        scenario: p.scenario, feeder_dss: p.feeder_dss, topology_path: p.topology_path || (p.built_in ? activeTopology : "")
+      })) {
+        fields[key].value = value ?? "";
+        if (!fields[key].value) missing.push(key + " (" + (value || "missing") + ")");
+      }
+      error.hidden = !missing.length;
+      error.textContent = missing.length ? "Unavailable preset selections — " + missing.join(", ") + ". Select replacements before launching." : "";
+      updateBatch();
     }
-    var form = document.createElement("form");
-    form.method = "POST";
-    form.action = "/ui/api/scenarios/save";
-    var fields = {
-      id: id,
-      label: document.getElementById("run-label").value || id,
-      scenario: document.getElementById("run-scenario").value,
-      feeder_dss: document.getElementById("run-feeder-dss").value,
-      topology_path: document.getElementById("run-topology").value,
-      step_seconds: document.getElementById("run-step-seconds").value,
-      mup_post_rate: document.getElementById("run-mup-post-rate").value,
-      steps: document.getElementById("run-steps").value,
-      workers: document.getElementById("run-workers").value,
-      mock_dss: document.getElementById("run-mock-dss").checked ? "true" : "",
-      reset_db: document.getElementById("run-reset-db").checked ? "true" : ""
-    };
-    Object.keys(fields).forEach(function (k) {
-      var inp = document.createElement("input");
-      inp.type = "hidden";
-      inp.name = k;
-      inp.value = fields[k];
-      form.appendChild(inp);
+    document.querySelectorAll("[data-preset]").forEach(button => {
+      button.addEventListener("click", () => applyPreset(JSON.parse(button.dataset.preset)));
     });
-    document.body.appendChild(form);
-    form.submit();
-  }
+  })();
 
   (function monitorRun() {
     const byId = id => document.getElementById(id);
@@ -283,6 +279,15 @@
     for (const id of ["form-launch-run", "form-stop-run"]) {
       const form = byId(id);
       form.addEventListener("submit", async event => {
+        if (event.submitter?.id === "btn-save-preset") {
+          if (!form.elements.namedItem("id").value.trim()) {
+            event.preventDefault();
+            form.elements.namedItem("id").focus();
+            byId("preset-error").hidden = false;
+            byId("preset-error").textContent = "Enter a preset ID to save.";
+          }
+          return;
+        }
         event.preventDefault();
         if (event.submitter) event.submitter.disabled = true;
         try {
