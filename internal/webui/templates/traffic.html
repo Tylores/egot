@@ -74,17 +74,30 @@
 <script>
   (function () {
     if (!window.EventSource) return;
-    var es = new EventSource("/ui/api/traffic/stream");
-    var pending = false;
-    es.onmessage = function () {
-      var toggle = document.getElementById("traffic-live-toggle");
-      if (!toggle || !toggle.checked || pending) return;
-      pending = true;
-      setTimeout(function () {
-        pending = false;
-        document.body.dispatchEvent(new CustomEvent("trafficUpdate"));
-      }, 450);
-    };
+    const toggle = document.getElementById("traffic-live-toggle");
+    let stream, timer;
+    function pause() {
+      stream?.close();
+      stream = null;
+      clearTimeout(timer);
+      timer = null;
+    }
+    function sync() {
+      if (!toggle.checked) return pause();
+      if (stream) return;
+      stream = new EventSource("/ui/api/traffic/stream");
+      stream.onopen = stream.onmessage = () => {
+        if (!toggle.checked || timer) return;
+        timer = setTimeout(() => {
+          timer = null;
+          document.body.dispatchEvent(new CustomEvent("trafficUpdate"));
+        }, 450);
+      };
+    }
+    toggle.addEventListener("change", sync);
+    addEventListener("pagehide", pause);
+    addEventListener("pageshow", sync);
+    sync();
   })();
 </script>
 {{end}}

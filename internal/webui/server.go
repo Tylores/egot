@@ -1570,19 +1570,11 @@ func (wb *Workbench) handleTrafficClear(w http.ResponseWriter, r *http.Request) 
 }
 
 func (wb *Workbench) handleTrafficStreamSSE(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
 	ch, cancel := wb.Traffic.Subscribe()
 	defer cancel()
-	flusher.Flush()
-
+	if !startSSE(w) {
+		return
+	}
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
 
@@ -1591,15 +1583,17 @@ func (wb *Workbench) handleTrafficStreamSSE(w http.ResponseWriter, r *http.Reque
 		case <-r.Context().Done():
 			return
 		case <-heartbeat.C:
-			_, _ = fmt.Fprint(w, ": ping\n\n")
-			flusher.Flush()
+			if !writeSSE(w, ": ping\n\n") {
+				return
+			}
 		case entry, open := <-ch:
 			if !open {
 				return
 			}
-			b, _ := json.Marshal(entry)
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
-			flusher.Flush()
+			b, err := json.Marshal(entry)
+			if err != nil || !writeSSE(w, "data: %s\n\n", b) {
+				return
+			}
 		}
 	}
 }

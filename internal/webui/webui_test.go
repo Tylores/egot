@@ -2201,7 +2201,7 @@ func TestWorkbenchStreamsStopOnWriteFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"runs"} {
+	for _, name := range []string{"traffic", "runs"} {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		w := &disconnectedStream{ResponseRecorder: httptest.NewRecorder()}
 		wb.Handler().ServeHTTP(w, httptest.NewRequestWithContext(ctx, "GET", "/ui/api/"+name+"/stream", nil))
