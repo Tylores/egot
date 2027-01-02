@@ -3,19 +3,31 @@ package webui
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Tylores/egot/internal/registry"
+	"github.com/Tylores/egot/sep"
 )
 
 var safeIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -219,21 +231,23 @@ type ScheduleWindowSpec struct {
 
 // DERSpec represents a single DER entry in a feeder-agnostic topology JSON file.
 type DERSpec struct {
-	Bus           string               `json:"bus"`
-	HouseID       string               `json:"house_id,omitempty"`
-	KV            float64              `json:"kv"`
-	Phases        int                  `json:"phases"`
-	DERType       string               `json:"der_type,omitempty"`
-	ApplianceRole string               `json:"appliance_role,omitempty"`
-	RatedKW       float64              `json:"rated_kw"`
-	RatedKVar     float64              `json:"rated_kvar"`
-	CapacityKWh   float64              `json:"capacity_kwh,omitempty"`
-	Cert          string               `json:"cert"`
-	Key           string               `json:"key"`
-	LFDI          string               `json:"lfdi"`
-	SFDI          string               `json:"sfdi"`
-	VoltVarCurve  [][2]float64         `json:"volt_var_curve,omitempty"`
-	Schedule      []ScheduleWindowSpec `json:"schedule,omitempty"`
+	Extra         map[string]json.RawMessage `json:"-"`
+	Conn          string                     `json:"conn,omitempty"`
+	Bus           string                     `json:"bus"`
+	HouseID       string                     `json:"house_id,omitempty"`
+	KV            float64                    `json:"kv"`
+	Phases        int                        `json:"phases"`
+	DERType       string                     `json:"der_type,omitempty"`
+	ApplianceRole string                     `json:"appliance_role,omitempty"`
+	RatedKW       float64                    `json:"rated_kw"`
+	RatedKVar     float64                    `json:"rated_kvar"`
+	CapacityKWh   float64                    `json:"capacity_kwh,omitempty"`
+	Cert          string                     `json:"cert"`
+	Key           string                     `json:"key"`
+	LFDI          string                     `json:"lfdi"`
+	SFDI          string                     `json:"sfdi"`
+	VoltVarCurve  [][2]float64               `json:"volt_var_curve,omitempty"`
+	Schedule      []ScheduleWindowSpec       `json:"schedule,omitempty"`
 }
 
 // DERView augments DERSpec with runtime certificate/registry authorization status for the UI.
@@ -251,14 +265,16 @@ type DERView struct {
 // TopologyDoc models the shared DER & house topology JSON schema (compatible with
 // scripts/gen_topology.py, scripts/egot_sim.py, and scripts/preview_house_profile.py).
 type TopologyDoc struct {
-	Notes          string                   `json:"_notes,omitempty"`
-	Feeder         string                   `json:"feeder"`
-	DefaultKV      float64                  `json:"default_kv"`
-	MTLSMode       string                   `json:"mtls_mode,omitempty"` // "hems_per_home" | "per_der"
-	Distribution   *FleetDistributionConfig `json:"distribution,omitempty"`
-	NodeCapacities map[string]float64       `json:"node_capacities"`
-	Houses         map[string]HouseSpec     `json:"houses,omitempty"`
-	DERs           map[string]DERSpec       `json:"ders"`
+	Extra           map[string]json.RawMessage `json:"-"`
+	LastClientIndex int                        `json:"last_client_index,omitempty"`
+	Notes           string                     `json:"_notes,omitempty"`
+	Feeder          string                     `json:"feeder"`
+	DefaultKV       float64                    `json:"default_kv"`
+	MTLSMode        string                     `json:"mtls_mode,omitempty"`
+	Distribution    *FleetDistributionConfig   `json:"distribution,omitempty"`
+	NodeCapacities  map[string]float64         `json:"node_capacities"`
+	Houses          map[string]HouseSpec       `json:"houses,omitempty"`
+	DERs            map[string]DERSpec         `json:"ders"`
 }
 
 // FeederEntry describes a selectable local OpenDSS feeder circuit.
@@ -269,19 +285,111 @@ type FeederEntry struct {
 	Source  string `json:"source"` // "built-in" or "smart-ds"
 }
 
+// Keep model-specific fields opaque. Known fields (even omitted ones) belong
+// exclusively to the typed document, so a cleared field cannot reappear.
+func fieldNames[T any]() []string {
+	t := reflect.TypeFor[T]()
+	var keys []string
+	for i := 0; i < t.NumField(); i++ {
+		k, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		if k != "-" {
+			keys = append(keys, k)
+		}
+	}
+	return keys
+}
+
+var topologyKeys = fieldNames[TopologyDoc]()
+var derKeys = fieldNames[DERSpec]()
+
+func decodeExtras(data []byte, dst any, keys []string) (map[string]json.RawMessage, error) {
+	if err := json.Unmarshal(data, dst); err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		return nil, errors.New("expected JSON object")
+	}
+	for _, k := range keys {
+		delete(fields, k)
+	}
+	if len(fields) == 0 {
+		return nil, nil
+	}
+	return fields, nil
+}
+
+func encodeExtras(doc any, extra map[string]json.RawMessage, keys []string) ([]byte, error) {
+	b, err := json.Marshal(doc)
+	if err != nil || len(extra) == 0 {
+		return b, err
+	}
+	fields := make(map[string]json.RawMessage, len(extra))
+	for k, v := range extra {
+		fields[k] = v
+	}
+	for _, k := range keys {
+		delete(fields, k)
+	}
+	if err := json.Unmarshal(b, &fields); err != nil {
+		return nil, err
+	}
+	return json.Marshal(fields)
+}
+
+type topologyJSON TopologyDoc
+type derJSON DERSpec
+
+func (d *TopologyDoc) UnmarshalJSON(b []byte) error {
+	var v topologyJSON
+	extra, err := decodeExtras(b, &v, topologyKeys)
+	if err == nil {
+		*d = TopologyDoc(v)
+		d.Extra = extra
+	}
+	return err
+}
+func (d TopologyDoc) MarshalJSON() ([]byte, error) {
+	return encodeExtras(topologyJSON(d), d.Extra, topologyKeys)
+}
+func (d *DERSpec) UnmarshalJSON(b []byte) error {
+	var v derJSON
+	extra, err := decodeExtras(b, &v, derKeys)
+	if err == nil {
+		*d = DERSpec(v)
+		d.Extra = extra
+	}
+	return err
+}
+func (d DERSpec) MarshalJSON() ([]byte, error) { return encodeExtras(derJSON(d), d.Extra, derKeys) }
+
+// FeederService is one confirmed OpenDSS Load terminal. KV is the nominal
+// generator rating at that terminal, not the bus display voltage.
+type FeederService struct {
+	LoadName   string  `json:"load_name"`
+	Conductors []int   `json:"conductors"`
+	Conn       string  `json:"conn"`
+	Phases     int     `json:"phases"`
+	KV         float64 `json:"kv"`
+}
+
 // FeederBus represents one node in the extracted feeder graph JSON.
 type FeederBus struct {
-	ID          string   `json:"id"`
-	X           *float64 `json:"x"`
-	Y           *float64 `json:"y"`
-	HasCoord    bool     `json:"has_coord"`
-	KVBase      float64  `json:"kv_base"`
-	IsSecondary bool     `json:"is_secondary"`
-	PU          *float64 `json:"pu"`
-	DERCount    int      `json:"der_count,omitempty"`
-	DERKW       float64  `json:"der_kw,omitempty"`
-	HouseCount  int      `json:"house_count,omitempty"`
-	LateralID   string   `json:"lateral_id,omitempty"`
+	Services    []FeederService `json:"services,omitempty"`
+	ID          string          `json:"id"`
+	X           *float64        `json:"x"`
+	Y           *float64        `json:"y"`
+	HasCoord    bool            `json:"has_coord"`
+	KVBase      float64         `json:"kv_base"`
+	IsSecondary bool            `json:"is_secondary"`
+	PU          *float64        `json:"pu"`
+	DERCount    int             `json:"der_count,omitempty"`
+	DERKW       float64         `json:"der_kw,omitempty"`
+	HouseCount  int             `json:"house_count,omitempty"`
+	LateralID   string          `json:"lateral_id,omitempty"`
 }
 
 // FeederBranch represents one line or transformer edge in the feeder graph JSON.
@@ -327,12 +435,15 @@ type GraphExtractorFunc func(ctx context.Context, dssPath, runSummaryPath string
 // ConfigStore manages local OpenDSS feeders, DER/house topology JSONs, SSL client certificate
 // regeneration, house DHW profile previews, and scenario presets.
 type ConfigStore struct {
-	mu             sync.Mutex
-	repoRoot       string
-	sslDir         string
-	reg            *registry.Registry
-	previewRunner  ProfilePreviewRunnerFunc
-	graphExtractor GraphExtractorFunc
+	edits             sync.Mutex
+	provisioned       atomic.Int64
+	provisioningTotal atomic.Int64
+	mu                sync.Mutex
+	repoRoot          string
+	sslDir            string
+	reg               *registry.Registry
+	previewRunner     ProfilePreviewRunnerFunc
+	graphExtractor    GraphExtractorFunc
 }
 
 // NewConfigStore constructs a ConfigStore rooted at repoRoot.
@@ -377,16 +488,21 @@ func (cs *ConfigStore) EnsureActiveTopology() (string, error) {
 	}
 	if _, err := os.Stat(abs); err == nil {
 		return rel, nil
+	} else if !os.IsNotExist(err) {
+		return "", err
 	}
 
 	examplePath := filepath.Join(cs.repoRoot, "config", "der_topology.example.json")
 	data, err := os.ReadFile(examplePath)
-	if err != nil {
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	if os.IsNotExist(err) {
 		// Construct minimal default topology doc if example file is absent.
 		doc := TopologyDoc{
-			Feeder:         "IEEE13Nodeckt",
-			DefaultKV:      0.24,
-			NodeCapacities: map[string]float64{"671": 50.0},
+			Feeder:         "",
+			DefaultKV:      0,
+			NodeCapacities: map[string]float64{},
 			DERs:           map[string]DERSpec{},
 		}
 		data, _ = json.MarshalIndent(doc, "", "  ")
@@ -452,6 +568,20 @@ func (cs *ConfigStore) resolveTopologyPath(relPath string) (string, error) {
 	return absTarget, nil
 }
 
+func validateTopology(doc *TopologyDoc) error {
+	if doc.DefaultKV < 0 || doc.LastClientIndex < 0 {
+		return errors.New("invalid topology voltage or certificate index")
+	}
+	if doc.MTLSMode != "" && doc.MTLSMode != MTLSModePerDER {
+		return errors.New("topology requires per_der client identities")
+	}
+	doc.MTLSMode = MTLSModePerDER
+	if doc.Distribution != nil {
+		return NormalizeAndValidateFleetDistributionConfig(doc.Distribution)
+	}
+	return nil
+}
+
 // LoadTopology reads and parses a topology JSON file.
 func (cs *ConfigStore) LoadTopology(relPath string) (*TopologyDoc, string, error) {
 	if strings.TrimSpace(relPath) == "" {
@@ -473,15 +603,16 @@ func (cs *ConfigStore) LoadTopology(relPath string) (*TopologyDoc, string, error
 	if err := json.Unmarshal(data, &doc); err != nil {
 		return nil, "", fmt.Errorf("decode topology %s: %w", relPath, err)
 	}
-	if doc.DefaultKV <= 0 {
-		doc.DefaultKV = 0.24
+	if doc.DERs == nil {
+		return nil, "", errors.New("expected a topology with a ders object")
+	}
+	if err := validateTopology(&doc); err != nil {
+		return nil, "", err
 	}
 	if doc.NodeCapacities == nil {
 		doc.NodeCapacities = make(map[string]float64)
 	}
-	if doc.DERs == nil {
-		doc.DERs = make(map[string]DERSpec)
-	}
+
 	for hid, h := range doc.Houses {
 		if h.DHWProfile != nil {
 			cp := *h.DHWProfile
@@ -510,8 +641,8 @@ func (cs *ConfigStore) SaveTopology(relPath string, doc *TopologyDoc) (string, e
 	if err != nil {
 		return "", err
 	}
-	if doc.DefaultKV <= 0 {
-		doc.DefaultKV = 0.24
+	if err := validateTopology(doc); err != nil {
+		return "", err
 	}
 	if doc.NodeCapacities == nil {
 		doc.NodeCapacities = make(map[string]float64)
@@ -587,9 +718,6 @@ func (cs *ConfigStore) BuildDERViews(doc *TopologyDoc) []DERView {
 	views := make([]DERView, 0, len(ids))
 	for _, id := range ids {
 		sp := doc.DERs[id]
-		if sp.KV <= 0 {
-			sp.KV = doc.DefaultKV
-		}
 		if sp.Phases <= 0 {
 			sp.Phases = 1
 		}
@@ -674,22 +802,13 @@ func (cs *ConfigStore) BuildHouseViews(doc *TopologyDoc) []HouseView {
 	for _, hid := range houseIDs {
 		spec, explicit := doc.Houses[hid]
 		if !explicit {
-			b := busByHouse[hid]
-			spec = HouseSpec{
-				Bus:      b,
-				LoadName: b,
-			}
+			spec.Bus = busByHouse[hid]
 		}
 		if spec.Bus == "" {
 			spec.Bus = busByHouse[hid]
 		}
-		if spec.LoadName == "" {
-			spec.LoadName = spec.Bus
-		}
 		eff := DefaultDHWProfileSpec()
-		if !explicit {
-			eff.Enabled = false
-		}
+		eff.Enabled = false
 		if spec.DHWProfile != nil {
 			eff = *spec.DHWProfile
 			_ = NormalizeAndValidateDHWProfile(&eff)
@@ -707,6 +826,8 @@ func (cs *ConfigStore) BuildHouseViews(doc *TopologyDoc) []HouseView {
 
 // UpsertHouse adds or updates a house entry and its dhw_profile in relPath.
 func (cs *ConfigStore) UpsertHouse(relPath, houseID string, spec HouseSpec) (string, error) {
+	cs.edits.Lock()
+	defer cs.edits.Unlock()
 	houseID = strings.TrimSpace(houseID)
 	if !safeIDPattern.MatchString(houseID) {
 		return "", fmt.Errorf("invalid house ID %q (use letters, digits, '_', '-', '.')", houseID)
@@ -716,8 +837,8 @@ func (cs *ConfigStore) UpsertHouse(relPath, houseID string, spec HouseSpec) (str
 		return "", errors.New("house bus is required")
 	}
 	spec.LoadName = strings.TrimSpace(spec.LoadName)
-	if spec.LoadName == "" {
-		spec.LoadName = spec.Bus
+	if spec.LoadName == "" && spec.DHWProfile != nil && spec.DHWProfile.Enabled {
+		return "", errors.New("Option B requires a confirmed OpenDSS load name")
 	}
 	if spec.DHWProfile != nil {
 		cp := *spec.DHWProfile
@@ -740,6 +861,8 @@ func (cs *ConfigStore) UpsertHouse(relPath, houseID string, spec HouseSpec) (str
 
 // DeleteHouse removes houseID from doc.Houses and clears house_id references on matching DERs.
 func (cs *ConfigStore) DeleteHouse(relPath, houseID string) (string, error) {
+	cs.edits.Lock()
+	defer cs.edits.Unlock()
 	houseID = strings.TrimSpace(houseID)
 	doc, resolvedRel, err := cs.LoadTopology(relPath)
 	if err != nil {
@@ -760,11 +883,36 @@ func (cs *ConfigStore) DeleteHouse(relPath, houseID string) (string, error) {
 	return cs.SaveTopology(resolvedRel, doc)
 }
 
-// UpsertDER adds or updates a DER entry in relPath (auto-assigning an available client cert if omitted).
-func (cs *ConfigStore) UpsertDER(relPath, derID string, spec DERSpec) (string, error) {
-	derID = strings.TrimSpace(derID)
+// CreateDER never overwrites an existing asset.
+func (cs *ConfigStore) CreateDER(relPath, id string, spec DERSpec) (string, error) {
+	return cs.editDER(relPath, id, true, func(dst *DERSpec) error { *dst = spec; return nil })
+}
+
+// UpdateDER applies only the supplied changes to the stored spec.
+func (cs *ConfigStore) UpdateDER(relPath, id string, patch func(*DERSpec) error) (string, error) {
+	return cs.editDER(relPath, id, false, patch)
+}
+
+func (cs *ConfigStore) editDER(relPath, derID string, create bool, patch func(*DERSpec) error) (string, error) {
+	cs.edits.Lock()
+	defer cs.edits.Unlock()
 	if !safeIDPattern.MatchString(derID) {
-		return "", fmt.Errorf("invalid DER ID %q (use letters, digits, '_', '-', '.')", derID)
+		return "", fmt.Errorf("invalid DER ID %q", derID)
+	}
+	doc, resolvedRel, err := cs.LoadTopology(relPath)
+	if err != nil {
+		return "", err
+	}
+	spec, exists := doc.DERs[derID]
+	if create && exists {
+		return "", fmt.Errorf("DER %q already exists", derID)
+	}
+	if !create && !exists {
+		return "", fmt.Errorf("DER %q does not exist", derID)
+	}
+	oldCert := spec.Cert
+	if err := patch(&spec); err != nil {
+		return "", err
 	}
 	spec.Bus = strings.TrimSpace(spec.Bus)
 	if spec.Bus == "" {
@@ -779,7 +927,7 @@ func (cs *ConfigStore) UpsertDER(relPath, derID string, spec DERSpec) (string, e
 	if spec.ApplianceRole != "" && !ValidApplianceRoles[spec.ApplianceRole] {
 		return "", fmt.Errorf("invalid appliance_role %q (allowed: water_heater, cw, dw, dryer, pv, battery, hvac, ev)", spec.ApplianceRole)
 	}
-	if spec.DERType == "" && spec.ApplianceRole != "" {
+	if create && spec.DERType == "" && spec.ApplianceRole != "" {
 		switch spec.ApplianceRole {
 		case "cw", "dw", "dryer":
 			spec.DERType = "appliance"
@@ -788,186 +936,61 @@ func (cs *ConfigStore) UpsertDER(relPath, derID string, spec DERSpec) (string, e
 		}
 	}
 
-	doc, resolvedRel, err := cs.LoadTopology(relPath)
-	if err != nil {
-		return "", err
-	}
-	if spec.KV <= 0 {
-		spec.KV = doc.DefaultKV
-	}
-	if spec.Phases <= 0 {
+	if spec.Phases == 0 {
 		spec.Phases = 1
 	}
-	if spec.RatedKW == 0 {
-		spec.RatedKW = 10.0
+	if spec.Phases < 1 || spec.Phases > 3 || spec.KV < 0 || spec.CapacityKWh < 0 {
+		return "", errors.New("invalid phases, voltage or capacity")
 	}
-	if spec.RatedKVar == 0 && spec.DERType == "" {
-		spec.RatedKVar = 5.0
+	if spec.Conn != "" && spec.Conn != "delta" && spec.Conn != "wye" {
+		return "", errors.New("invalid service connection")
 	}
-
-	// Preserve or auto-select client certificate if blank.
-	if existing, ok := doc.DERs[derID]; ok {
+	if create || spec.Cert != oldCert || spec.Cert == "" {
 		if spec.Cert == "" {
-			spec.Cert = existing.Cert
+			index, err := cs.nextClientIndex(doc)
+			if err != nil {
+				return "", err
+			}
+			doc.LastClientIndex = index
+			spec.Cert, spec.Key = cs.clientPaths(index)
+		} else {
+			if !strings.HasSuffix(spec.Cert, ".crt") {
+				return "", errors.New("select a .crt client certificate")
+			}
+			spec.Key = strings.TrimSuffix(spec.Cert, ".crt") + ".key"
 		}
-		if spec.Key == "" {
-			spec.Key = existing.Key
-		}
-		if spec.LFDI == "" {
-			spec.LFDI = existing.LFDI
-		}
-		if spec.SFDI == "" {
-			spec.SFDI = existing.SFDI
-		}
-	}
-	if spec.Cert == "" {
-		idx := len(doc.DERs) + 1
-		spec.Cert = fmt.Sprintf("ssl/client-%04d.crt", idx)
-		spec.Key = fmt.Sprintf("ssl/client-%04d.key", idx)
-	}
-	if spec.Key == "" && strings.HasSuffix(spec.Cert, ".crt") {
-		spec.Key = strings.TrimSuffix(spec.Cert, ".crt") + ".key"
-	}
-
-	// Derive LFDI/SFDI directly if the certificate exists on disk.
-	certAbs := spec.Cert
-	if !filepath.IsAbs(certAbs) {
-		certAbs = filepath.Join(cs.repoRoot, filepath.FromSlash(spec.Cert))
-	}
-	if data, rErr := os.ReadFile(certAbs); rErr == nil {
-		if lfdi, sfdi := parseCertIDs(data); lfdi != "" {
-			spec.LFDI = lfdi
-			spec.SFDI = sfdi
+		spec.LFDI, spec.SFDI = "", ""
+		data, err := os.ReadFile(cs.absolute(spec.Cert))
+		if err == nil {
+			leaf, err := decodeCert(data)
+			if err != nil {
+				return "", err
+			}
+			spec.LFDI, spec.SFDI = sep.ComputeLFDI(leaf.Raw), sep.SFDIFromCert(leaf.Raw)
+		} else if !os.IsNotExist(err) {
+			return "", err
 		}
 	}
-
+	for id, other := range doc.DERs {
+		if id != derID && (cs.absolute(spec.Cert) == cs.absolute(other.Cert) || spec.LFDI != "" && strings.EqualFold(spec.LFDI, other.LFDI) || spec.SFDI != "" && spec.SFDI == other.SFDI) {
+			return "", fmt.Errorf("duplicate client identity with %s", id)
+		}
+	}
 	doc.DERs[derID] = spec
 	return cs.SaveTopology(resolvedRel, doc)
 }
 
 // DeleteDER removes derID from relPath.
 func (cs *ConfigStore) DeleteDER(relPath, derID string) (string, error) {
+	cs.edits.Lock()
+	defer cs.edits.Unlock()
 	doc, resolvedRel, err := cs.LoadTopology(relPath)
 	if err != nil {
 		return "", err
 	}
+	doc.LastClientIndex = max(doc.LastClientIndex, clientIndex(doc.DERs[strings.TrimSpace(derID)].Cert))
 	delete(doc.DERs, strings.TrimSpace(derID))
 	return cs.SaveTopology(resolvedRel, doc)
-}
-
-// RegenerateCertsAndSync mints client-0001..client-NNNN certs via scripts/gen-ssl.sh,
-// refreshes the live device registry from sslDir, and syncs LFDI/SFDI values in relPath.
-func (cs *ConfigStore) RegenerateCertsAndSync(ctx context.Context, relPath string, clientCount int) (string, error) {
-	doc, resolvedRel, err := cs.LoadTopology(relPath)
-	if err != nil {
-		return "", err
-	}
-	mtlsMode := effectiveMTLSMode(doc)
-	if clientCount <= 0 {
-		clientCount = CountMTLSClients(doc)
-		if clientCount < 5 {
-			clientCount = 5
-		}
-	}
-	if clientCount > 200 {
-		return "", errors.New("clientCount capped at 200 for UI generation")
-	}
-
-	genScript := filepath.Join(cs.repoRoot, "scripts", "gen-ssl.sh")
-	caKey := filepath.Join(cs.sslDir, "ca.key")
-	if _, err := os.Stat(caKey); os.IsNotExist(err) {
-		cmdRefresh := exec.CommandContext(ctx, "bash", genScript, "refresh")
-		cmdRefresh.Dir = cs.repoRoot
-		if out, cErr := cmdRefresh.CombinedOutput(); cErr != nil {
-			return "", fmt.Errorf("gen-ssl.sh refresh failed: %w (%s)", cErr, strings.TrimSpace(string(out)))
-		}
-	}
-
-	cmdClients := exec.CommandContext(ctx, "bash", genScript, "clients", fmt.Sprintf("%d", clientCount))
-	cmdClients.Dir = cs.repoRoot
-	if out, cErr := cmdClients.CombinedOutput(); cErr != nil {
-		return "", fmt.Errorf("gen-ssl.sh clients failed: %w (%s)", cErr, strings.TrimSpace(string(out)))
-	}
-
-	if cs.reg != nil {
-		if err := cs.reg.PopulateFromCertDir(cs.sslDir); err != nil {
-			return "", fmt.Errorf("populate registry from %s: %w", cs.sslDir, err)
-		}
-	}
-
-	certCache := cs.scanClientCertIDs()
-
-	ids := make([]string, 0, len(doc.DERs))
-	for id := range doc.DERs {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-
-	houseCertIdx := make(map[string]int)
-	nextHouseIdx := 1
-	for i, id := range ids {
-		sp := doc.DERs[id]
-		if mtlsMode == MTLSModeHEMSPerHome {
-			hid := EffectiveDERHouseID(sp)
-			idx, ok := houseCertIdx[hid]
-			if !ok {
-				idx = nextHouseIdx
-				houseCertIdx[hid] = idx
-				nextHouseIdx++
-			}
-			sp.Cert = fmt.Sprintf("ssl/client-%04d.crt", idx)
-			sp.Key = fmt.Sprintf("ssl/client-%04d.key", idx)
-		} else {
-			if sp.Cert == "" {
-				sp.Cert = fmt.Sprintf("ssl/client-%04d.crt", i+1)
-				sp.Key = fmt.Sprintf("ssl/client-%04d.key", i+1)
-			}
-		}
-		if pair, ok := certCache[filepath.ToSlash(sp.Cert)]; ok {
-			sp.LFDI = pair[0]
-			sp.SFDI = pair[1]
-		} else {
-			certAbs := sp.Cert
-			if !filepath.IsAbs(certAbs) {
-				certAbs = filepath.Join(cs.repoRoot, filepath.FromSlash(sp.Cert))
-			}
-			if data, rErr := os.ReadFile(certAbs); rErr == nil {
-				if lfdi, sfdi := parseCertIDs(data); lfdi != "" {
-					sp.LFDI = lfdi
-					sp.SFDI = sfdi
-					certCache[filepath.ToSlash(sp.Cert)] = [2]string{lfdi, sfdi}
-				}
-			}
-		}
-		doc.DERs[id] = sp
-	}
-
-	return cs.SaveTopology(resolvedRel, doc)
-}
-
-func parseCertIDs(pemData []byte) (string, string) {
-	// Reuse registry's x509 PEM -> LFDI/SFDI helpers via temporary memory parse.
-	tmpDir, err := os.MkdirTemp("", "egot_cert_id_")
-	if err != nil {
-		return "", ""
-	}
-	defer os.RemoveAll(tmpDir)
-	p := filepath.Join(tmpDir, "client-tmp.crt")
-	if err := os.WriteFile(p, pemData, 0o600); err != nil {
-		return "", ""
-	}
-	memReg := registry.New(":memory:")
-	if err := memReg.Load(); err != nil {
-		return "", ""
-	}
-	defer memReg.Close()
-	if err := memReg.PopulateFromCertDir(tmpDir); err != nil {
-		return "", ""
-	}
-	for lfdi, sfdi := range memReg.ListAuthorized() {
-		return lfdi, sfdi
-	}
-	return "", ""
 }
 
 // ListLocalFeeders discovers model/*.dss and downloaded feeders/**/*.dss circuits.
@@ -1067,14 +1090,24 @@ func (cs *ConfigStore) ExtractFeederGraph(ctx context.Context, dssPath, runSumma
 	if err != nil {
 		return nil, err
 	}
-	scriptPath := filepath.Join(cs.repoRoot, "scripts", "export_feeder_graph.py")
-	args := []string{scriptPath, "--dss", absDSS}
-	if strings.TrimSpace(runSummaryPath) != "" {
-		if _, sErr := os.Stat(runSummaryPath); sErr == nil {
-			args = append(args, "--run-summary", runSummaryPath)
-		}
-	}
-
+	// Reuse the simulator's exact terminal resolution on the same compiled
+	// circuit. A static graph can be viewed but cannot confirm service loads.
+	const extract = `
+import json, sys
+sys.path.insert(0, "scripts")
+from export_feeder_graph import extract_feeder_graph
+graph = extract_feeder_graph(sys.argv[1], sys.argv[2] or None)
+if graph["source"] == "opendssdirect":
+    import opendssdirect as dss
+    from egot_sim import _load_services, _resolve_connection
+    buses = {b["id"].lower(): b for b in graph["buses"]}
+    for name, (terminal, conn, phases) in sorted(_load_services(dss).items()):
+        svc = _resolve_connection(dss, terminal, phases, 0, conn)
+        buses[svc.bus].setdefault("services", []).append(dict(
+            load_name=name, conductors=svc.nodes, conn=svc.conn, phases=svc.phases, kv=svc.kv))
+print(json.dumps(graph, allow_nan=False))
+`
+	args := []string{"-c", extract, absDSS, runSummaryPath}
 	cctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	cmd := uvPythonCommand(cctx, cs.repoRoot, args...)
@@ -1082,7 +1115,7 @@ func (cs *ConfigStore) ExtractFeederGraph(ctx context.Context, dssPath, runSumma
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("export_feeder_graph.py failed: %w (%s)", err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("extract feeder services: %w (%s)", err, strings.TrimSpace(stderr.String()))
 	}
 
 	var graph FeederGraph
@@ -1277,4 +1310,293 @@ func (cs *ConfigStore) SaveScenarioPreset(p ScenarioPreset) error {
 	}
 	data = append(data, '\n')
 	return os.WriteFile(filepath.Join(dir, p.ID+".json"), data, 0o644)
+}
+
+func (cs *ConfigStore) absolute(p string) string {
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	return filepath.Join(cs.repoRoot, filepath.FromSlash(p))
+}
+
+func clientIndex(path string) int {
+	base := filepath.Base(path)
+	if !strings.HasPrefix(base, "client-") {
+		return 0
+	}
+	i, _ := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(base, "client-"), filepath.Ext(base)))
+	return i
+}
+
+func (cs *ConfigStore) clientPaths(index int) (string, string) {
+	base := filepath.Join(cs.sslDir, fmt.Sprintf("client-%04d", index))
+	if rel, err := filepath.Rel(cs.repoRoot, base); err == nil {
+		base = filepath.ToSlash(rel)
+	}
+	return base + ".crt", base + ".key"
+}
+
+// Never fill a hole left by deletion, including unprovisioned reservations.
+func (cs *ConfigStore) nextClientIndex(doc *TopologyDoc) (int, error) {
+	last := doc.LastClientIndex
+	for _, sp := range doc.DERs {
+		last = max(last, clientIndex(sp.Cert), clientIndex(sp.Key))
+	}
+	files, err := os.ReadDir(cs.sslDir)
+	if err != nil && !os.IsNotExist(err) {
+		return 0, err
+	}
+	for _, f := range files {
+		last = max(last, clientIndex(f.Name()))
+	}
+	if last == int(^uint(0)>>1) {
+		return 0, errors.New("client index exhausted")
+	}
+	return last + 1, nil
+}
+
+func decodeCert(data []byte) (*x509.Certificate, error) {
+	b, _ := pem.Decode(data)
+	if b == nil || b.Type != "CERTIFICATE" {
+		return nil, errors.New("expected PEM certificate")
+	}
+	return x509.ParseCertificate(b.Bytes)
+}
+
+func (cs *ConfigStore) ValidateManifest(doc *TopologyDoc) error {
+	if doc == nil || len(doc.DERs) == 0 {
+		return errors.New("empty DER manifest")
+	}
+	if doc.MTLSMode != MTLSModePerDER {
+		return errors.New("per_der identities required")
+	}
+	ca, err := os.ReadFile(filepath.Join(cs.sslDir, "ca.crt"))
+	if err != nil {
+		return err
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(ca) {
+		return errors.New("invalid client CA")
+	}
+	opts := x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
+	// Reject duplicate manifests before incurring a fleet of filesystem reads.
+	seen := make(map[string]string, 4*len(doc.DERs))
+	for id, d := range doc.DERs {
+		if d.Cert == "" || d.Key == "" || d.LFDI == "" || d.SFDI == "" {
+			return fmt.Errorf("%s: incomplete identity, mint and sync client certificates", id)
+		}
+		for _, k := range []string{"cert:" + cs.absolute(d.Cert), "key:" + cs.absolute(d.Key), "lfdi:" + strings.ToUpper(d.LFDI), "sfdi:" + d.SFDI} {
+			if prev, ok := seen[k]; ok {
+				return fmt.Errorf("duplicate client identity: %s and %s", prev, id)
+			}
+			seen[k] = id
+		}
+	}
+	for id, d := range doc.DERs {
+		pair, err := tls.LoadX509KeyPair(cs.absolute(d.Cert), cs.absolute(d.Key))
+		if err != nil {
+			return fmt.Errorf("%s: %w", id, err)
+		}
+		leaf := pair.Leaf
+		if leaf == nil {
+			leaf, err = x509.ParseCertificate(pair.Certificate[0])
+			if err != nil {
+				return err
+			}
+		}
+		if leaf.IsCA {
+			return fmt.Errorf("%s: expected client leaf", id)
+		}
+		if _, err := leaf.Verify(opts); err != nil {
+			return fmt.Errorf("%s: %w", id, err)
+		}
+		lfdi, sfdi := sep.ComputeLFDI(leaf.Raw), sep.SFDIFromCert(leaf.Raw)
+		if !strings.EqualFold(lfdi, d.LFDI) || sfdi != d.SFDI {
+			return fmt.Errorf("%s: certificate identity mismatch", id)
+		}
+		publicKey := "public:" + string(leaf.RawSubjectPublicKeyInfo)
+		if prev, ok := seen[publicKey]; ok {
+			return fmt.Errorf("duplicate public key: %s and %s", prev, id)
+		}
+		seen[publicKey] = id
+		if cs.reg != nil {
+			owner, ok := cs.reg.LookupLFDIBySFDI(sfdi)
+			if !ok || owner != lfdi || !cs.reg.IsAuthorized(lfdi) {
+				return fmt.Errorf("%s: client not registered", id)
+			}
+		}
+	}
+	return nil
+}
+
+func (cs *ConfigStore) CertificateProgress() (int64, int64) {
+	return cs.provisioned.Load(), cs.provisioningTotal.Load()
+}
+
+// Generate a new batch under unused names. Existing client files remain valid
+// for saved runs. Publish the new topology only after every worker has joined.
+func (cs *ConfigStore) RegenerateCertsAndSync(ctx context.Context, relPath string, count int) (string, error) {
+	cs.edits.Lock()
+	defer cs.edits.Unlock()
+	doc, rel, err := cs.LoadTopology(relPath)
+	if err != nil {
+		return "", err
+	}
+	if count == 0 {
+		count = len(doc.DERs)
+	}
+	if count < 1 || count < len(doc.DERs) {
+		return "", fmt.Errorf("need at least %d clients", max(1, len(doc.DERs)))
+	}
+	ca, err := tls.LoadX509KeyPair(filepath.Join(cs.sslDir, "ca.crt"), filepath.Join(cs.sslDir, "ca.key"))
+	if err != nil {
+		return "", fmt.Errorf("load local signing CA: %w", err)
+	}
+	issuer, err := x509.ParseCertificate(ca.Certificate[0])
+	if err != nil {
+		return "", err
+	}
+	now := time.Now()
+	if !issuer.IsCA || issuer.KeyUsage != 0 && issuer.KeyUsage&x509.KeyUsageCertSign == 0 || now.Before(issuer.NotBefore) || !now.Before(issuer.NotAfter) {
+		return "", errors.New("local CA is not a valid current signing certificate")
+	}
+	first, err := cs.nextClientIndex(doc)
+	if err != nil {
+		return "", err
+	}
+	if first <= 0 || count > int(^uint(0)>>1)-first {
+		return "", errors.New("invalid certificate range")
+	}
+	ids := make([]string, 0, len(doc.DERs))
+	occupied := map[string]bool{}
+	for id, d := range doc.DERs {
+		ids = append(ids, id)
+		occupied[strings.ToUpper(d.LFDI)] = true
+		occupied[d.SFDI] = true
+	}
+	for _, pair := range cs.scanClientCertIDs() {
+		occupied[pair[0]] = true
+		occupied[pair[1]] = true
+	}
+	if cs.reg != nil {
+		for l, s := range cs.reg.ListAuthorized() {
+			occupied[l] = true
+			occupied[s] = true
+		}
+	}
+	sort.Strings(ids)
+	cs.provisioned.Store(0)
+	cs.provisioningTotal.Store(int64(count))
+	var mu sync.Mutex
+	var next int
+	var firstErr error
+	var created []string
+	committed := false
+	defer func() {
+		if !committed {
+			for _, p := range created {
+				_ = os.Remove(p)
+			}
+		}
+	}()
+	write := func(rel string, b []byte) error {
+		path := cs.absolute(rel)
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		created = append(created, path)
+		mu.Unlock()
+		_, err = f.Write(b)
+		return errors.Join(err, f.Close())
+	}
+	mint := func(i int) error {
+		crt, keyPath := cs.clientPaths(first + i)
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+			if err != nil {
+				return err
+			}
+			tpl := &x509.Certificate{
+				Subject:               pkix.Name{CommonName: fmt.Sprintf("client-%04d", first+i)},
+				NotBefore:             now.Add(-time.Minute),
+				NotAfter:              now.AddDate(1, 0, 0),
+				BasicConstraintsValid: true,
+				KeyUsage:              x509.KeyUsageDigitalSignature,
+				ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+			}
+			if issuer.NotAfter.Before(tpl.NotAfter) {
+				tpl.NotAfter = issuer.NotAfter
+			}
+			der, err := x509.CreateCertificate(rand.Reader, tpl, issuer, &key.PublicKey, ca.PrivateKey)
+			if err != nil {
+				return err
+			}
+			l, s := sep.ComputeLFDI(der), sep.SFDIFromCert(der)
+			mu.Lock()
+			if occupied[l] || occupied[s] {
+				mu.Unlock()
+				continue
+			}
+			occupied[l], occupied[s] = true, true
+			if i < len(ids) {
+				d := doc.DERs[ids[i]]
+				d.Cert, d.Key, d.LFDI, d.SFDI = crt, keyPath, l, s
+				doc.DERs[ids[i]] = d
+			}
+			mu.Unlock()
+			raw, err := x509.MarshalECPrivateKey(key)
+			if err != nil {
+				return err
+			}
+			if err := write(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: raw})); err != nil {
+				return err
+			}
+			return write(crt, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+		}
+	}
+	var wg sync.WaitGroup
+	for range min(count, runtime.GOMAXPROCS(0), 16) {
+		wg.Go(func() {
+			for {
+				mu.Lock()
+				if firstErr != nil || next == count {
+					mu.Unlock()
+					return
+				}
+				i := next
+				next++
+				mu.Unlock()
+				if err := mint(i); err != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
+				}
+				cs.provisioned.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return "", firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	doc.LastClientIndex = first + count - 1
+	if cs.reg != nil {
+		if err := cs.reg.PopulateFromCertDir(cs.sslDir); err != nil {
+			return "", err
+		}
+	}
+	saved, err := cs.SaveTopology(rel, doc)
+	committed = err == nil
+	return saved, err
 }

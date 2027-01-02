@@ -370,6 +370,10 @@ func (rm *RunManager) StartRun(req RunRequest) (*RunMeta, error) {
 		return nil, errors.New("active topology has 0 DERs configured")
 	}
 
+	// Validate the exact document that will be snapshotted, before resetting state.
+	if err := rm.configs.ValidateManifest(topoDoc); err != nil {
+		return nil, fmt.Errorf("invalid topology manifest: %w", err)
+	}
 	stepSec := req.StepSeconds
 	if stepSec <= 0 {
 		stepSec = 300
@@ -424,7 +428,11 @@ func (rm *RunManager) StartRun(req RunRequest) (*RunMeta, error) {
 		snapDoc.DERs[id] = sp
 	}
 	snapPath := filepath.Join(runDir, "topology_snapshot.json")
-	snapBytes, _ := json.MarshalIndent(snapDoc, "", "  ")
+	snapBytes, err := json.MarshalIndent(snapDoc, "", "  ")
+	if err != nil {
+		rm.mu.Unlock()
+		return nil, fmt.Errorf("encode topology snapshot: %w", err)
+	}
 	if err := os.WriteFile(snapPath, append(snapBytes, '\n'), 0o644); err != nil {
 		rm.mu.Unlock()
 		return nil, fmt.Errorf("write topology snapshot: %w", err)

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"html/template"
 	"io/fs"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -254,6 +255,12 @@ func (wb *Workbench) registerRoutes() {
 	mux.HandleFunc("POST /ui/api/ders/upsert", wb.handleDERUpsert)
 	mux.HandleFunc("POST /ui/api/ders/delete", wb.handleDERDelete)
 	mux.HandleFunc("POST /ui/api/ders/regen-certs", wb.handleDERRegenCerts)
+	mux.HandleFunc("GET /ui/api/ders/cert-progress", func(w http.ResponseWriter, r *http.Request) {
+		done, total := wb.Configs.CertificateProgress()
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]int64{"done": done, "total": total})
+	})
 	mux.HandleFunc("POST /ui/api/ders/houses/upsert", wb.handleHouseUpsert)
 	mux.HandleFunc("POST /ui/api/ders/houses/delete", wb.handleHouseDelete)
 	mux.HandleFunc("POST /ui/api/ders/profile-preview", wb.handleHouseProfilePreviewAPI)
@@ -381,6 +388,7 @@ type smartdsJobsPartialData struct {
 }
 
 type feedersPageData struct {
+	TopologyError string
 	basePageData
 	Feeders            []FeederEntry
 	SelectedDSS        string
@@ -416,13 +424,9 @@ func (wb *Workbench) handleFeedersPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	topoDoc, topoRel, err := wb.Configs.LoadTopology(r.URL.Query().Get("topology"))
-	if err != nil || topoDoc == nil {
-		topoDoc = &TopologyDoc{
-			Feeder:         "IEEE13Nodeckt",
-			DefaultKV:      0.24,
-			NodeCapacities: map[string]float64{},
-			DERs:           map[string]DERSpec{},
-		}
+	if err != nil {
+		wb.renderPage(w, "feeders", feedersPageData{basePageData: wb.newBaseData(r, "feeders", "Topology unavailable", ""), TopologyError: err.Error()})
+		return
 	}
 	derViews := wb.Configs.BuildDERViews(topoDoc)
 
@@ -470,7 +474,7 @@ func (wb *Workbench) handleFeedersPage(w http.ResponseWriter, r *http.Request) {
 		Graph:              graph,
 		GraphError:         graphErr,
 		SecondaryBusCount:  secCount,
-		SuggestedNextDERID: fmt.Sprintf("der_%04d", len(derViews)+1),
+		SuggestedNextDERID: nextDERID(topoDoc),
 		JobsData:           wb.buildJobsPartialData(),
 	}
 	wb.renderPage(w, "feeders", data)
@@ -561,6 +565,7 @@ var commonClimateLocations = []string{
 }
 
 type dersPageData struct {
+	TopologyError string
 	basePageData
 	TopologyFiles      []string
 	TopologyPath       string
@@ -592,13 +597,9 @@ type housePreviewPartialData struct {
 func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
 	files := wb.Configs.ListTopologyFiles()
 	topoDoc, topoRel, err := wb.Configs.LoadTopology(r.URL.Query().Get("topology"))
-	if err != nil || topoDoc == nil {
-		topoDoc = &TopologyDoc{
-			Feeder:         "IEEE13Nodeckt",
-			DefaultKV:      0.24,
-			NodeCapacities: map[string]float64{},
-			DERs:           map[string]DERSpec{},
-		}
+	if err != nil {
+		wb.renderPage(w, "ders", dersPageData{basePageData: wb.newBaseData(r, "ders", "Topology unavailable", ""), TopologyError: err.Error()})
+		return
 	}
 	allViews := wb.Configs.BuildDERViews(topoDoc)
 	houseViews := wb.Configs.BuildHouseViews(topoDoc)
@@ -616,7 +617,6 @@ func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
 	distCfg := DefaultFleetDistributionConfig()
 	if topoDoc.Distribution != nil {
 		distCfg = *topoDoc.Distribution
-		_ = NormalizeAndValidateFleetDistributionConfig(&distCfg)
 	}
 	if distCfg.FeederDSS == "" {
 		distCfg.FeederDSS = selectedDSS
@@ -640,8 +640,7 @@ func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
 	} else {
 		defDHW := DefaultDHWProfileSpec()
 		selectedHouse = HouseView{
-			ID:           "house_671",
-			Spec:         HouseSpec{Bus: "671", LoadName: "671", DHWProfile: &defDHW},
+			Spec:         HouseSpec{DHWProfile: &defDHW},
 			EffectiveDHW: defDHW,
 		}
 	}
@@ -655,14 +654,7 @@ func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
 			authCount++
 		}
 	}
-	certCount := fleetSummary.MTLSClients
-	if certCount < 5 {
-		certCount = 5
-	}
-	if certCount > 200 {
-		certCount = 200
-	}
-
+	certCount := max(1, fleetSummary.MTLSClients)
 	const maxTableDERs = 200
 	shownViews := allViews
 	truncated := false
@@ -701,7 +693,7 @@ func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
 		TotalRatedKVar:     totalKVar,
 		AuthorizedCount:    authCount,
 		SuggestedCertCount: certCount,
-		SuggestedNextDERID: fmt.Sprintf("der_%04d", len(allViews)+1),
+		SuggestedNextDERID: nextDERID(topoDoc),
 	}
 	wb.renderPage(w, "ders", data)
 }
@@ -766,6 +758,9 @@ func (wb *Workbench) handleDERDistribute(w http.ResponseWriter, r *http.Request)
 		if payload.PairBESSWithPV != nil {
 			cfg.PairBESSWithPV = *payload.PairBESSWithPV
 		}
+		if payload.EnforceAllDHW != nil {
+			cfg.EnforceAllDHW = *payload.EnforceAllDHW
+		}
 		if payload.MTLSMode != "" {
 			cfg.MTLSMode = payload.MTLSMode
 		}
@@ -790,13 +785,20 @@ func (wb *Workbench) handleDERDistribute(w http.ResponseWriter, r *http.Request)
 		}
 		topoRel = r.FormValue("topology")
 		redir = r.FormValue("redirect")
-		if rawJSON := strings.TrimSpace(r.FormValue("distribution_json")); rawJSON != "" {
+		if rawJSON := strings.TrimSpace(r.PostForm.Get("distribution_json")); rawJSON != "" {
 			var parsed FleetDistributionConfig
 			if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
 				redirectWithFlash(w, r, "/ui/ders?topology="+url.QueryEscape(topoRel), "err", fmt.Sprintf("Invalid distribution config: %v", err))
 				return
 			}
+			if err := validateInspector([]byte(rawJSON), parsed); err != nil {
+				redirectWithFlash(w, r, "/ui/ders?topology="+url.QueryEscape(topoRel), "err", err.Error())
+				return
+			}
 			cfg = parsed
+		} else {
+			http.Error(w, "missing fleet inspector data", 400)
+			return
 		}
 		if dss := strings.TrimSpace(r.FormValue("feeder_dss")); dss != "" {
 			cfg.FeederDSS = dss
@@ -808,9 +810,12 @@ func (wb *Workbench) handleDERDistribute(w http.ResponseWriter, r *http.Request)
 			cfg.SpatialMode = sm
 		}
 		if rawAlpha := strings.TrimSpace(r.FormValue("peer_alpha")); rawAlpha != "" {
-			if a, err := strconv.ParseFloat(rawAlpha, 64); err == nil {
-				cfg.PeerAlpha = a
+			a, err := strconv.ParseFloat(rawAlpha, 64)
+			if err != nil {
+				http.Error(w, "invalid peer alpha", 400)
+				return
 			}
+			cfg.PeerAlpha = a
 		}
 		if r.FormValue("pair_bess_with_pv_present") != "" {
 			v := r.FormValue("pair_bess_with_pv")
@@ -819,10 +824,13 @@ func (wb *Workbench) handleDERDistribute(w http.ResponseWriter, r *http.Request)
 		if mode := strings.TrimSpace(r.FormValue("mtls_mode")); mode != "" {
 			cfg.MTLSMode = mode
 		}
-		if rawSeed := strings.TrimSpace(r.FormValue("seed")); rawSeed != "" {
-			if s, err := strconv.ParseInt(rawSeed, 10, 64); err == nil {
-				cfg.Seed = s
+		if r.PostForm.Has("seed") {
+			seed, err := strconv.ParseInt(r.PostForm.Get("seed"), 10, 64)
+			if err != nil {
+				http.Error(w, "invalid seed", 400)
+				return
 			}
+			cfg.Seed = seed
 		}
 	}
 
@@ -864,6 +872,77 @@ func (wb *Workbench) handleDERDistribute(w http.ResponseWriter, r *http.Request)
 	redirectWithFlash(w, r, redir, "msg", msg)
 }
 
+func validateInspector(raw []byte, cfg FleetDistributionConfig) error {
+	// JSON null and missing numbers both decode as zero in value fields.
+	// Penetration and seed are the two inspector numbers where zero is valid.
+	var input struct {
+		Seed    *int64 `json:"seed"`
+		Devices map[string]struct {
+			Pct *float64 `json:"penetration_pct"`
+		} `json:"devices"`
+	}
+	if err := json.Unmarshal(raw, &input); err != nil {
+		return err
+	}
+	if input.Seed == nil || strings.TrimSpace(cfg.ClimateLocation) == "" {
+		return fmt.Errorf("seed and climate are required")
+	}
+	for _, k := range OrderedDistributorDeviceKeys {
+		if d, ok := cfg.Devices[k]; !ok || input.Devices[k].Pct == nil || d.RatingMode == "" {
+			return fmt.Errorf("missing inspector category %s", k)
+		}
+	}
+	return NormalizeAndValidateFleetDistributionConfig(&cfg)
+}
+
+func nextDERID(doc *TopologyDoc) string {
+	for i := 1; ; i++ {
+		id := fmt.Sprintf("der_%04d", i)
+		if _, ok := doc.DERs[id]; !ok {
+			return id
+		}
+	}
+}
+
+// A missing field is unchanged. Empty optional text/JSON explicitly clears it.
+func applyDERForm(f url.Values, d *DERSpec) error {
+	for k, dst := range map[string]*string{"bus": &d.Bus, "house_id": &d.HouseID, "der_type": &d.DERType, "appliance_role": &d.ApplianceRole, "cert": &d.Cert, "conn": &d.Conn} {
+		if f.Has(k) {
+			*dst = strings.TrimSpace(f.Get(k))
+		}
+	}
+	for k, dst := range map[string]*float64{"kv": &d.KV, "rated_kw": &d.RatedKW, "rated_kvar": &d.RatedKVar, "capacity_kwh": &d.CapacityKWh} {
+		if !f.Has(k) {
+			continue
+		}
+		v, err := strconv.ParseFloat(f.Get(k), 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Errorf("invalid %s", k)
+		}
+		*dst = v
+	}
+	if f.Has("phases") {
+		n, err := strconv.Atoi(f.Get("phases"))
+		if err != nil || n < 1 || n > 3 {
+			return fmt.Errorf("invalid phases")
+		}
+		d.Phases = n
+	}
+	for k, dst := range map[string]any{"volt_var_json": &d.VoltVarCurve, "schedule_json": &d.Schedule} {
+		if !f.Has(k) {
+			continue
+		}
+		raw := strings.TrimSpace(f.Get(k))
+		if raw == "" {
+			raw = "null"
+		}
+		if err := json.Unmarshal([]byte(raw), dst); err != nil {
+			return fmt.Errorf("invalid %s: %w", k, err)
+		}
+	}
+	return nil
+}
+
 func (wb *Workbench) handleDERUpsert(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "invalid form", http.StatusBadRequest)
@@ -880,43 +959,20 @@ func (wb *Workbench) handleDERUpsert(w http.ResponseWriter, r *http.Request) {
 
 	topoRel := r.FormValue("topology")
 	derID := r.FormValue("der_id")
-	kv, _ := strconv.ParseFloat(r.FormValue("kv"), 64)
-	phases, _ := strconv.Atoi(r.FormValue("phases"))
-	ratedKW, _ := strconv.ParseFloat(r.FormValue("rated_kw"), 64)
-	ratedKVar, _ := strconv.ParseFloat(r.FormValue("rated_kvar"), 64)
-	capKWh, _ := strconv.ParseFloat(r.FormValue("capacity_kwh"), 64)
-
-	spec := DERSpec{
-		Bus:           strings.TrimSpace(r.FormValue("bus")),
-		HouseID:       strings.TrimSpace(r.FormValue("house_id")),
-		KV:            kv,
-		Phases:        phases,
-		DERType:       strings.TrimSpace(r.FormValue("der_type")),
-		ApplianceRole: strings.TrimSpace(r.FormValue("appliance_role")),
-		RatedKW:       ratedKW,
-		RatedKVar:     ratedKVar,
-		CapacityKWh:   capKWh,
-		Cert:          strings.TrimSpace(r.FormValue("cert")),
-	}
-
-	if vvRaw := strings.TrimSpace(r.FormValue("volt_var_json")); vvRaw != "" {
-		var curve [][2]float64
-		if err := json.Unmarshal([]byte(vvRaw), &curve); err != nil {
-			redirectWithFlash(w, r, redir, "err", fmt.Sprintf("Invalid Volt-Var JSON: %v", err))
-			return
+	var savedRel string
+	var err error
+	switch r.PostForm.Get("operation") {
+	case "create":
+		var d DERSpec
+		if err = applyDERForm(r.PostForm, &d); err == nil {
+			savedRel, err = wb.Configs.CreateDER(topoRel, derID, d)
 		}
-		spec.VoltVarCurve = curve
+	case "update":
+		savedRel, err = wb.Configs.UpdateDER(topoRel, derID, func(d *DERSpec) error { return applyDERForm(r.PostForm, d) })
+	default:
+		http.Error(w, "expected create or update operation", 400)
+		return
 	}
-	if schedRaw := strings.TrimSpace(r.FormValue("schedule_json")); schedRaw != "" {
-		var sched []ScheduleWindowSpec
-		if err := json.Unmarshal([]byte(schedRaw), &sched); err != nil {
-			redirectWithFlash(w, r, redir, "err", fmt.Sprintf("Invalid schedule JSON: %v", err))
-			return
-		}
-		spec.Schedule = sched
-	}
-
-	savedRel, err := wb.Configs.UpsertDER(topoRel, derID, spec)
 	if err != nil {
 		redirectWithFlash(w, r, redir, "err", err.Error())
 		return
@@ -924,7 +980,7 @@ func (wb *Workbench) handleDERUpsert(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(redir, "/ui/ders") {
 		redir = "/ui/ders?topology=" + url.QueryEscape(savedRel)
 	}
-	redirectWithFlash(w, r, redir, "msg", fmt.Sprintf("Saved %s at bus %s in %s", derID, spec.Bus, savedRel))
+	redirectWithFlash(w, r, redir, "msg", fmt.Sprintf("Saved %s in %s", derID, savedRel))
 }
 
 func (wb *Workbench) handleDERDelete(w http.ResponseWriter, r *http.Request) {
@@ -966,7 +1022,11 @@ func (wb *Workbench) handleDERRegenCerts(w http.ResponseWriter, r *http.Request)
 		redirectWithFlash(w, r, "/ui/ders?topology="+url.QueryEscape(topoRel), "err", "Cannot regenerate certs while a run is active.")
 		return
 	}
-	count, _ := strconv.Atoi(r.FormValue("count"))
+	count, err := strconv.Atoi(r.FormValue("count"))
+	if err != nil || count <= 0 {
+		http.Error(w, "invalid certificate count", 400)
+		return
+	}
 	savedRel, err := wb.Configs.RegenerateCertsAndSync(r.Context(), topoRel, count)
 	if err != nil {
 		redirectWithFlash(w, r, "/ui/ders?topology="+url.QueryEscape(topoRel), "err", err.Error())
@@ -1015,9 +1075,7 @@ func parseHouseSpecFromForm(r *http.Request) HouseSpec {
 	if bus == "" {
 		bus = loadName
 	}
-	if loadName == "" {
-		loadName = bus
-	}
+
 	return HouseSpec{
 		Bus:        bus,
 		LoadName:   loadName,
@@ -1039,6 +1097,16 @@ func (wb *Workbench) handleHouseUpsert(w http.ResponseWriter, r *http.Request) {
 	}
 
 	spec := parseHouseSpecFromForm(r)
+	if spec.DHWProfile.Enabled {
+		g, err := wb.Configs.ExtractFeederGraph(r.Context(), r.FormValue("dss"), "")
+		if err == nil {
+			err = g.confirmLoad(spec.Bus, spec.LoadName)
+		}
+		if err != nil {
+			redirectWithFlash(w, r, redir, "err", err.Error())
+			return
+		}
+	}
 	savedRel, err := wb.Configs.UpsertHouse(topoRel, houseID, spec)
 	if err != nil {
 		redirectWithFlash(w, r, redir, "err", err.Error())
@@ -1129,9 +1197,7 @@ func (wb *Workbench) runHousePreviewFromRequest(r *http.Request) (*HouseProfileP
 			if sp.Bus == "" {
 				sp.Bus = houseID
 			}
-			if sp.LoadName == "" {
-				sp.LoadName = sp.Bus
-			}
+
 			override = &sp
 		}
 	}
@@ -1140,8 +1206,8 @@ func (wb *Workbench) runHousePreviewFromRequest(r *http.Request) (*HouseProfileP
 		if override == nil {
 			def := DefaultDHWProfileSpec()
 			override = &HouseSpec{
-				Bus:        houseID,
-				LoadName:   houseID,
+				Bus: houseID,
+
 				DHWProfile: &def,
 			}
 		} else if override.DHWProfile == nil {

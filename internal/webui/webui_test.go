@@ -784,7 +784,7 @@ func TestHouseAndDHWProfileRoundTripAndValidation(t *testing.T) {
 	}
 
 	// Link a clothes washer DER to house_sec_12 with appliance_role="cw".
-	_, err = cs.UpsertDER(savedRel, "der_cw_12", webui.DERSpec{
+	_, err = cs.CreateDER(savedRel, "der_cw_12", webui.DERSpec{
 		Bus:           "sec_12",
 		HouseID:       "house_sec_12",
 		KV:            0.24,
@@ -793,7 +793,7 @@ func TestHouseAndDHWProfileRoundTripAndValidation(t *testing.T) {
 		RatedKW:       0.8,
 	})
 	if err != nil {
-		t.Fatalf("UpsertDER with house_id + appliance_role failed: %v", err)
+		t.Fatalf("CreateDER with house_id + appliance_role failed: %v", err)
 	}
 
 	doc, _, err := cs.LoadTopology(savedRel)
@@ -847,7 +847,7 @@ func TestHouseAndDHWProfileRoundTripAndValidation(t *testing.T) {
 		t.Error("expected validation error when start_day + num_days - 1 > 365, got nil")
 	}
 
-	if _, err := cs.UpsertDER(savedRel, "der_bad_role", webui.DERSpec{
+	if _, err := cs.CreateDER(savedRel, "der_bad_role", webui.DERSpec{
 		Bus:           "sec_12",
 		ApplianceRole: "toaster",
 	}); err == nil {
@@ -1052,7 +1052,7 @@ func makeSyntheticSMARTDSGraph(numLaterals, homesPerLateral int) *webui.FeederGr
 			hx := lx + 40.0 + float64(h%10)*12.0
 			hy := ly + float64(h/10)*12.0
 			buses = append(buses, webui.FeederBus{
-				ID: secBus, X: &hx, Y: &hy, HasCoord: true, KVBase: 0.24, IsSecondary: true,
+				Services: []webui.FeederService{{LoadName: "load_" + secBus, KV: 0.24, Conn: "delta", Phases: 1, Conductors: []int{1, 2}}}, ID: secBus, X: &hx, Y: &hy, HasCoord: true, KVBase: 0.24, IsSecondary: true,
 			})
 			branches = append(branches, webui.FeederBranch{
 				Name: txName, From: latBus, To: secBus, Kind: "transformer",
@@ -1086,7 +1086,7 @@ func lateralPVVariance(doc *webui.TopologyDoc, graph *webui.FeederGraph) float64
 	}
 	for _, sp := range doc.DERs {
 		if sp.DERType == "pv" {
-			lat := busLat[strings.ToLower(sp.Bus)]
+			lat := busLat[strings.Split(strings.ToLower(sp.Bus), ".")[0]]
 			latPV[lat]++
 		}
 	}
@@ -1192,7 +1192,7 @@ func TestFleetDistributorEndpoint_ReproducibilityDHWPairingAndClustering(t *test
 	}
 
 	// 1. Deterministic reproducibility for the same seed.
-	clusteredPayload := `{"preset":"mid_2030","feeder_dss":"feeders/synthetic/Master.dss","spatial_mode":"clustered","peer_alpha":0.70,"pair_bess_with_pv":true,"mtls_mode":"hems_per_home","seed":20305}`
+	clusteredPayload := `{"preset":"mid_2030","feeder_dss":"feeders/synthetic/Master.dss","spatial_mode":"clustered","peer_alpha":0.70,"pair_bess_with_pv":true,"mtls_mode":"per_der","seed":20305}`
 	docA, sumA := postDistribute(clusteredPayload)
 	docB, sumB := postDistribute(clusteredPayload)
 
@@ -1229,9 +1229,9 @@ func TestFleetDistributorEndpoint_ReproducibilityDHWPairingAndClustering(t *test
 		t.Errorf("expected BESS-with-PV pairing rate >= 0.95 (when BESS 10%% <= PV 20%%), got %.3f (%d/%d)", pairingRate, sumA.BESSPairedPV, sumA.BESSCount)
 	}
 
-	// 5. HEMS-per-home mTLS granularity uses fewer clients than total DERs.
-	if sumA.MTLSMode != webui.MTLSModeHEMSPerHome || sumA.MTLSClients >= sumA.DistributedDERs || sumA.MTLSClients == 0 {
-		t.Errorf("expected hems_per_home mTLS clients < DERs, got clients=%d ders=%d mode=%s", sumA.MTLSClients, sumA.DistributedDERs, sumA.MTLSMode)
+	// 5. Every physical DER requires its own client.
+	if sumA.MTLSMode != webui.MTLSModePerDER || sumA.MTLSClients != sumA.DistributedDERs || sumA.MTLSClients == 0 {
+		t.Errorf("expected per_der mTLS clients == DERs, got clients=%d ders=%d mode=%s", sumA.MTLSClients, sumA.DistributedDERs, sumA.MTLSMode)
 	}
 
 	// 6. Clustered peer-effect mode produces higher inter-lateral variance than Uniform mode at the same fleet adoption %.
@@ -1302,7 +1302,7 @@ func TestFleetDistributorPerformance_2000Homes(t *testing.T) {
 	cfg.SpatialMode = webui.SpatialModeClustered
 	cfg.PeerAlpha = 0.70
 	cfg.PairBESSWithPV = true
-	cfg.MTLSMode = webui.MTLSModeHEMSPerHome
+	cfg.MTLSMode = webui.MTLSModePerDER
 	cfg.Seed = 424242
 
 	start := time.Now()
@@ -1541,5 +1541,271 @@ func TestExplorerPageAndConfigAPIs(t *testing.T) {
 		if !strings.Contains(joinedArgs, wantArg) {
 			t.Errorf("expected runner args %q to contain %q", joinedArgs, wantArg)
 		}
+	}
+}
+
+func testProvisioner(t *testing.T) (string, *webui.ConfigStore) {
+	t.Helper()
+	root := t.TempDir()
+	ssl := filepath.Join(root, "ssl")
+	if err := os.Mkdir(ssl, 0700); err != nil {
+		t.Fatal(err)
+	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "temporary WebUI CA"}, NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}
+	raw, err := x509.CreateCertificate(rand.Reader, ca, ca, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	priv, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, b := range map[string]*pem.Block{"ca.crt": {Type: "CERTIFICATE", Bytes: raw}, "ca.key": {Type: "EC PRIVATE KEY", Bytes: priv}} {
+		if err := os.WriteFile(filepath.Join(ssl, name), pem.EncodeToMemory(b), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg := registry.New(":memory:")
+	if err := reg.Load(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reg.Close() })
+	return root, webui.NewConfigStore(root, ssl, reg)
+}
+
+func TestWorkbenchIdentityParity10k(t *testing.T) {
+	_, cs := testProvisioner(t)
+	const n = 10000
+	doc := &webui.TopologyDoc{DERs: make(map[string]webui.DERSpec, n)}
+	for i := range n {
+		doc.DERs[fmt.Sprintf("d%04d", i)] = webui.DERSpec{Bus: "671", HouseID: "shared", Phases: 1}
+	}
+	path, err := cs.SaveTopology("", doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.RegenerateCertsAndSync(t.Context(), path, n); err != nil {
+		t.Fatal(err)
+	}
+	if done, total := cs.CertificateProgress(); done != n || total != n {
+		t.Fatalf("progress %d/%d", done, total)
+	}
+	doc, _, err = cs.LoadTopology(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cs.ValidateManifest(doc); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, d := range doc.DERs {
+		for _, v := range []string{d.Cert, d.Key, d.LFDI, d.SFDI} {
+			if v == "" || seen[v] {
+				t.Fatalf("invalid or duplicate identity %q", v)
+			}
+			seen[v] = true
+		}
+	}
+	if len(seen) != 4*n || webui.ComputeFleetSummary(doc).MTLSClients != n {
+		t.Fatal("identity count")
+	}
+	if _, err := cs.DeleteDER(path, "d0002"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.CreateDER(path, "replacement", webui.DERSpec{Bus: "671"}); err != nil {
+		t.Fatal(err)
+	}
+	changed, _, err := cs.LoadTopology(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := changed.DERs["replacement"]; seen[d.Cert] || seen[d.Key] {
+		t.Fatal("reused certificate slot")
+	}
+	if err := cs.ValidateManifest(changed); err == nil {
+		t.Fatal("accepted missing client")
+	}
+	doc.DERs["d0001"] = doc.DERs["d0000"]
+	if err := cs.ValidateManifest(doc); err == nil {
+		t.Fatal("accepted shared client")
+	}
+}
+
+// G1 exercises the same partial POST and snapshot path used by the canvas.
+func TestCanvasOverrideAndSnapshot(t *testing.T) {
+	root, cs := testProvisioner(t)
+	const original = `{"timezone":"America/Denver","future":{"serial":9007199254740993},"ders":{"battery":{"bus":"671.1.2.3.0","phases":3,"conn":"wye","der_type":"battery","appliance_role":"battery","rated_kw":5,"capacity_kwh":16.34,"volt_var_curve":[[0.95,0.4],[1.05,-0.4]],"schedule":[{"start_step":0,"end_step":6,"kw":-2}],"model_params":{"v2g_enabled":false,"custom":[null,12]}}}}`
+	var doc webui.TopologyDoc
+	if err := json.Unmarshal([]byte(original), &doc); err != nil {
+		t.Fatal(err)
+	}
+	path, err := cs.SaveTopology("", &doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wb, err := webui.New(webui.Options{RepoRoot: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(operation, id string) string {
+		values := url.Values{"operation": {operation}, "der_id": {id}, "rated_kw": {"0"}, "topology": {path}}
+		r := httptest.NewRequest("POST", "/ui/api/ders/upsert", strings.NewReader(values.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rec := httptest.NewRecorder()
+		wb.Handler().ServeHTTP(rec, r)
+		if rec.Code != 303 {
+			t.Fatalf("post: %d %s", rec.Code, rec.Body.String())
+		}
+		u, err := url.Parse(rec.Header().Get("Location"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u.Query().Get("err")
+	}
+	if post("create", "battery") == "" || post("update", "missing") == "" {
+		t.Fatal("missing create/update guard")
+	}
+	if err := post("update", "battery"); err != "" {
+		t.Fatal(err)
+	}
+	verify := func(data []byte) {
+		t.Helper()
+		var d webui.TopologyDoc
+		if err := json.Unmarshal(data, &d); err != nil {
+			t.Fatal(err)
+		}
+		sp := d.DERs["battery"]
+		if sp.RatedKW != 0 || sp.CapacityKWh != 16.34 || sp.Phases != 3 || sp.ApplianceRole != "battery" || sp.Conn != "wye" ||
+			len(sp.VoltVarCurve) != 2 || sp.VoltVarCurve[1][1] != -0.4 || len(sp.Schedule) != 1 || sp.Schedule[0].KW == nil || *sp.Schedule[0].KW != -2 ||
+			string(d.Extra["timezone"]) != `"America/Denver"` || !bytes.Contains(d.Extra["future"], []byte("9007199254740993")) ||
+			!bytes.Contains(sp.Extra["model_params"], []byte("false")) || !bytes.Contains(data, []byte(`"rated_kw": 0`)) {
+			t.Fatalf("lost fields: %s", data)
+		}
+	}
+	verifyFile := func(path string) {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		verify(b)
+	}
+	verifyFile(filepath.Join(root, path))
+	copyFileForTest(t, filepath.Join(repoRootDir(t), "model", "IEEE13Nodeckt.dss"), filepath.Join(root, "model", "IEEE13Nodeckt.dss"))
+	req := webui.RunRequest{TopologyPath: path, FeederDSS: "model/IEEE13Nodeckt.dss", Scenario: "baseline"}
+	t.Setenv("EGOT_UV_BIN", "/bin/true") // only the snapshot is under test
+	if _, err := wb.Runs.StartRun(req); err == nil || !strings.Contains(err.Error(), "identity") {
+		t.Fatalf("missing identity accepted: %v", err)
+	}
+	if _, err := cs.RegenerateCertsAndSync(t.Context(), path, 1); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := wb.Runs.StartRun(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wb.Runs.StopRun()
+	verifyFile(filepath.Join(root, "data", "runs", meta.RunID, meta.TopologySnapshot))
+	if _, err := cs.UpdateDER(path, "battery", func(d *webui.DERSpec) error { d.Schedule = nil; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	cleared, _, err := cs.LoadTopology(path)
+	if err != nil || len(cleared.DERs["battery"].Schedule) > 0 {
+		t.Fatal("cleared schedule restored")
+	}
+}
+
+func TestTopologyErrorDisablesEditors(t *testing.T) {
+	root := t.TempDir()
+	wb, err := webui.New(webui.Options{RepoRoot: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "data", "topologies")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "invalid.json"), []byte(`{"ders":{},"distribution":{"peer_alpha":9}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, page := range []string{"ders", "feeders"} {
+		for _, file := range []string{"invalid", "missing"} {
+			rr := httptest.NewRecorder()
+			wb.Handler().ServeHTTP(rr, httptest.NewRequest("GET", "/ui/"+page+"?topology=data/topologies/"+file+".json", nil))
+			body := rr.Body.String()
+			if !strings.Contains(body, "Editing is disabled") || strings.Contains(body, "/ui/api/ders/upsert") || strings.Contains(body, "/ui/api/ders/distribute") {
+				t.Fatalf("%s %s editor enabled", page, file)
+			}
+		}
+	}
+}
+
+func TestIEEE13GraphService(t *testing.T) {
+	cs := webui.NewConfigStore(repoRootDir(t), t.TempDir(), nil)
+	graph, err := cs.ExtractFeederGraph(t.Context(), "model/IEEE13Nodeckt.dss", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bus := range graph.Buses {
+		if bus.ID != "671" {
+			continue
+		}
+		for _, s := range bus.Services {
+			if strings.EqualFold(s.LoadName, "L1") && s.Conn == "wye" && s.Phases == 3 && math.Abs(s.KV-4.16) < 1e-6 && fmt.Sprint(s.Conductors) == "[1 2 3 0]" {
+				return
+			}
+		}
+	}
+	t.Fatalf("%s did not expose the Load.L1 terminal on bus 671", graph.Source)
+}
+
+func TestStudioInspectorAndHouseValidation(t *testing.T) {
+	wb, err := webui.New(webui.Options{RepoRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	graph := makeSyntheticSMARTDSGraph(1, 3)
+	wb.Configs.SetGraphExtractor(func(context.Context, string, string) (*webui.FeederGraph, error) { return graph, nil })
+	post := func(route string, values url.Values) string {
+		t.Helper()
+		req := httptest.NewRequest("POST", route, strings.NewReader(values.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		rr := httptest.NewRecorder()
+		wb.Handler().ServeHTTP(rr, req)
+		if rr.Code != 303 {
+			t.Fatalf("%d: %s", rr.Code, rr.Body.String())
+		}
+		u, err := url.Parse(rr.Header().Get("Location"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return u.Query().Get("err")
+	}
+	cfg := webui.DefaultFleetDistributionConfig()
+	cfg.Seed = 0
+	cfg.EnforceAllDHW = false
+	cfg.FeederDSS = "model/test.dss"
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const distribute = "/ui/api/ders/distribute"
+	if msg := post(distribute, url.Values{"distribution_json": {string(raw)}, "seed": {"0"}}); msg != "" {
+		t.Fatal(msg)
+	}
+	doc, _, err := wb.Configs.LoadTopology("")
+	if err != nil || doc.Distribution.Seed != 0 || doc.Distribution.EnforceAllDHW {
+		t.Fatalf("zero seed or DHW flag lost: %v", err)
+	}
+	for _, bad := range []string{strings.Replace(string(raw), `"mean_kw":5`, `"mean_kw":null`, 1), strings.Replace(string(raw), `"penetration_pct":10`, `"penetration_pct":null`, 1)} {
+		if msg := post(distribute, url.Values{"distribution_json": {bad}}); msg == "" {
+			t.Fatal("cleared inspector field accepted")
+		}
+	}
+	if msg := post("/ui/api/ders/houses/upsert", url.Values{"house_id": {"home"}, "bus": {"671"}, "load_name": {"missing"}, "dhw_enabled": {"on"}}); msg == "" {
+		t.Fatal("enabled Option B for unmatched load")
 	}
 }

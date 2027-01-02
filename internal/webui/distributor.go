@@ -23,8 +23,7 @@ const (
 	RatingModeAverage      = "average"
 	RatingModeDistribution = "distribution"
 
-	MTLSModeHEMSPerHome = "hems_per_home"
-	MTLSModePerDER      = "per_der"
+	MTLSModePerDER = "per_der"
 
 	PresetRECSBaseline = "recs_baseline"
 	PresetMid2030      = "mid_2030"
@@ -54,11 +53,11 @@ type DeviceDistributionSpec struct {
 type FleetDistributionConfig struct {
 	Preset          string                            `json:"preset"`
 	FeederDSS       string                            `json:"feeder_dss,omitempty"`
-	SpatialMode     string                            `json:"spatial_mode"`               // "uniform" | "clustered"
-	PeerAlpha       float64                           `json:"peer_alpha"`                 // 0.0..1.0
-	PairBESSWithPV  bool                              `json:"pair_bess_with_pv"`          // default true
-	EnforceAllDHW   bool                              `json:"enforce_all_dhw"`            // always true (100% Option B dhw-event-gen)
-	MTLSMode        string                            `json:"mtls_mode"`                  // "hems_per_home" | "per_der"
+	SpatialMode     string                            `json:"spatial_mode"`      // "uniform" | "clustered"
+	PeerAlpha       float64                           `json:"peer_alpha"`        // 0.0..1.0
+	PairBESSWithPV  bool                              `json:"pair_bess_with_pv"` // default true
+	EnforceAllDHW   bool                              `json:"enforce_all_dhw"`
+	MTLSMode        string                            `json:"mtls_mode"`
 	Seed            int64                             `json:"seed"`                       // reproducible RNG seed
 	ClimateLocation string                            `json:"climate_location,omitempty"` // default "Denver Intl AP, CO"
 	StartDay        int                               `json:"start_day,omitempty"`        // default 180
@@ -174,7 +173,7 @@ func FleetPresetConfig(preset string) FleetDistributionConfig {
 		PeerAlpha:       0.70,
 		PairBESSWithPV:  true,
 		EnforceAllDHW:   true,
-		MTLSMode:        MTLSModeHEMSPerHome,
+		MTLSMode:        MTLSModePerDER,
 		Seed:            20305,
 		ClimateLocation: "Denver Intl AP, CO",
 		StartDay:        180,
@@ -210,14 +209,11 @@ func NormalizeAndValidateFleetDistributionConfig(cfg *FleetDistributionConfig) e
 	}
 	cfg.MTLSMode = strings.ToLower(strings.TrimSpace(cfg.MTLSMode))
 	if cfg.MTLSMode == "" {
-		cfg.MTLSMode = MTLSModeHEMSPerHome
+		cfg.MTLSMode = MTLSModePerDER
 	}
-	if cfg.MTLSMode != MTLSModeHEMSPerHome && cfg.MTLSMode != MTLSModePerDER {
-		return fmt.Errorf("invalid mtls_mode %q (allowed: hems_per_home, per_der)", cfg.MTLSMode)
+	if cfg.MTLSMode != MTLSModePerDER {
+		return fmt.Errorf("invalid mtls_mode %q (expected per_der)", cfg.MTLSMode)
 	}
-	// Always enforce 100% dhw-event-gen Option B disaggregated base load across residential homes.
-	cfg.EnforceAllDHW = true
-
 	cfg.ClimateLocation = strings.TrimSpace(cfg.ClimateLocation)
 	if cfg.ClimateLocation == "" {
 		cfg.ClimateLocation = def.ClimateLocation
@@ -228,8 +224,10 @@ func NormalizeAndValidateFleetDistributionConfig(cfg *FleetDistributionConfig) e
 	if cfg.StartDay < 1 || cfg.StartDay > 365 {
 		return fmt.Errorf("start_day must be between 1 and 365, got %d", cfg.StartDay)
 	}
-	if cfg.Seed == 0 {
-		cfg.Seed = def.Seed
+	for key := range cfg.Devices {
+		if _, ok := def.Devices[key]; !ok {
+			return fmt.Errorf("unknown device category %q", key)
+		}
 	}
 
 	if cfg.Devices == nil {
@@ -252,78 +250,25 @@ func NormalizeAndValidateFleetDistributionConfig(cfg *FleetDistributionConfig) e
 		if spec.RatingMode != RatingModeAverage && spec.RatingMode != RatingModeDistribution {
 			return fmt.Errorf("device %q invalid rating_mode %q (allowed: average, distribution)", key, spec.RatingMode)
 		}
-		if spec.MeanKW <= 0 {
-			spec.MeanKW = dDef.MeanKW
+		if !validRating(spec.MeanKW, spec.MinKW, spec.MaxKW) {
+			return fmt.Errorf("%s: require finite 0 < min ≤ mean ≤ max kW", key)
 		}
-		if spec.MinKW <= 0 {
-			spec.MinKW = dDef.MinKW
-		}
-		if spec.MaxKW <= 0 {
-			spec.MaxKW = dDef.MaxKW
-		}
-		if spec.MinKW > spec.MaxKW {
-			spec.MinKW, spec.MaxKW = spec.MaxKW, spec.MinKW
-		}
-		if spec.MeanKW < spec.MinKW {
-			spec.MeanKW = spec.MinKW
-		}
-		if spec.MeanKW > spec.MaxKW {
-			spec.MeanKW = spec.MaxKW
-		}
-		if key == "bess" {
-			if spec.MeanKWh <= 0 {
-				spec.MeanKWh = dDef.MeanKWh
-			}
-			if spec.MinKWh <= 0 {
-				spec.MinKWh = dDef.MinKWh
-			}
-			if spec.MaxKWh <= 0 {
-				spec.MaxKWh = dDef.MaxKWh
-			}
-			if spec.MinKWh > spec.MaxKWh {
-				spec.MinKWh, spec.MaxKWh = spec.MaxKWh, spec.MinKWh
-			}
-			if spec.MeanKWh < spec.MinKWh {
-				spec.MeanKWh = spec.MinKWh
-			}
-			if spec.MeanKWh > spec.MaxKWh {
-				spec.MeanKWh = spec.MaxKWh
-			}
+		if key == "bess" && !validRating(spec.MeanKWh, spec.MinKWh, spec.MaxKWh) {
+			return errors.New("bess: require finite 0 < min ≤ mean ≤ max kWh")
 		}
 		cfg.Devices[key] = spec
 	}
 	return nil
 }
 
-func effectiveMTLSMode(doc *TopologyDoc) string {
-	if doc != nil {
-		if m := strings.ToLower(strings.TrimSpace(doc.MTLSMode)); m == MTLSModeHEMSPerHome || m == MTLSModePerDER {
-			return m
-		}
-		if doc.Distribution != nil {
-			if m := strings.ToLower(strings.TrimSpace(doc.Distribution.MTLSMode)); m == MTLSModeHEMSPerHome || m == MTLSModePerDER {
-				return m
-			}
-		}
-	}
-	return MTLSModePerDER
+func validRating(mean, lo, hi float64) bool {
+	return lo > 0 && lo <= mean && mean <= hi && !math.IsInf(hi, 0)
 }
 
-// CountMTLSClients returns the unique IEEE 2030.5 mTLS client count for doc,
-// reflecting hems_per_home (1 gateway per active house) vs. per_der (1 client per DER).
+// CountMTLSClients counts required clients. ValidateManifest checks provisioning.
 func CountMTLSClients(doc *TopologyDoc) int {
-	if doc == nil || len(doc.DERs) == 0 {
+	if doc == nil {
 		return 0
-	}
-	if effectiveMTLSMode(doc) == MTLSModeHEMSPerHome {
-		homes := make(map[string]struct{}, len(doc.Houses))
-		for _, sp := range doc.DERs {
-			hid := EffectiveDERHouseID(sp)
-			if hid != "" {
-				homes[hid] = struct{}{}
-			}
-		}
-		return len(homes)
 	}
 	return len(doc.DERs)
 }
@@ -332,7 +277,7 @@ func CountMTLSClients(doc *TopologyDoc) int {
 // mTLS clients, and nameplate capacity for /ui/ders KPIs.
 func ComputeFleetSummary(doc *TopologyDoc) DistributionSummary {
 	s := DistributionSummary{
-		MTLSMode:     effectiveMTLSMode(doc),
+		MTLSMode:     MTLSModePerDER,
 		SpatialMode:  SpatialModeClustered,
 		PeerAlpha:    0.70,
 		DeviceCounts: map[string]int{"pv": 0, "bess": 0, "hvac": 0, "ev": 0, "wh": 0, "appliances": 0},
@@ -872,6 +817,47 @@ func buildClusteredWeights(
 	return weights
 }
 
+func (svc FeederService) terminal(bus string) (string, error) {
+	expected := svc.Phases + 1
+	if svc.Conn == "delta" {
+		expected = min(3, expected)
+	}
+	if svc.LoadName == "" || svc.Phases < 1 || svc.Phases > 3 || (svc.Conn != "wye" && svc.Conn != "delta") ||
+		!(svc.KV > 0) || math.IsInf(svc.KV, 0) || len(svc.Conductors) != expected {
+		return "", fmt.Errorf("invalid service metadata for Load.%s at %s", svc.LoadName, bus)
+	}
+	seen := map[int]bool{}
+	for i, node := range svc.Conductors {
+		if seen[node] || node < 0 || node == 0 && (svc.Conn == "delta" || i < svc.Phases) {
+			return "", fmt.Errorf("invalid conductors for Load.%s", svc.LoadName)
+		}
+		seen[node] = true
+		bus += fmt.Sprintf(".%d", node)
+	}
+	return bus, nil
+}
+
+func (g *FeederGraph) confirmLoad(bus, load string) error {
+	base, _, qualified := strings.Cut(bus, ".")
+	for _, b := range g.Buses {
+		if !strings.EqualFold(b.ID, base) {
+			continue
+		}
+		for _, svc := range b.Services {
+			if strings.EqualFold(svc.LoadName, strings.TrimPrefix(load, "Load.")) {
+				terminal, err := svc.terminal(b.ID)
+				if err != nil {
+					return err
+				}
+				if !qualified || strings.EqualFold(bus, terminal) || strings.EqualFold(bus, strings.TrimSuffix(terminal, ".0")) {
+					return nil
+				}
+			}
+		}
+	}
+	return fmt.Errorf("Option B requires a confirmed load at %s, could not match %q", bus, load)
+}
+
 // DistributeFleetOnGraph deterministically populates a TopologyDoc across all residential buses
 // of graph according to cfg, using existingCerts (map["ssl/client-NNNN.crt"] -> [2]{lfdi, sfdi})
 // when certificates are already minted on disk.
@@ -889,7 +875,19 @@ func DistributeFleetOnGraph(
 	}
 
 	rng := rand.New(rand.NewSource(cfg.Seed))
-	nHomes := len(resBuses)
+	// Each load is a separate dwelling, including services sharing a bus.
+	var homes []FeederBus
+	var services []FeederService
+	for _, b := range resBuses {
+		for _, svc := range b.Services {
+			homes = append(homes, b)
+			services = append(services, svc)
+		}
+	}
+	nHomes := len(homes)
+	if nHomes == 0 {
+		return nil, DistributionSummary{}, errors.New("no confirmed OpenDSS load services on residential buses")
+	}
 
 	busLateral, lateralOrder, distMat := AssignBusLaterals(graph, resBuses)
 	homeIDs := make([]string, nHomes)
@@ -901,27 +899,34 @@ func DistributeFleetOnGraph(
 	if baseSeed < 0 {
 		baseSeed = -baseSeed
 	}
-	if baseSeed == 0 {
-		baseSeed = 42
-	}
-
-	// Every residential home gets an explicit HouseSpec with 100% dhw-event-gen enabled (Option B).
-	for i, b := range resBuses {
-		safeBus := sanitizeBusIDForIdentifier(b.ID)
-		hid := "house_" + safeBus
+	terminals := make([]string, nHomes)
+	for i, b := range homes {
+		svc := services[i]
+		terminal, err := svc.terminal(b.ID)
+		if err != nil {
+			return nil, DistributionSummary{}, err
+		}
+		terminals[i] = terminal
+		hid := "house_" + sanitizeBusIDForIdentifier(b.ID)
+		if len(b.Services) > 1 {
+			hid += "_" + sanitizeBusIDForIdentifier(svc.LoadName)
+		}
+		if _, exists := houses[hid]; exists {
+			return nil, DistributionSummary{}, fmt.Errorf("duplicate house ID %s", hid)
+		}
 		homeIDs[i] = hid
 		homeLaterals[i] = busLateral[strings.ToLower(b.ID)]
 		// Sample residential bedroom count (2..4, centered at 3) deterministically per house.
 		bedrooms := 2 + rng.Intn(3)
 		dhw := DefaultDHWProfileSpec()
-		dhw.Enabled = true
+		dhw.Enabled = cfg.EnforceAllDHW
 		dhw.Bedrooms = bedrooms
 		dhw.ClimateLocation = cfg.ClimateLocation
 		dhw.StartDay = cfg.StartDay
 		dhw.Seed = baseSeed + i + 1
 		houses[hid] = HouseSpec{
 			Bus:        b.ID,
-			LoadName:   b.ID,
+			LoadName:   svc.LoadName,
 			DHWProfile: &dhw,
 		}
 		nodeCapacities[b.ID] = 50.0
@@ -1009,38 +1014,11 @@ func DistributeFleetOnGraph(
 	}
 
 	ders := make(map[string]DERSpec)
-	homeCertIdx := make(map[string]int, nHomes)
 	nextCertIdx := 1
-
-	assignCert := func(hid string) (string, string, string, string) {
-		var idx int
-		if cfg.MTLSMode == MTLSModeHEMSPerHome {
-			var ok bool
-			idx, ok = homeCertIdx[hid]
-			if !ok {
-				idx = nextCertIdx
-				homeCertIdx[hid] = idx
-				nextCertIdx++
-			}
-		} else {
-			idx = nextCertIdx
-			nextCertIdx++
-		}
-		certRel := fmt.Sprintf("ssl/client-%04d.crt", idx)
-		keyRel := fmt.Sprintf("ssl/client-%04d.key", idx)
-		var lfdi, sfdi string
-		if existingCerts != nil {
-			if pair, ok := existingCerts[certRel]; ok {
-				lfdi, sfdi = pair[0], pair[1]
-			}
-		}
-		return certRel, keyRel, lfdi, sfdi
-	}
-
-	for i, b := range resBuses {
+	used := make(map[string]bool)
+	for i := range homes {
 		hid := homeIDs[i]
-		safeBus := sanitizeBusIDForIdentifier(b.ID)
-
+		safeBus := strings.TrimPrefix(hid, "house_")
 		for _, key := range OrderedDistributorDeviceKeys {
 			if !adoptedByCat[key][i] {
 				continue
@@ -1080,13 +1058,24 @@ func DistributeFleetOnGraph(
 				suffix = "app"
 			}
 
-			certRel, keyRel, lfdi, sfdi := assignCert(hid)
+			certRel := fmt.Sprintf("ssl/client-%04d.crt", nextCertIdx)
+			keyRel := fmt.Sprintf("ssl/client-%04d.key", nextCertIdx)
+			nextCertIdx++
+			pair := existingCerts[certRel]
+			lfdi, sfdi := strings.ToUpper(pair[0]), pair[1]
+			if lfdi != "" || sfdi != "" {
+				if lfdi == "" || sfdi == "" || used[lfdi] || used[sfdi] {
+					return nil, DistributionSummary{}, fmt.Errorf("invalid or duplicate client identity at %s", certRel)
+				}
+				used[lfdi], used[sfdi] = true, true
+			}
 			derID := fmt.Sprintf("der_%s_%s", safeBus, suffix)
 			ders[derID] = DERSpec{
-				Bus:           b.ID,
+				Bus:           terminals[i],
 				HouseID:       hid,
-				KV:            0.24,
-				Phases:        1,
+				KV:            services[i].KV,
+				Conn:          services[i].Conn,
+				Phases:        services[i].Phases,
 				DERType:       derType,
 				ApplianceRole: role,
 				RatedKW:       kw,
@@ -1106,13 +1095,13 @@ func DistributeFleetOnGraph(
 		feederName = "unknown-feeder"
 	}
 	doc := &TopologyDoc{
-		Feeder:         feederName,
-		DefaultKV:      0.24,
-		MTLSMode:       cfg.MTLSMode,
-		Distribution:   &cfgCopy,
-		NodeCapacities: nodeCapacities,
-		Houses:         houses,
-		DERs:           ders,
+		Feeder:          feederName,
+		LastClientIndex: nextCertIdx - 1,
+		MTLSMode:        cfg.MTLSMode,
+		Distribution:    &cfgCopy,
+		NodeCapacities:  nodeCapacities,
+		Houses:          houses,
+		DERs:            ders,
 	}
 	summary := ComputeFleetSummary(doc)
 	summary.LateralCount = len(lateralOrder)
@@ -1227,12 +1216,41 @@ func (cs *ConfigStore) DistributeFleet(
 	if err != nil {
 		return "", nil, DistributionSummary{}, fmt.Errorf("extract feeder graph %s: %w", dssPath, err)
 	}
-	certIDs := cs.scanClientCertIDs()
-	doc, summary, err := DistributeFleetOnGraph(graph, cfg, certIDs)
+	cs.edits.Lock()
+	defer cs.edits.Unlock()
+	previous, resolved, err := cs.LoadTopology(relPath)
 	if err != nil {
 		return "", nil, DistributionSummary{}, err
 	}
-	savedRel, err := cs.SaveTopology(relPath, doc)
+	doc, summary, err := DistributeFleetOnGraph(graph, cfg, nil)
+	if err != nil {
+		return "", nil, DistributionSummary{}, err
+	}
+	// Distribution replaces the placement. Keep stable asset identities and
+	// reserve monotonically increasing slots for new assets, even after deletes.
+	doc.Extra, doc.Notes = previous.Extra, previous.Notes
+	next, err := cs.nextClientIndex(previous)
+	if err != nil {
+		return "", nil, DistributionSummary{}, err
+	}
+	ids := make([]string, 0, len(doc.DERs))
+	for id := range doc.DERs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		d := doc.DERs[id]
+		if old, ok := previous.DERs[id]; ok && previous.Feeder == doc.Feeder && old.Cert != "" {
+			d.Cert, d.Key, d.LFDI, d.SFDI = old.Cert, old.Key, old.LFDI, old.SFDI
+			d.Extra = old.Extra
+		} else {
+			d.Cert, d.Key = cs.clientPaths(next)
+			next++
+		}
+		doc.DERs[id] = d
+	}
+	doc.LastClientIndex = next - 1
+	savedRel, err := cs.SaveTopology(resolved, doc)
 	if err != nil {
 		return "", nil, DistributionSummary{}, err
 	}
