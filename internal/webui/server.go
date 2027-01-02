@@ -127,6 +127,7 @@ func (wb *Workbench) NewHTTPServer() *http.Server {
 		IdleTimeout:       120 * time.Second,
 	}
 	srv.RegisterOnShutdown(cancel)
+	srv.RegisterOnShutdown(wb.SmartDS.Close)
 	return srv
 }
 
@@ -236,12 +237,12 @@ func (wb *Workbench) topologyEdit(next http.HandlerFunc) http.HandlerFunc {
 		cs.operations.Lock()
 		defer cs.operations.Unlock()
 		if cs.runReserved() {
-			http.Error(w, ErrRunAlreadyActive.Error(), http.StatusConflict)
+			requestError(w, r, ErrRunAlreadyActive.Error(), http.StatusConflict)
 			return
 		}
 		if !strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
 			if err := r.ParseForm(); err != nil {
-				http.Error(w, "invalid form", 400)
+				requestError(w, r, "invalid form", 400)
 				return
 			}
 			if !wb.checkRevision(w, r, r.FormValue("topology"), r.PostForm.Get("topology_revision")) {
@@ -261,7 +262,7 @@ func (wb *Workbench) checkRevision(w http.ResponseWriter, r *http.Request, path,
 	}
 	doc, _, err := wb.Configs.LoadTopology(path)
 	if err != nil || doc.revision != revision {
-		http.Error(w, "Topology changed since this editor was opened. Reload the editor and reapply your changes.", http.StatusConflict)
+		requestError(w, r, "Topology changed since this editor was opened. Reload the editor and reapply your changes.", http.StatusConflict)
 		return false
 	}
 	return true
@@ -415,7 +416,23 @@ func (wb *Workbench) renderPartial(w http.ResponseWriter, name string, data any)
 	_, _ = w.Write(buf.Bytes())
 }
 
+// Only fragment requests receive HTML. Escape messages from upstream
+// services and subprocesses before putting them in the DOM.
+func requestError(w http.ResponseWriter, r *http.Request, message string, status int) {
+	if r.Header.Get("HX-Request") != "true" && !strings.HasPrefix(r.URL.Path, "/ui/partials/") && r.URL.Query().Get("format") != "html" {
+		http.Error(w, message, status)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	fmt.Fprintf(w, `<div class="notice notice-warn request-error" role="alert">%s</div>`, template.HTMLEscapeString(message))
+}
+
 func redirectWithFlash(w http.ResponseWriter, r *http.Request, target, key, message string) {
+	if key == "err" && r.Header.Get("HX-Request") == "true" {
+		requestError(w, r, message, 400)
+		return
+	}
 	u, err := url.Parse(target)
 	if err != nil || u.Path == "" {
 		u = &url.URL{Path: "/ui/feeders"}
@@ -565,7 +582,7 @@ func (wb *Workbench) handleSmartDSBrowsePartial(w http.ResponseWriter, r *http.R
 	prefix := r.URL.Query().Get("prefix")
 	res, err := wb.SmartDS.ListPrefix(r.Context(), prefix)
 	if err != nil {
-		wb.renderPartial(w, "partial_smartds_browse", smartdsBrowsePartialData{Error: err.Error()})
+		requestError(w, r, err.Error(), http.StatusBadGateway)
 		return
 	}
 	wb.renderPartial(w, "partial_smartds_browse", smartdsBrowsePartialData{Result: res})
@@ -583,7 +600,7 @@ type smartdsGuidePartialData struct {
 func (wb *Workbench) handleSmartDSGuidePartial(w http.ResponseWriter, r *http.Request) {
 	guide, err := wb.SmartDS.FetchUserGuide(r.Context())
 	if err != nil {
-		wb.renderPartial(w, "partial_smartds_guide", smartdsGuidePartialData{Error: err.Error()})
+		requestError(w, r, err.Error(), http.StatusBadGateway)
 		return
 	}
 	wb.renderPartial(w, "partial_smartds_guide", smartdsGuidePartialData{Content: guide})
@@ -591,12 +608,19 @@ func (wb *Workbench) handleSmartDSGuidePartial(w http.ResponseWriter, r *http.Re
 
 func (wb *Workbench) handleSmartDSDownload(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form", http.StatusBadRequest)
+		requestError(w, r, "invalid form", http.StatusBadRequest)
 		return
 	}
 	prefix := r.FormValue("prefix")
 	if _, err := wb.SmartDS.StartDownload(prefix); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		code := http.StatusBadRequest
+		if errors.Is(err, ErrDuplicateDownload) {
+			code = http.StatusConflict
+		}
+		if errors.Is(err, ErrDownloadBusy) {
+			code = http.StatusTooManyRequests
+		}
+		requestError(w, r, err.Error(), code)
 		return
 	}
 	wb.renderPartial(w, "partial_smartds_jobs", wb.buildJobsPartialData())
@@ -787,7 +811,7 @@ func (wb *Workbench) handleDERDistribute(w http.ResponseWriter, r *http.Request)
 	if strings.Contains(ct, "application/json") {
 		var payload distributeRequestPayload
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-			http.Error(w, fmt.Sprintf("invalid JSON body: %v", err), http.StatusBadRequest)
+			requestError(w, r, fmt.Sprintf("invalid JSON body: %v", err), http.StatusBadRequest)
 			return
 		}
 		topoRel = payload.Topology
@@ -831,7 +855,7 @@ func (wb *Workbench) handleDERDistribute(w http.ResponseWriter, r *http.Request)
 		}
 	} else {
 		if err := r.ParseForm(); err != nil {
-			http.Error(w, "invalid form", http.StatusBadRequest)
+			requestError(w, r, "invalid form", http.StatusBadRequest)
 			return
 		}
 		topoRel = r.FormValue("topology")
@@ -848,7 +872,7 @@ func (wb *Workbench) handleDERDistribute(w http.ResponseWriter, r *http.Request)
 			}
 			cfg = parsed
 		} else {
-			http.Error(w, "missing fleet inspector data", 400)
+			requestError(w, r, "missing fleet inspector data", 400)
 			return
 		}
 		if dss := strings.TrimSpace(r.FormValue("feeder_dss")); dss != "" {
@@ -863,7 +887,7 @@ func (wb *Workbench) handleDERDistribute(w http.ResponseWriter, r *http.Request)
 		if rawAlpha := strings.TrimSpace(r.FormValue("peer_alpha")); rawAlpha != "" {
 			a, err := strconv.ParseFloat(rawAlpha, 64)
 			if err != nil {
-				http.Error(w, "invalid peer alpha", 400)
+				requestError(w, r, "invalid peer alpha", 400)
 				return
 			}
 			cfg.PeerAlpha = a
@@ -878,7 +902,7 @@ func (wb *Workbench) handleDERDistribute(w http.ResponseWriter, r *http.Request)
 		if r.PostForm.Has("seed") {
 			seed, err := strconv.ParseInt(r.PostForm.Get("seed"), 10, 64)
 			if err != nil {
-				http.Error(w, "invalid seed", 400)
+				requestError(w, r, "invalid seed", 400)
 				return
 			}
 			cfg.Seed = seed
@@ -888,7 +912,7 @@ func (wb *Workbench) handleDERDistribute(w http.ResponseWriter, r *http.Request)
 	savedRel, doc, summary, err := wb.Configs.DistributeFleet(r.Context(), topoRel, cfg)
 	if err != nil {
 		if wantsJSON {
-			http.Error(w, err.Error(), http.StatusBadRequest)
+			requestError(w, r, err.Error(), http.StatusBadRequest)
 			return
 		}
 		target := "/ui/ders?topology=" + url.QueryEscape(topoRel)
@@ -996,7 +1020,7 @@ func applyDERForm(f url.Values, d *DERSpec) error {
 
 func (wb *Workbench) handleDERUpsert(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form", http.StatusBadRequest)
+		requestError(w, r, "invalid form", http.StatusBadRequest)
 		return
 	}
 	redir := r.FormValue("redirect")
@@ -1017,7 +1041,7 @@ func (wb *Workbench) handleDERUpsert(w http.ResponseWriter, r *http.Request) {
 	case "update":
 		savedRel, err = wb.Configs.UpdateDER(topoRel, derID, func(d *DERSpec) error { return applyDERForm(r.PostForm, d) })
 	default:
-		http.Error(w, "expected create or update operation", 400)
+		requestError(w, r, "expected create or update operation", 400)
 		return
 	}
 	if err != nil {
@@ -1032,7 +1056,7 @@ func (wb *Workbench) handleDERUpsert(w http.ResponseWriter, r *http.Request) {
 
 func (wb *Workbench) handleDERDelete(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form", http.StatusBadRequest)
+		requestError(w, r, "invalid form", http.StatusBadRequest)
 		return
 	}
 	topoRel := r.FormValue("topology")
@@ -1054,13 +1078,13 @@ func (wb *Workbench) handleDERDelete(w http.ResponseWriter, r *http.Request) {
 
 func (wb *Workbench) handleDERRegenCerts(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form", http.StatusBadRequest)
+		requestError(w, r, "invalid form", http.StatusBadRequest)
 		return
 	}
 	topoRel := r.FormValue("topology")
 	count, err := strconv.Atoi(r.FormValue("count"))
 	if err != nil || count <= 0 {
-		http.Error(w, "invalid certificate count", 400)
+		requestError(w, r, "invalid certificate count", 400)
 		return
 	}
 	savedRel, err := wb.Configs.RegenerateCertsAndSync(r.Context(), topoRel, count)
@@ -1153,7 +1177,7 @@ func (wb *Workbench) handleHouseUpsert(w http.ResponseWriter, r *http.Request) {
 
 func (wb *Workbench) handleHouseDelete(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "invalid form", http.StatusBadRequest)
+		requestError(w, r, "invalid form", http.StatusBadRequest)
 		return
 	}
 	topoRel := r.FormValue("topology")
@@ -1357,7 +1381,7 @@ func (wb *Workbench) handleSystemReset(w http.ResponseWriter, r *http.Request) {
 	cs.edits.Lock()
 	defer cs.edits.Unlock()
 	if cs.runReserved() {
-		http.Error(w, "Cannot reset during a simulation.", http.StatusConflict)
+		requestError(w, r, "Cannot reset during a simulation.", http.StatusConflict)
 		return
 	}
 	if err := wb.Runs.resetFn(); err != nil {

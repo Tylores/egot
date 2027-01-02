@@ -1360,3 +1360,16 @@ html, body {
 }
 
 
+
+#request-pending {
+  position: fixed;
+  z-index: 100;
+  right: 24px;
+  bottom: 20px;
+  border-radius: 6px;
+  background: #164e63;
+  color: white;
+  padding: 8px 16px;
+}
+.request-error { overflow-wrap: anywhere; white-space: pre-wrap; }
+[aria-busy="true"] { cursor: progress; opacity: .7; }

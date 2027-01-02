@@ -91,5 +91,48 @@
       {{template "content" .}}
     </main>
   </div>
+  <div id="request-pending" role="status" hidden>Working…</div>
+  <script>
+    (() => {
+      const pending = document.getElementById("request-pending");
+      const requests = new Set();
+      document.addEventListener("htmx:beforeRequest", ({detail}) => {
+        requests.add(detail.xhr);
+        pending.hidden = false;
+        detail.target?.setAttribute("aria-busy", "true");
+      });
+      document.addEventListener("htmx:afterRequest", ({detail}) => {
+        requests.delete(detail.xhr);
+        pending.hidden = requests.size === 0;
+        detail.target?.removeAttribute("aria-busy");
+      });
+      function failed({detail}) {
+        const {target, elt, xhr, requestConfig} = detail;
+        if (!target?.isConnected) return;
+        const message = document.createElement("div");
+        message.className = "notice notice-warn request-error";
+        message.setAttribute("role", "alert");
+        const text = new DOMParser().parseFromString(xhr?.responseText || "", "text/html").body.textContent.trim();
+        message.textContent = (text || "Request failed. Check your connection.") + " ";
+        const retry = document.createElement("button");
+        retry.type = "button";
+        retry.className = "btn btn-sm";
+        retry.textContent = "Retry";
+        // A browse button or polling fragment may itself be replaced by
+        // this alert. Retry the failed partial without navigating the page.
+        const swap = elt.getAttribute("hx-swap") || "innerHTML";
+        retry.setAttribute("hx-swap", swap);
+        retry.addEventListener("click", () => {
+          const {verb, path, parameters} = requestConfig;
+          htmx.ajax(verb, path, {source: retry, target, swap, values: parameters});
+        });
+        message.append(retry);
+        target.replaceChildren(message);
+      }
+      document.addEventListener("htmx:responseError", failed);
+      document.addEventListener("htmx:sendError", failed);
+      document.addEventListener("htmx:timeout", failed);
+    })();
+  </script>
 </body>
 </html>{{end}}

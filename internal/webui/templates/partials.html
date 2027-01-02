@@ -185,7 +185,7 @@
 
 {{define "partial_smartds_jobs"}}
 <div id="smartds-jobs-inner"
-     {{if .HasActive}}hx-get="/ui/partials/smartds/jobs" hx-trigger="every 1.5s" hx-swap="outerHTML"{{end}}>
+     {{if .HasActive}}hx-get="/ui/partials/smartds/jobs" hx-trigger="load delay:1.5s" hx-swap="outerHTML"{{end}}>
   {{if .Jobs}}
     <div style="display:flex;flex-direction:column;gap:8px;margin-top:10px;">
       {{range .Jobs}}
@@ -199,7 +199,13 @@
             Ready: <code>{{.LocalMasterDSS}}</code> — <a href="/ui/feeders">Reload feeder list</a>
           </div>
         {{end}}
-        {{if .Error}}<div style="margin-top:4px;font-size:12px;">Error: {{.Error}}</div>{{end}}
+        {{if .Error}}
+          <div class="request-error" role="alert">{{.Error}}</div>
+          <form hx-post="/ui/api/smartds/download" hx-target="#smartds-jobs-box">
+            <input type="hidden" name="prefix" value="{{.Prefix}}">
+            <button class="btn btn-sm" type="submit">Retry download</button>
+          </form>
+        {{end}}
       </div>
       {{end}}
     </div>

@@ -272,9 +272,9 @@ New Loadshape.dup_1 npts=35040 interval=0.25 mult=(file=../../../profiles/res_kw
   <Prefix>`+feederPrefix+`</Prefix>
   <IsTruncated>false</IsTruncated>
   <CommonPrefixes><Prefix>`+feederPrefix+`subfeeder_1/</Prefix></CommonPrefixes>
-  <Contents><Key>`+feederPrefix+`Master.dss</Key><Size>42</Size></Contents>
-  <Contents><Key>`+feederPrefix+`Lines.dss</Key><Size>64</Size></Contents>
-  <Contents><Key>`+feederPrefix+`LoadShapes.dss</Key><Size>180</Size></Contents>
+  <Contents><Key>`+feederPrefix+`Master.dss</Key><Size>74</Size></Contents>
+  <Contents><Key>`+feederPrefix+`Lines.dss</Key><Size>26</Size></Contents>
+  <Contents><Key>`+feederPrefix+`LoadShapes.dss</Key><Size>499</Size></Contents>
 </ListBucketResult>`)
 			case pref == feederPrefix && delim == "":
 				_, _ = fmt.Fprint(w, `<?xml version="1.0" encoding="UTF-8"?>
@@ -282,9 +282,9 @@ New Loadshape.dup_1 npts=35040 interval=0.25 mult=(file=../../../profiles/res_kw
   <Name>oedi-data-lake</Name>
   <Prefix>`+feederPrefix+`</Prefix>
   <IsTruncated>false</IsTruncated>
-  <Contents><Key>`+feederPrefix+`Master.dss</Key><Size>42</Size></Contents>
-  <Contents><Key>`+feederPrefix+`Lines.dss</Key><Size>64</Size></Contents>
-  <Contents><Key>`+feederPrefix+`LoadShapes.dss</Key><Size>180</Size></Contents>
+  <Contents><Key>`+feederPrefix+`Master.dss</Key><Size>74</Size></Contents>
+  <Contents><Key>`+feederPrefix+`Lines.dss</Key><Size>26</Size></Contents>
+  <Contents><Key>`+feederPrefix+`LoadShapes.dss</Key><Size>499</Size></Contents>
   <Contents><Key>`+feederPrefix+`analysis/plot.png</Key><Size>9999</Size></Contents>
 </ListBucketResult>`)
 			case pref == parentPrefix && delim == "/":
@@ -293,7 +293,7 @@ New Loadshape.dup_1 npts=35040 interval=0.25 mult=(file=../../../profiles/res_kw
   <Name>oedi-data-lake</Name>
   <Prefix>`+parentPrefix+`</Prefix>
   <IsTruncated>false</IsTruncated>
-  <Contents><Key>`+parentPrefix+`Buscoords.dss</Key><Size>31</Size></Contents>
+  <Contents><Key>`+parentPrefix+`Buscoords.dss</Key><Size>24</Size></Contents>
 </ListBucketResult>`)
 			default:
 				_, _ = fmt.Fprint(w, `<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`)
@@ -2219,5 +2219,167 @@ func TestExplorerBoundedDiagnostics(t *testing.T) {
 	_, err := em.GetSchemas(t.Context(), true)
 	if err == nil || !strings.Contains(err.Error(), "exit status 7") || len(err.Error()) > 66000 {
 		t.Fatal("missing failure or unbounded diagnostic output")
+	}
+}
+
+func routeRequest(t *testing.T, wb *webui.Workbench, path string, form url.Values, status int) *httptest.ResponseRecorder {
+	t.Helper()
+	method := "GET"
+	if form != nil {
+		method = "POST"
+	}
+	req := httptest.NewRequest(method, path, strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if strings.Contains(path, "/smartds/") {
+		req.Header.Set("HX-Request", "true")
+	}
+	if strings.Contains(path, "/api/runs/") {
+		req.Header.Set("Accept", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	wb.Handler().ServeHTTP(rec, req)
+	loc := rec.Header().Get("Location")
+	if rec.Code != status || strings.Contains(loc, "err=") {
+		t.Fatalf("%s %s: %d %s %.400s", method, path, rec.Code, loc, rec.Body.String())
+	}
+	return rec
+}
+
+func TestSmartDSRoutesAndIntegrity(t *testing.T) {
+	const prefix = "SMART-DS/v1.0/2018/AUS/P1R/scenarios/base_timeseries/opendss/"
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	s3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Query().Get("prefix")
+		switch {
+		case r.URL.Path == "/"+webui.SmartDSUserGuideKey:
+			fmt.Fprint(w, "Test guide")
+		case p == prefix:
+			fmt.Fprint(w, "<ListBucketResult/>")
+		case p != "":
+			size := 3
+			if strings.HasSuffix(p, "oversize/") {
+				size = 256<<20 + 1
+			}
+			fmt.Fprintf(w, "<ListBucketResult><Contents><Key>%sMaster.dss</Key><Size>%d</Size></Contents></ListBucketResult>", p, size)
+		case strings.Contains(r.URL.Path, "/hold"):
+			started <- struct{}{}
+			select {
+			case <-release:
+				fmt.Fprint(w, "new")
+			case <-r.Context().Done():
+			}
+		case strings.Contains(r.URL.Path, "/cancel/"):
+			started <- struct{}{}
+			<-r.Context().Done()
+		case strings.Contains(r.URL.Path, "/large-header/"):
+			w.Header().Set("Content-Length", "268435457")
+			w.WriteHeader(200)
+		case strings.Contains(r.URL.Path, "/checksum/"):
+			w.Header().Set("X-Amz-Checksum-Sha256", "invalid")
+			fmt.Fprint(w, "bad")
+		case strings.Contains(r.URL.Path, "/short/"):
+			w.(http.Flusher).Flush()
+			fmt.Fprint(w, "ab")
+		default:
+			t.Errorf("unexpected object GET %s", r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	defer s3.Close()
+	root := t.TempDir()
+	wb, err := webui.New(webui.Options{RepoRoot: root, SmartDSBaseURL: s3.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wb.SmartDS.Close()
+	browse := routeRequest(t, wb, "/ui/partials/smartds/browse?prefix="+prefix+"hold/", nil, 200)
+	if !strings.Contains(browse.Body.String(), "Master.dss") {
+		t.Fatal(browse.Body)
+	}
+	guide := routeRequest(t, wb, "/ui/partials/smartds/guide", nil, 200)
+	if !strings.Contains(guide.Body.String(), "Test guide") {
+		t.Fatal(guide.Body)
+	}
+	post := func(name string, code int) *httptest.ResponseRecorder {
+		return routeRequest(t, wb, "/ui/api/smartds/download", url.Values{"prefix": {prefix + name + "/"}}, code)
+	}
+	waitStart := func() {
+		t.Helper()
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("no transfer: %+v", wb.SmartDS.GetJobs())
+		}
+	}
+	waitJob := func(name, status string) webui.DownloadJob {
+		t.Helper()
+		until := time.Now().Add(3 * time.Second)
+		for time.Now().Before(until) {
+			for _, j := range wb.SmartDS.GetJobs() {
+				if j.Prefix == prefix+name+"/" && j.Status != "running" {
+					if j.Status != status {
+						t.Fatalf("unexpected job %+v", j)
+					}
+					return j
+				}
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("job timeout %+v", wb.SmartDS.GetJobs())
+		return webui.DownloadJob{}
+	}
+	post("hold", 200)
+	waitStart()
+	if rec := post("hold/", 409); !strings.Contains(rec.Body.String(), "request-error") {
+		t.Fatal(rec.Body)
+	}
+	if !strings.Contains(routeRequest(t, wb, "/ui/partials/smartds/jobs", nil, 200).Body.String(), "hx-trigger") {
+		t.Fatal("no polling")
+	}
+	for i := 1; i <= 3; i++ {
+		post(fmt.Sprintf("hold%d", i), 200)
+		waitStart()
+	}
+	post("busy", 429)
+	close(release)
+	for _, name := range []string{"hold", "hold1", "hold2", "hold3"} {
+		waitJob(name, "completed")
+	}
+	for name, reason := range map[string]string{"oversize": "limit", "short": "size", "checksum": "SHA-256", "large-header": "Content-Length"} {
+		rel, err := webui.MapSmartDSPrefixToLocalRel(prefix + name + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(root, "feeders", rel)
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		old := filepath.Join(dir, "Master.dss")
+		if err := os.WriteFile(old, []byte("old"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		post(name, 200)
+		j := waitJob(name, "failed")
+		if !strings.Contains(j.Error, reason) {
+			t.Fatalf("%s: %s", name, j.Error)
+		}
+		b, err := os.ReadFile(old)
+		files, _ := os.ReadDir(dir)
+		if err != nil || string(b) != "old" || len(files) != 1 {
+			t.Fatalf("partial publish %s %v %v", b, files, err)
+		}
+	}
+	if strings.Contains(routeRequest(t, wb, "/ui/partials/smartds/jobs", nil, 200).Body.String(), "hx-trigger") {
+		t.Fatal("polling after terminal jobs")
+	}
+	post("cancel", 200)
+	waitStart()
+	if err := wb.NewHTTPServer().Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	waitJob("cancel", "failed")
+	if _, err := wb.SmartDS.StartDownload(prefix + "late/"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("start after shutdown: %v", err)
 	}
 }

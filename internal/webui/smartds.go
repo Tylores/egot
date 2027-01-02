@@ -3,6 +3,10 @@ package webui
 import (
 	"bufio"
 	"context"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -21,6 +25,9 @@ import (
 )
 
 const (
+	maxObjectBytes = 256 << 20
+	maxDownloads   = 4
+	maxJobs        = 64
 	// DefaultSmartDSBaseURL is the public unsigned OEDI Data Lake S3 endpoint.
 	DefaultSmartDSBaseURL = "https://oedi-data-lake.s3.amazonaws.com"
 	// SmartDSRootPrefix is the allowed top-level S3 prefix for all SMART-DS browsing/downloads.
@@ -30,8 +37,10 @@ const (
 )
 
 var (
-	loadShapeFileRefRe = regexp.MustCompile(`(?i)\bfile\s*=\s*("[^"]+"|'[^']+'|[^\s\)\],;]+)`)
-	safeProfileCSVRe   = regexp.MustCompile(`(?i)^[a-z0-9._-]+\.csv$`)
+	ErrDuplicateDownload = errors.New("a download is already active at this destination")
+	ErrDownloadBusy      = errors.New("download slots full, retry when a job finishes")
+	loadShapeFileRefRe   = regexp.MustCompile(`(?i)\bfile\s*=\s*("[^"]+"|'[^']+'|[^\s\)\],;]+)`)
+	safeProfileCSVRe     = regexp.MustCompile(`(?i)^[a-z0-9._-]+\.csv$`)
 )
 
 // S3ListBucketResult models the standard AWS S3 ListObjectsV2 XML response.
@@ -51,6 +60,7 @@ type S3ListBucketResult struct {
 // S3Object represents a single object entry in ListObjectsV2 XML.
 type S3Object struct {
 	Key          string `xml:"Key"`
+	ETag         string `xml:"ETag"`
 	LastModified string `xml:"LastModified"`
 	Size         int64  `xml:"Size"`
 }
@@ -70,6 +80,7 @@ type BrowseFolder struct {
 type BrowseFile struct {
 	Name         string `json:"name"`
 	Key          string `json:"key"`
+	ETag         string `json:"etag,omitempty"`
 	Size         int64  `json:"size"`
 	HumanSize    string `json:"human_size"`
 	LastModified string `json:"last_modified"`
@@ -120,9 +131,13 @@ type SmartDSClient struct {
 	guideMu    sync.RWMutex
 	guideCache string
 
-	jobsMu sync.RWMutex
-	jobs   map[string]*DownloadJob
-	jobSeq atomic.Uint64
+	jobsMu    sync.RWMutex
+	jobs      map[string]*DownloadJob
+	jobSeq    atomic.Uint64
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	transfers map[string]*objectTransfer
 }
 
 // NewSmartDSClient constructs a SmartDSClient writing downloads under feedersDir.
@@ -130,7 +145,11 @@ func NewSmartDSClient(feedersDir string, baseURL string) *SmartDSClient {
 	if strings.TrimSpace(baseURL) == "" {
 		baseURL = DefaultSmartDSBaseURL
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &SmartDSClient{
+		ctx:        ctx,
+		cancel:     cancel,
+		transfers:  make(map[string]*objectTransfer),
 		baseURL:    strings.TrimRight(baseURL, "/"),
 		feedersDir: feedersDir,
 		httpClient: &http.Client{Timeout: 45 * time.Second},
@@ -167,7 +186,7 @@ func SanitizeSmartDSPrefix(prefix string) (string, error) {
 	if !strings.HasPrefix(p, SmartDSRootPrefix) {
 		return "", fmt.Errorf("prefix %q must start with %q", p, SmartDSRootPrefix)
 	}
-	return p, nil
+	return path.Clean(p) + "/", nil
 }
 
 // ValidateDownloadPath validates an S3 key and target relative destination path
@@ -209,6 +228,23 @@ func ValidateDownloadPath(feedersDir, s3Key, relDest string) (string, error) {
 	}
 	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("target path %q escapes feeders root", relDest)
+	}
+	// A pre-existing directory alias would defeat destination deduplication
+	// and could move the temporary file outside the configured feeder tree.
+	dir := absRoot
+	parts := strings.Split(rel, string(filepath.Separator))
+	for _, part := range parts[:len(parts)-1] {
+		dir = filepath.Join(dir, part)
+		info, err := os.Lstat(dir)
+		if os.IsNotExist(err) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("invalid feeder directory %q", dir)
+		}
 	}
 	return absTarget, nil
 }
@@ -354,7 +390,7 @@ func (c *SmartDSClient) ListPrefix(ctx context.Context, rawPrefix string) (*S3Br
 		if err != nil {
 			return nil, fmt.Errorf("query OEDI S3: %w", err)
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		body, readErr := readLimited(resp.Body, 8<<20)
 		resp.Body.Close()
 		if readErr != nil {
 			return nil, readErr
@@ -391,14 +427,18 @@ func (c *SmartDSClient) ListPrefix(ctx context.Context, rawPrefix string) (*S3Br
 			files = append(files, BrowseFile{
 				Name:         name,
 				Key:          obj.Key,
+				ETag:         obj.ETag,
 				Size:         obj.Size,
 				HumanSize:    humanBytes(obj.Size),
 				LastModified: obj.LastModified,
 			})
 		}
 
-		if !parsed.IsTruncated || parsed.NextContinuationToken == "" {
+		if !parsed.IsTruncated {
 			break
+		}
+		if parsed.NextContinuationToken == "" || page == 9 {
+			return nil, errors.New("incomplete S3 listing")
 		}
 		token = parsed.NextContinuationToken
 	}
@@ -477,7 +517,7 @@ func (c *SmartDSClient) FetchUserGuide(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("fetch SMART-DS User_Guide/Readme.md: %w", err)
 	}
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	body, readErr := readLimited(resp.Body, 2<<20)
 	resp.Body.Close()
 	if readErr != nil {
 		return "", readErr
@@ -492,7 +532,13 @@ func (c *SmartDSClient) FetchUserGuide(ctx context.Context) (string, error) {
 	c.guideMu.Unlock()
 
 	if err := os.MkdirAll(filepath.Dir(cacheFile), 0o755); err == nil {
-		_ = os.WriteFile(cacheFile, body, 0o644)
+		if f, err := os.CreateTemp(filepath.Dir(cacheFile), ".guide-*"); err == nil {
+			defer os.Remove(f.Name())
+			_, writeErr := f.Write(body)
+			if closeErr := f.Close(); writeErr == nil && closeErr == nil {
+				_ = os.Rename(f.Name(), cacheFile)
+			}
+		}
 	}
 	return text, nil
 }
@@ -510,21 +556,64 @@ func (c *SmartDSClient) StartDownload(rawPrefix string) (*DownloadJob, error) {
 		return nil, err
 	}
 
+	// Use the same absolute, validated destination as object transfers.
+	target, err := ValidateDownloadPath(c.feedersDir, prefix+"Master.dss", path.Join(localRelDir, "Master.dss"))
+	if err != nil {
+		return nil, err
+	}
 	id := fmt.Sprintf("dl-%d", c.jobSeq.Add(1))
 	job := &DownloadJob{
 		ID:        id,
 		Prefix:    prefix,
-		DestDir:   filepath.Join(c.feedersDir, filepath.FromSlash(localRelDir)),
+		DestDir:   filepath.Dir(target),
 		Status:    "running",
 		StartedAt: time.Now().UTC(),
 	}
 
 	c.jobsMu.Lock()
+	defer c.jobsMu.Unlock()
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	var oldest *DownloadJob
+	active := 0
+	for _, other := range c.jobs {
+		if other.Status == "running" {
+			active++
+			if other.DestDir == job.DestDir {
+				return nil, ErrDuplicateDownload
+			}
+		} else if oldest == nil || other.FinishedAt.Before(oldest.FinishedAt) {
+			oldest = other
+		}
+	}
+	if active >= maxDownloads {
+		return nil, ErrDownloadBusy
+	}
+	if len(c.jobs) >= maxJobs {
+		delete(c.jobs, oldest.ID)
+	}
 	c.jobs[id] = job
-	c.jobsMu.Unlock()
+	initial := *job
+	c.wg.Go(func() { c.executeDownload(job, prefix, localRelDir) })
+	return &initial, nil
+}
 
-	go c.executeDownload(job, prefix, localRelDir)
-	return c.cloneJob(job), nil
+// Close prevents new jobs and waits for active body reads and temporary files.
+func (c *SmartDSClient) Close() {
+	c.jobsMu.Lock()
+	c.cancel()
+	c.jobsMu.Unlock()
+	c.wg.Wait()
+	c.httpClient.CloseIdleConnections()
+}
+
+func readLimited(body io.Reader, limit int64) ([]byte, error) {
+	b, err := io.ReadAll(io.LimitReader(body, limit+1))
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("response exceeds %d bytes", limit)
+	}
+	return b, err
 }
 
 // GetJobs returns snapshots of all download jobs ordered newest-first.
@@ -552,21 +641,15 @@ func (c *SmartDSClient) GetJob(id string) (DownloadJob, bool) {
 	return *j, true
 }
 
-func (c *SmartDSClient) cloneJob(j *DownloadJob) *DownloadJob {
-	c.jobsMu.RLock()
-	defer c.jobsMu.RUnlock()
-	cp := *j
-	return &cp
-}
-
 type downloadItem struct {
 	s3Key   string
 	relDest string
 	size    int64
+	etag    string
 }
 
 func (c *SmartDSClient) executeDownload(job *DownloadJob, prefix, localRelDir string) {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	ctx, cancel := context.WithTimeout(c.ctx, 15*time.Minute)
 	defer cancel()
 
 	fail := func(err error) {
@@ -588,6 +671,10 @@ func (c *SmartDSClient) executeDownload(job *DownloadJob, prefix, localRelDir st
 	var totalBytes int64
 
 	for _, obj := range objects {
+		if !strings.HasPrefix(obj.Key, prefix) {
+			fail(errors.New("unexpected key outside requested prefix"))
+			return
+		}
 		relInPrefix := strings.TrimPrefix(obj.Key, prefix)
 		if relInPrefix == "" || strings.HasSuffix(relInPrefix, "/") {
 			continue
@@ -610,6 +697,7 @@ func (c *SmartDSClient) executeDownload(job *DownloadJob, prefix, localRelDir st
 			s3Key:   obj.Key,
 			relDest: relDest,
 			size:    obj.Size,
+			etag:    obj.ETag,
 		})
 		totalBytes += obj.Size
 	}
@@ -630,21 +718,24 @@ func (c *SmartDSClient) executeDownload(job *DownloadJob, prefix, localRelDir st
 			break
 		}
 		parentListing, pErr := c.ListPrefix(ctx, parentPref)
-		if pErr == nil {
-			for _, f := range parentListing.Files {
-				for _, reqName := range requiredParents {
-					lowReq := strings.ToLower(reqName)
-					if strings.EqualFold(f.Name, reqName) && !presentTopFiles[lowReq] {
-						relDest := path.Join(localRelDir, f.Name)
-						if _, vErr := ValidateDownloadPath(c.feedersDir, f.Key, relDest); vErr == nil {
-							presentTopFiles[lowReq] = true
-							items = append(items, downloadItem{
-								s3Key:   f.Key,
-								relDest: relDest,
-								size:    f.Size,
-							})
-							totalBytes += f.Size
-						}
+		if pErr != nil {
+			fail(pErr)
+			return
+		}
+		for _, f := range parentListing.Files {
+			for _, reqName := range requiredParents {
+				lowReq := strings.ToLower(reqName)
+				if strings.EqualFold(f.Name, reqName) && !presentTopFiles[lowReq] {
+					relDest := path.Join(localRelDir, f.Name)
+					if _, vErr := ValidateDownloadPath(c.feedersDir, f.Key, relDest); vErr == nil {
+						presentTopFiles[lowReq] = true
+						items = append(items, downloadItem{
+							s3Key:   f.Key,
+							relDest: relDest,
+							size:    f.Size,
+							etag:    f.ETag,
+						})
+						totalBytes += f.Size
 					}
 				}
 			}
@@ -652,6 +743,12 @@ func (c *SmartDSClient) executeDownload(job *DownloadJob, prefix, localRelDir st
 		parentPref = parentSmartDSPrefix(parentPref)
 	}
 
+	for _, item := range items {
+		if item.size < 0 || item.size > maxObjectBytes {
+			fail(fmt.Errorf("invalid size for %s: %d bytes (limit %d)", item.s3Key, item.size, maxObjectBytes))
+			return
+		}
+	}
 	if len(items) == 0 {
 		fail(fmt.Errorf("no OpenDSS files found under prefix %s", prefix))
 		return
@@ -670,7 +767,7 @@ func (c *SmartDSClient) executeDownload(job *DownloadJob, prefix, localRelDir st
 			fail(err)
 			return
 		}
-		written, err := c.downloadSingleObject(ctx, item.s3Key, targetPath)
+		written, err := c.downloadSingleObject(ctx, item, targetPath)
 		if err != nil {
 			fail(err)
 			return
@@ -731,19 +828,13 @@ func (c *SmartDSClient) executeDownload(job *DownloadJob, prefix, localRelDir st
 						return
 					}
 
-					var written int64
-					if st, statErr := os.Stat(targetPath); statErr == nil && st.Size() > 0 {
-						written = st.Size()
-					} else {
-						var dlErr error
-						written, dlErr = c.downloadSingleObject(ctx, profS3Key, targetPath)
-						if dlErr != nil {
-							fail(dlErr)
-							return
-						}
+					written, err := c.downloadSingleObject(ctx, downloadItem{s3Key: profS3Key, size: -1}, targetPath)
+					if err != nil {
+						fail(err)
+						return
 					}
-
 					c.jobsMu.Lock()
+					job.BytesTotal += written
 					job.ProfilesCompleted++
 					job.FilesCompleted++
 					job.BytesDownloaded += written
@@ -778,7 +869,7 @@ func (c *SmartDSClient) listAllRecursive(ctx context.Context, prefix string) ([]
 		if err != nil {
 			return nil, fmt.Errorf("list recursive %s: %w", prefix, err)
 		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+		body, readErr := readLimited(resp.Body, 16<<20)
 		resp.Body.Close()
 		if readErr != nil {
 			return nil, readErr
@@ -791,15 +882,55 @@ func (c *SmartDSClient) listAllRecursive(ctx context.Context, prefix string) ([]
 			return nil, err
 		}
 		all = append(all, parsed.Contents...)
-		if !parsed.IsTruncated || parsed.NextContinuationToken == "" {
+		if !parsed.IsTruncated {
 			break
+		}
+		if parsed.NextContinuationToken == "" || page == 24 {
+			return nil, errors.New("incomplete S3 listing")
 		}
 		token = parsed.NextContinuationToken
 	}
 	return all, nil
 }
 
-func (c *SmartDSClient) downloadSingleObject(ctx context.Context, s3Key, targetPath string) (int64, error) {
+type objectTransfer struct {
+	item downloadItem
+	done chan struct{}
+	n    int64
+	err  error
+}
+
+// Different feeders may refer to the same subregion profile.
+func (c *SmartDSClient) downloadSingleObject(ctx context.Context, item downloadItem, targetPath string) (int64, error) {
+	c.jobsMu.Lock()
+	if pending := c.transfers[targetPath]; pending != nil {
+		c.jobsMu.Unlock()
+		if pending.item.s3Key != item.s3Key || pending.item.etag != item.etag && item.etag != "" {
+			return 0, ErrDuplicateDownload
+		}
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-pending.done:
+			if item.size >= 0 && pending.n != item.size {
+				return 0, errors.New("shared object size mismatch")
+			}
+			return pending.n, pending.err
+		}
+	}
+	pending := &objectTransfer{item: item, done: make(chan struct{})}
+	c.transfers[targetPath] = pending
+	c.jobsMu.Unlock()
+	pending.n, pending.err = c.fetchObject(ctx, item, targetPath)
+	c.jobsMu.Lock()
+	delete(c.transfers, targetPath)
+	close(pending.done)
+	c.jobsMu.Unlock()
+	return pending.n, pending.err
+}
+
+func (c *SmartDSClient) fetchObject(ctx context.Context, item downloadItem, targetPath string) (int64, error) {
+	s3Key := item.s3Key
 	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
 		return 0, fmt.Errorf("mkdir %s: %w", filepath.Dir(targetPath), err)
 	}
@@ -813,6 +944,10 @@ func (c *SmartDSClient) downloadSingleObject(ctx context.Context, s3Key, targetP
 	if err != nil {
 		return 0, err
 	}
+	req.Header.Set("Accept-Encoding", "identity")
+	if item.etag != "" {
+		req.Header.Set("If-Match", item.etag)
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return 0, fmt.Errorf("download %s: %w", s3Key, err)
@@ -822,23 +957,56 @@ func (c *SmartDSClient) downloadSingleObject(ctx context.Context, s3Key, targetP
 		return 0, fmt.Errorf("download %s returned HTTP %d", s3Key, resp.StatusCode)
 	}
 
-	tmpPath := targetPath + ".part"
-	f, err := os.Create(tmpPath)
+	if resp.ContentLength > maxObjectBytes || (resp.ContentLength >= 0 && item.size >= 0 && resp.ContentLength != item.size) {
+		return 0, fmt.Errorf("%s: unexpected Content-Length %d", s3Key, resp.ContentLength)
+	}
+	etag := strings.Trim(resp.Header.Get("ETag"), "\"")
+	if item.etag != "" {
+		expected := strings.Trim(item.etag, "\"")
+		if etag != "" && etag != expected {
+			return 0, fmt.Errorf("%s: ETag changed", s3Key)
+		}
+		etag = expected
+	}
+	f, err := os.CreateTemp(filepath.Dir(targetPath), ".smartds-*.part")
 	if err != nil {
 		return 0, err
 	}
-	written, copyErr := io.Copy(f, io.LimitReader(resp.Body, 256<<20))
+	defer os.Remove(f.Name())
+	// MD5 is only used for S3's single-part content checksum.
+	md, sha := md5.New(), sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(f, md, sha), io.LimitReader(resp.Body, maxObjectBytes+1))
 	closeErr := f.Close()
 	if copyErr != nil {
-		_ = os.Remove(tmpPath)
 		return 0, copyErr
 	}
 	if closeErr != nil {
-		_ = os.Remove(tmpPath)
 		return 0, closeErr
 	}
-	if err := os.Rename(tmpPath, targetPath); err != nil {
-		_ = os.Remove(tmpPath)
+	if written > maxObjectBytes || item.size >= 0 && written != item.size || resp.ContentLength >= 0 && written != resp.ContentLength {
+		return 0, fmt.Errorf("%s: unexpected object size %d (limit %d)", s3Key, written, maxObjectBytes)
+	}
+	if sum := resp.Header.Get("Content-MD5"); sum != "" && sum != base64.StdEncoding.EncodeToString(md.Sum(nil)) {
+		return 0, errors.New("Content-MD5 mismatch")
+	}
+	if sum := resp.Header.Get("X-Amz-Checksum-Sha256"); sum != "" && resp.Header.Get("X-Amz-Checksum-Type") != "COMPOSITE" && sum != base64.StdEncoding.EncodeToString(sha.Sum(nil)) {
+		return 0, errors.New("SHA-256 mismatch")
+	}
+	_, hexErr := hex.DecodeString(etag)
+	singlePart := hexErr == nil && len(etag) == 32 && !strings.HasPrefix(resp.Header.Get("X-Amz-Server-Side-Encryption"), "aws:kms")
+	if singlePart && !strings.EqualFold(etag, hex.EncodeToString(md.Sum(nil))) {
+		return 0, errors.New("single-part ETag checksum mismatch")
+	}
+	// Profiles are discovered in LoadShapes.dss without listing metadata.
+	// Chunked transport alone gives no independent evidence of their length.
+	if item.size < 0 && resp.ContentLength < 0 && !singlePart && resp.Header.Get("Content-MD5") == "" &&
+		(resp.Header.Get("X-Amz-Checksum-Sha256") == "" || resp.Header.Get("X-Amz-Checksum-Type") == "COMPOSITE") {
+		return 0, errors.New("object lacks verifiable size or checksum")
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := os.Rename(f.Name(), targetPath); err != nil {
 		return 0, err
 	}
 	return written, nil
