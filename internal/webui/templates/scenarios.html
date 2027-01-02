@@ -70,7 +70,7 @@
             </div>
             <div class="field">
               <label for="run-step-seconds">Step Size (seconds)</label>
-              <input type="number" id="run-step-seconds" name="step_seconds" value="300" min="60" step="60" required>
+              <input type="number" id="run-step-seconds" name="step_seconds" value="300" min="300" max="64800" step="300" required>
             </div>
             <div class="field">
               <label for="run-mup-post-rate">MUP Post Rate (Batching)</label>
@@ -117,11 +117,10 @@
           </div>
         </form>
 
-        {{if .IsRunning}}
-        <form method="post" action="/ui/api/runs/stop" style="margin-top:10px;display:flex;justify-content:flex-end;">
-          <button type="submit" id="btn-stop-run" class="btn btn-danger">Stop Active Run</button>
+        <form method="post" action="/ui/api/runs/stop" id="form-stop-run" style="margin-top:10px;display:flex;justify-content:flex-end;">
+          <input type="hidden" name="run_id" id="stop-run-id" value="{{if .ActiveRun}}{{.ActiveRun.RunID}}{{end}}">
+          <button type="submit" id="btn-stop-run" {{if not .IsRunning}}hidden{{end}} class="btn btn-danger">Stop Active Run</button>
         </form>
-        {{end}}
       </div>
     </section>
 
@@ -150,6 +149,7 @@
           </span>
         </div>
 
+        <div id="run-error" role="alert" class="notice notice-warn" hidden></div>
         <div id="live-log-console" class="log-console">{{if .ActiveLogs}}{{range .ActiveLogs}}{{.}}
 {{end}}{{else}}Ready. Launch a run to stream live 5-phase ESI co-simulation telemetry...{{end}}</div>
       </div>
@@ -214,35 +214,116 @@
     form.submit();
   }
 
-  (function connectRunSSE() {
-    if (!window.EventSource) return;
-    var es = new EventSource("/ui/api/runs/stream");
-    var logBox = document.getElementById("live-log-console");
-    es.onmessage = function (ev) {
+  (function monitorRun() {
+    const byId = id => document.getElementById(id);
+    const logBox = byId("live-log-console");
+    let sequence = -1, runId = "", source, timer, frame;
+    let lines = [];
+
+    function renderLog() {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = null;
+        logBox.textContent = lines.join("\n");
+        logBox.scrollTop = logBox.scrollHeight;
+      });
+    }
+
+    function render(run, logs) {
+      const status = run?.status || "idle";
+      const active = ["preparing", "running", "cancellation_requested"].includes(status);
+      byId("btn-start-run").disabled = active;
+      byId("btn-manual-db-reset").disabled = active;
+      byId("btn-stop-run").style.display = active ? "" : "none";
+      byId("btn-stop-run").hidden = !active;
+      byId("stop-run-id").value = active ? run.run_id : "";
+      byId("btn-stop-run").disabled = status === "cancellation_requested";
+      const badge = byId("live-status-badge");
+      badge.textContent = status === "cancelled" ? "terminated" : status.replaceAll("_", " ");
+      badge.className = "badge " + (active || status === "failed" ? "badge-warn" : "badge-ok");
+      byId("run-error").textContent = run?.error || "";
+      byId("run-error").hidden = !run?.error;
+      if (!run) return;
+      if (runId !== run.run_id) {
+        runId = run.run_id;
+        lines = [];
+        byId("live-run-id").textContent = runId;
+        const link = document.createElement("a");
+        link.href = "/ui/runs/" + encodeURIComponent(runId);
+        link.textContent = "Inspect Run →";
+        byId("live-run-link").replaceChildren(link);
+        renderLog();
+      }
+      const total = run.steps ?? run.total_steps;
+      byId("live-step-label").textContent = "Step " + run.current_step + " / " + total;
+      byId("live-progress-fill").style.width = (total ? Math.min(100, 100 * run.current_step / total) : 0) + "%";
+      if (logs) lines = logs.slice(-300);
+      if (run.line) {
+        lines.push(run.line);
+        if (lines.length > 300) lines.shift();
+      }
+      if (logs || run.line) renderLog();
+    }
+
+    async function reconcile(full) {
       try {
-        var msg = JSON.parse(ev.data);
-        if (msg.run_id) {
-          document.getElementById("live-run-id").textContent = msg.run_id;
-          document.getElementById("live-run-link").innerHTML = '<a href="/ui/runs/' + msg.run_id + '">Inspect Run →</a>';
+        const response = await fetch("/ui/api/runs/state" + (full ? "" : "?logs=0"), {cache: "no-store"});
+        if (!response.ok) return;
+        const state = await response.json();
+        byId("live-sim-clock").textContent = state.clock_iso;
+        const clock = document.querySelector(".rail-footer .rail-kv:last-child span:last-child");
+        if (clock) clock.textContent = (state.simulated ? "SIM" : "WALL") + " · " + state.clock_iso;
+        if (state.id < sequence) return;
+        if (!full && state.id > sequence) return reconcile(true);
+        sequence = state.id;
+        render(state.active || state.last_completed, state.logs);
+      } catch { /* Retry on the next clock tick or stream reconnect. */ }
+    }
+
+    for (const id of ["form-launch-run", "form-stop-run"]) {
+      const form = byId(id);
+      form.addEventListener("submit", async event => {
+        event.preventDefault();
+        if (event.submitter) event.submitter.disabled = true;
+        try {
+          const response = await fetch(form.action, {
+            method: "POST",
+            headers: {"Accept": "application/json"},
+            body: new URLSearchParams(new FormData(form))
+          });
+          if (!response.ok) throw new Error(await response.text());
+          await reconcile(true);
+        } catch (error) {
+          await reconcile(true);
+          byId("run-error").textContent = error.message;
+          byId("run-error").hidden = false;
         }
-        if (msg.total_steps > 0) {
-          document.getElementById("live-step-label").textContent = "Step " + msg.current_step + " / " + msg.total_steps;
-          var pct = Math.min(100, Math.round((msg.current_step / msg.total_steps) * 100));
-          document.getElementById("live-progress-fill").style.width = pct + "%";
-        }
-        if (msg.status) {
-          var badge = document.getElementById("live-status-badge");
-          badge.textContent = msg.status;
-          if (msg.status === "completed" || msg.status === "failed" || msg.status === "cancelled") {
-            setTimeout(function () { window.location.reload(); }, 600);
-          }
-        }
-        if (msg.line && logBox) {
-          logBox.textContent += msg.line + "\n";
-          logBox.scrollTop = logBox.scrollHeight;
-        }
-      } catch (e) {}
-    };
+      });
+    }
+
+    function connect() {
+      if (timer) return;
+      timer = setInterval(() => reconcile(false), 3000);
+      reconcile(true);
+      if (!window.EventSource) return;
+      source = new EventSource("/ui/api/runs/stream");
+      source.onopen = () => reconcile(true);
+      source.onmessage = ev => {
+        const msg = JSON.parse(ev.data);
+        if (msg.id <= sequence) return;
+        const gap = msg.id !== sequence + 1;
+        sequence = msg.id;
+        render(msg);
+        if (gap || !msg.line) reconcile(true);
+      };
+    }
+    addEventListener("pagehide", () => {
+      source?.close();
+      clearInterval(timer);
+      timer = null;
+    });
+    addEventListener("pageshow", connect);
+    connect();
   })();
 </script>
 {{end}}

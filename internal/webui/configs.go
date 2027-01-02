@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -248,6 +249,8 @@ type DERView struct {
 // TopologyDoc models the shared DER & house topology JSON schema (compatible with
 // scripts/gen_topology.py, scripts/egot_sim.py, and scripts/preview_house_profile.py).
 type TopologyDoc struct {
+	revisionPath    string                     `json:"-"`
+	revision        string                     `json:"-"`
 	Extra           map[string]json.RawMessage `json:"-"`
 	LastClientIndex int                        `json:"last_client_index,omitempty"`
 	Notes           string                     `json:"_notes,omitempty"`
@@ -418,6 +421,10 @@ type GraphExtractorFunc func(ctx context.Context, dssPath, runSummaryPath string
 // ConfigStore manages local OpenDSS feeders, DER/house topology JSONs, SSL client certificate
 // regeneration, house DHW profile previews, and scenario presets.
 type ConfigStore struct {
+	// Lock order: operations (editor request/reset/start), edits (store RMW),
+	// mu (file writes and run reservation), then RunManager.mu.
+	operations        sync.Mutex
+	frozen            bool
 	edits             sync.Mutex
 	provisioned       atomic.Int64
 	provisioningTotal atomic.Int64
@@ -427,6 +434,12 @@ type ConfigStore struct {
 	reg               *registry.Registry
 	previewRunner     ProfilePreviewRunnerFunc
 	graphExtractor    GraphExtractorFunc
+}
+
+func (cs *ConfigStore) runReserved() bool {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.frozen
 }
 
 // NewConfigStore constructs a ConfigStore rooted at repoRoot.
@@ -464,6 +477,8 @@ func (cs *ConfigStore) DefaultActiveTopologyRel() string {
 // EnsureActiveTopology ensures an editable topology file exists, seeding from
 // config/der_topology.example.json if needed.
 func (cs *ConfigStore) EnsureActiveTopology() (string, error) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
 	rel := cs.DefaultActiveTopologyRel()
 	abs, err := cs.resolveTopologyPath(rel)
 	if err != nil {
@@ -607,6 +622,19 @@ func (cs *ConfigStore) LoadTopology(relPath string) (*TopologyDoc, string, error
 		}
 	}
 	relNorm, _ := filepath.Rel(cs.repoRoot, abs)
+	// Editing the tracked example redirects writes to the active topology.
+	// Include that destination so an older example tab cannot overwrite a
+	// more recent edit to the active fleet.
+	if filepath.ToSlash(relNorm) == "config/der_topology.example.json" {
+		target := filepath.Join(cs.repoRoot, cs.DefaultActiveTopologyRel())
+		existing, err := os.ReadFile(target)
+		if err != nil && !os.IsNotExist(err) {
+			return nil, "", err
+		}
+		data = append(append(data, 0), existing...)
+	}
+	doc.revisionPath = abs
+	doc.revision = fmt.Sprintf("%x", sha256.Sum256(data))
 	return &doc, filepath.ToSlash(relNorm), nil
 }
 
@@ -617,12 +645,26 @@ func (cs *ConfigStore) SaveTopology(relPath string, doc *TopologyDoc) (string, e
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 
+	if cs.frozen {
+		return "", ErrRunAlreadyActive
+	}
 	if strings.TrimSpace(relPath) == "" || filepath.ToSlash(filepath.Clean(relPath)) == "config/der_topology.example.json" {
 		relPath = cs.DefaultActiveTopologyRel()
 	}
 	abs, err := cs.resolveTopologyPath(relPath)
 	if err != nil {
 		return "", err
+	}
+	// Protect direct LoadTopology/SaveTopology callers too, even if they
+	// do not use one of the serialized editor methods.
+	if doc != nil && doc.revisionPath == abs {
+		current, err := os.ReadFile(abs)
+		if err != nil {
+			return "", err
+		}
+		if fmt.Sprintf("%x", sha256.Sum256(current)) != doc.revision {
+			return "", errors.New("topology changed since load; reload and retry")
+		}
 	}
 	if err := validateTopology(doc); err != nil {
 		return "", err
@@ -675,6 +717,8 @@ func (cs *ConfigStore) SaveTopology(relPath string, doc *TopologyDoc) (string, e
 		_ = os.Remove(tmp)
 		return "", err
 	}
+	doc.revisionPath = abs
+	doc.revision = fmt.Sprintf("%x", sha256.Sum256(encoded))
 	relNorm, _ := filepath.Rel(cs.repoRoot, abs)
 	return filepath.ToSlash(relNorm), nil
 }
@@ -1341,6 +1385,10 @@ func decodeCert(data []byte) (*x509.Certificate, error) {
 }
 
 func (cs *ConfigStore) ValidateManifest(doc *TopologyDoc) error {
+	return cs.validateManifest(context.Background(), doc)
+}
+
+func (cs *ConfigStore) validateManifest(ctx context.Context, doc *TopologyDoc) error {
 	if doc == nil || len(doc.DERs) == 0 {
 		return errors.New("empty DER manifest")
 	}
@@ -1359,6 +1407,9 @@ func (cs *ConfigStore) ValidateManifest(doc *TopologyDoc) error {
 	// Reject duplicate manifests before incurring a fleet of filesystem reads.
 	seen := make(map[string]string, 4*len(doc.DERs))
 	for id, d := range doc.DERs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if d.Cert == "" || d.Key == "" || d.LFDI == "" || d.SFDI == "" {
 			return fmt.Errorf("%s: incomplete identity, mint and sync client certificates", id)
 		}
@@ -1370,6 +1421,9 @@ func (cs *ConfigStore) ValidateManifest(doc *TopologyDoc) error {
 		}
 	}
 	for id, d := range doc.DERs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		pair, err := tls.LoadX509KeyPair(cs.absolute(d.Cert), cs.absolute(d.Key))
 		if err != nil {
 			return fmt.Errorf("%s: %w", id, err)
@@ -1415,6 +1469,9 @@ func (cs *ConfigStore) CertificateProgress() (int64, int64) {
 func (cs *ConfigStore) RegenerateCertsAndSync(ctx context.Context, relPath string, count int) (string, error) {
 	cs.edits.Lock()
 	defer cs.edits.Unlock()
+	if cs.runReserved() {
+		return "", ErrRunAlreadyActive
+	}
 	doc, rel, err := cs.LoadTopology(relPath)
 	if err != nil {
 		return "", err

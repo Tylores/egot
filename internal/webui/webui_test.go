@@ -2,6 +2,7 @@ package webui_test
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -12,6 +13,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -21,8 +23,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1696,7 +1700,7 @@ func TestCanvasOverrideAndSnapshot(t *testing.T) {
 	verifyFile(filepath.Join(root, path))
 	copyFileForTest(t, filepath.Join(repoRootDir(t), "model", "IEEE13Nodeckt.dss"), filepath.Join(root, "model", "IEEE13Nodeckt.dss"))
 	req := webui.RunRequest{TopologyPath: path, FeederDSS: "model/IEEE13Nodeckt.dss", Scenario: "baseline"}
-	t.Setenv("EGOT_UV_BIN", "/bin/true") // only the snapshot is under test
+	stubSimulation(t, root, "exit 0") // only the snapshot is under test
 	if _, err := wb.Runs.StartRun(req); err == nil || !strings.Contains(err.Error(), "identity") {
 		t.Fatalf("missing identity accepted: %v", err)
 	}
@@ -1890,6 +1894,322 @@ func stubSimulation(t *testing.T, root, script string) {
 	}
 	t.Setenv("EGOT_UV_BIN", uv)
 	t.Setenv("EGOT_CLIENT_BIN", "/bin/true")
+}
+
+func simulationFixture(t *testing.T, script string) (string, *webui.Workbench, webui.RunRequest) {
+	t.Helper()
+	root, cs := testProvisioner(t)
+	path, err := cs.SaveTopology("", &webui.TopologyDoc{DERs: map[string]webui.DERSpec{"d": {Bus: "671", Phases: 1, RatedKW: 1}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.RegenerateCertsAndSync(t.Context(), path, 1); err != nil {
+		t.Fatal(err)
+	}
+	copyFileForTest(t, filepath.Join(repoRootDir(t), "model", "IEEE13Nodeckt.dss"), filepath.Join(root, "model", "IEEE13Nodeckt.dss"))
+	stubSimulation(t, root, script)
+	wb, err := webui.New(webui.Options{RepoRoot: root})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { wb.Runs.StopRun() })
+	return root, wb, webui.RunRequest{TopologyPath: path, FeederDSS: "model/IEEE13Nodeckt.dss", Scenario: "baseline"}
+}
+
+// G4: normal logs may be dropped, but even a saturated subscriber must see
+// all transitions. A fresh subscriber must never receive an old terminal run.
+func TestRunStreamLifecycleAndOversizedLog(t *testing.T) {
+	root, wb, req := simulationFixture(t, `
+printf '%0200000d\n' 0
+echo 'Step 1/4 after long line' >&2
+i=0
+while [ "$i" -lt 1000 ]; do echo "$i"; i=$((i+1)); done
+printf 'final partial line'`)
+	server := httptest.NewServer(wb.Handler())
+	defer server.Close()
+	client := http.Client{Timeout: 10 * time.Second}
+	var lastID uint64
+	for i := 0; i < 2; i++ {
+		resp, err := client.Get(server.URL + "/ui/api/runs/stream")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		meta, err := wb.Runs.StartRun(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scan := bufio.NewScanner(resp.Body)
+		var transitions []string
+		var id uint64
+		for scan.Scan() {
+			line := scan.Text()
+			if strings.HasPrefix(line, "id: ") {
+				if _, err := fmt.Sscanf(line, "id: %d", &id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			var event webui.RunEvent
+			if err := json.Unmarshal([]byte(line[6:]), &event); err != nil {
+				t.Fatal(err)
+			}
+			if event.RunID != meta.RunID || event.ID != id || event.ID <= lastID {
+				t.Fatalf("unexpected event %+v", event)
+			}
+			lastID = event.ID
+			if event.Line == "" {
+				transitions = append(transitions, event.Status)
+			}
+			if event.Status == "completed" || event.Status == "failed" {
+				break
+			}
+		}
+		resp.Body.Close()
+		if err := scan.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Join(transitions, ",") != "preparing,running,completed" {
+			t.Fatalf("transitions: %v", transitions)
+		}
+		if active, _ := wb.Runs.ActiveRun(); active != nil {
+			t.Fatal("retained terminal run")
+		}
+		state := httptest.NewRecorder()
+		wb.Handler().ServeHTTP(state, httptest.NewRequest("GET", "/ui/api/runs/state", nil))
+		var snap struct {
+			Active *webui.RunMeta
+			Last   *webui.RunMeta `json:"last_completed"`
+			Logs   []string
+		}
+		if err := json.Unmarshal(state.Body.Bytes(), &snap); err != nil || snap.Active != nil || snap.Last == nil || snap.Last.RunID != meta.RunID || len(snap.Logs) != 300 || snap.Logs[299] != "final partial line" {
+			t.Fatalf("bad terminal snapshot: %s", state.Body)
+		}
+		log, err := os.ReadFile(filepath.Join(root, "data/runs", meta.RunID, "run.log"))
+		if err != nil || !bytes.Contains(log, []byte("[truncated]\nStep 1/4 after long line")) || len(log) > 20000 {
+			t.Fatalf("bad log size %d: %v", len(log), err)
+		}
+	}
+	page := httptest.NewRecorder()
+	wb.Handler().ServeHTTP(page, httptest.NewRequest("GET", "/ui/scenarios", nil))
+	if strings.Contains(page.Body.String(), "location.reload") || !strings.Contains(page.Body.String(), "/ui/api/runs/state") {
+		t.Fatal("run page does not reconcile in place")
+	}
+}
+
+const stubbornJob = `
+trap '' TERM
+sleep 60 &
+echo "$$ $!" > pids
+wait`
+
+func waitForJob(t *testing.T, root string) [2]int {
+	t.Helper()
+	var p [2]int
+	for until := time.Now().Add(3 * time.Second); time.Now().Before(until); {
+		b, _ := os.ReadFile(filepath.Join(root, "pids"))
+		if n, _ := fmt.Sscan(string(b), &p[0], &p[1]); n == 2 {
+			return p
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("subprocess never started")
+	return p
+}
+
+func assertReaped(t *testing.T, pids [2]int) {
+	t.Helper()
+	for _, pid := range pids {
+		if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+			t.Errorf("pid %d survived: %v", pid, err)
+		}
+	}
+}
+
+// G5: neither the group leader nor a TERM-ignoring descendant may linger.
+func TestWorkbenchProcessGroups(t *testing.T) {
+	t.Run("deadline", func(t *testing.T) {
+		root, wb, _ := simulationFixture(t, stubbornJob)
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel()
+		_, err := wb.Explorer.GetSchemas(ctx, true)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected deadline, got %v", err)
+		}
+		assertReaped(t, waitForJob(t, root))
+	})
+	t.Run("cancel", func(t *testing.T) {
+		root, wb, req := simulationFixture(t, stubbornJob)
+		form := url.Values{"topology_path": {req.TopologyPath}, "feeder_dss": {req.FeederDSS}, "scenario": {req.Scenario}}
+		start := httptest.NewRequest("POST", "/ui/api/runs/start", strings.NewReader(form.Encode()))
+		start.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		start.Header.Set("Accept", "application/json")
+		started := httptest.NewRecorder()
+		wb.Handler().ServeHTTP(started, start)
+		if started.Code != 202 {
+			t.Fatalf("start: %d %s", started.Code, started.Body)
+		}
+		pids := waitForJob(t, root)
+		stale := httptest.NewRequest("POST", "/ui/api/runs/stop", strings.NewReader("run_id=previous"))
+		stale.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		resp := httptest.NewRecorder()
+		wb.Handler().ServeHTTP(resp, stale)
+		if resp.Code != 409 || !wb.Runs.IsRunning() {
+			t.Fatal("stale stop cancelled a different run")
+		}
+		for _, op := range []string{"system/reset", "ders/delete"} {
+			rec := httptest.NewRecorder()
+			wb.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/ui/api/"+op, nil))
+			if rec.Code != 409 {
+				t.Errorf("%s during run returned %d", op, rec.Code)
+			}
+		}
+		if _, err := wb.Runs.StartRun(req); !errors.Is(err, webui.ErrRunAlreadyActive) {
+			t.Fatalf("concurrent start: %v", err)
+		}
+		out := make(chan string, 1)
+		go func() { out <- wb.Runs.StopRun() }()
+		for until := time.Now().Add(time.Second); ; {
+			m, _ := wb.Runs.ActiveRun()
+			if m != nil && m.Status == "cancellation_requested" {
+				break
+			}
+			if m == nil || time.Now().After(until) {
+				t.Fatal("missing cancellation request")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		if result := <-out; result != "terminated" {
+			t.Fatalf("stop: %s", result)
+		}
+		assertReaped(t, pids)
+	})
+}
+
+func TestRunPreflightBeforeReset(t *testing.T) {
+	root, wb, req := simulationFixture(t, "exit 0")
+	req.ResetDB = true
+	var resets int
+	rm := webui.NewRunManager(root, "https://localhost", "ssl/ca.crt", wb.Configs, func() error {
+		resets++
+		for _, file := range []string{"topology_snapshot.json", "run_meta.json", "run.log"} {
+			matches, _ := filepath.Glob(filepath.Join(root, "data/runs/*", file))
+			if len(matches) != 1 {
+				t.Errorf("missing %s before reset", file)
+			}
+		}
+		return nil
+	})
+	defer rm.StopRun()
+	for _, field := range []string{"uv", "client", "step", "batch", "directory"} {
+		t.Run(field, func(t *testing.T) {
+			bad := req
+			switch field {
+			case "uv":
+				t.Setenv("EGOT_UV_BIN", filepath.Join(root, "absent"))
+			case "client":
+				t.Setenv("EGOT_CLIENT_BIN", filepath.Join(root, "absent"))
+			case "step":
+				bad.StepSeconds = 600
+			case "batch":
+				bad.MUPPostRate = 901
+			case "directory":
+				path := filepath.Join(root, "data/runs")
+				if err := os.WriteFile(path, nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Remove(path)
+			}
+			if _, err := rm.StartRun(bad); err == nil || resets != 0 || rm.IsRunning() {
+				t.Fatalf("failed preflight reset state: %v, %d", err, resets)
+			}
+		})
+	}
+	if _, err := rm.StartRun(req); err != nil || resets != 1 {
+		t.Fatalf("valid preflight: %v, resets %d", err, resets)
+	}
+}
+
+// G6: edits based on one revision cannot silently overwrite one another.
+func TestTopologyEditRevision(t *testing.T) {
+	_, wb, req := simulationFixture(t, "exit 0")
+	stale, _, err := wb.Configs.LoadTopology(req.TopologyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var revision string
+	for _, page := range []string{"ders", "feeders"} {
+		rec := httptest.NewRecorder()
+		wb.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/ui/"+page, nil))
+		match := regexp.MustCompile(`name="topology_revision" value="([0-9a-f]{64})"`).FindStringSubmatch(rec.Body.String())
+		if match == nil || (revision != "" && match[1] != revision) {
+			t.Fatalf("no matching revision in %s (%d)", page, rec.Code)
+		}
+		revision = match[1]
+	}
+	post := func(endpoint string, fields url.Values) *httptest.ResponseRecorder {
+		fields.Set("topology", req.TopologyPath)
+		fields.Set("topology_revision", revision)
+		rec := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", "/ui/api/ders/"+endpoint, strings.NewReader(fields.Encode()))
+		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		wb.Handler().ServeHTTP(rec, r)
+		return rec
+	}
+	done := make(chan *httptest.ResponseRecorder, 2)
+	go func() {
+		done <- post("houses/upsert", url.Values{"house_id": {"h"}, "house_bus": {"671"}, "bus": {"671"}, "dhw_enabled_present": {"1"}})
+	}()
+	go func() {
+		done <- post("upsert", url.Values{"der_id": {"d"}, "operation": {"update"}, "rated_kw": {"7"}})
+	}()
+	success, conflict := <-done, <-done
+	if success.Code == 409 {
+		success, conflict = conflict, success
+	}
+	if success.Code != 303 || success.Result().Header.Get("Location") == "" || strings.Contains(success.Header().Get("Location"), "err=") || conflict.Code != 409 || !strings.Contains(conflict.Body.String(), "Reload") {
+		t.Fatalf("edits: %d %s / %d %s", success.Code, success.Header().Get("Location"), conflict.Code, conflict.Body)
+	}
+	if _, err := wb.Configs.SaveTopology(req.TopologyPath, stale); err == nil {
+		t.Fatal("stale store document overwrote editor changes")
+	}
+}
+
+type disconnectedStream struct {
+	*httptest.ResponseRecorder
+	writes   int
+	deadline time.Time
+}
+
+func (w *disconnectedStream) SetWriteDeadline(d time.Time) error {
+	w.deadline = d
+	return nil
+}
+
+func (w *disconnectedStream) Write(p []byte) (int, error) {
+	w.writes++
+	if w.deadline.IsZero() || time.Until(w.deadline) > 5*time.Second {
+		panic("missing bounded SSE write deadline")
+	}
+	return 0, io.ErrClosedPipe
+}
+
+func TestWorkbenchStreamsStopOnWriteFailure(t *testing.T) {
+	wb, err := webui.New(webui.Options{RepoRoot: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"runs"} {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		w := &disconnectedStream{ResponseRecorder: httptest.NewRecorder()}
+		wb.Handler().ServeHTTP(w, httptest.NewRequestWithContext(ctx, "GET", "/ui/api/"+name+"/stream", nil))
+		if ctx.Err() != nil || w.writes != 1 {
+			t.Errorf("%s stream failed to close on first write error", name)
+		}
+		cancel()
+	}
 }
 
 func TestExplorerBoundedDiagnostics(t *testing.T) {

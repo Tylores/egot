@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -221,7 +222,7 @@ type RunMeta struct {
 	Workers          int       `json:"workers"`
 	MockDSS          bool      `json:"mock_dss"`
 	ResetDB          bool      `json:"reset_db"`
-	Status           string    `json:"status"` // "running", "completed", "cancelled", "failed"
+	Status           string    `json:"status"`
 	Error            string    `json:"error,omitempty"`
 	StartedAt        time.Time `json:"started_at"`
 	FinishedAt       time.Time `json:"finished_at,omitempty"`
@@ -393,6 +394,7 @@ type RunDetail struct {
 
 // RunEvent is broadcast over SSE during active simulation execution.
 type RunEvent struct {
+	ID          uint64 `json:"id"`
 	RunID       string `json:"run_id"`
 	Status      string `json:"status"`
 	CurrentStep int    `json:"current_step"`
@@ -419,9 +421,9 @@ type RunManager struct {
 	activeDone   chan struct{}
 	activeLogs   []string
 
-	subMu sync.Mutex
-	subs  map[uint64]chan RunEvent
-	subID uint64
+	lastCompleted *RunMeta
+	sequence      uint64
+	subs          map[*runStream]struct{}
 }
 
 // NewRunManager constructs a RunManager targeting serverURL (https://...) with CA at caPath.
@@ -440,7 +442,10 @@ func NewRunManager(
 		caPath:      caPath,
 		configs:     configs,
 		resetFn:     resetFn,
-		subs:        make(map[uint64]chan RunEvent),
+		// Seed the counter above previous sessions for browser reconnects
+		// after a restart, within JavaScript's safe integer range.
+		sequence: uint64(time.Now().UnixMicro()),
+		subs:     make(map[*runStream]struct{}),
 	}
 }
 
@@ -456,7 +461,7 @@ func (rm *RunManager) SetTrafficBuffer(tb *TrafficBuffer) {
 func (rm *RunManager) IsRunning() bool {
 	rm.mu.RLock()
 	defer rm.mu.RUnlock()
-	return rm.activeMeta != nil && rm.activeMeta.Status == "running"
+	return rm.activeMeta != nil
 }
 
 // ActiveRun returns a snapshot of the currently running simulation, if any.
@@ -471,40 +476,118 @@ func (rm *RunManager) ActiveRun() (*RunMeta, []string) {
 	return &cp, logs
 }
 
-// Subscribe registers an SSE listener channel for live run progress events.
-func (rm *RunManager) Subscribe() (<-chan RunEvent, func()) {
-	ch := make(chan RunEvent, 64)
-	rm.subMu.Lock()
-	rm.subID++
-	id := rm.subID
-	rm.subs[id] = ch
-	rm.subMu.Unlock()
-
-	cancel := func() {
-		rm.subMu.Lock()
-		if existing, ok := rm.subs[id]; ok {
-			delete(rm.subs, id)
-			close(existing)
-		}
-		rm.subMu.Unlock()
-	}
-	return ch, cancel
+// Each stream gets a FIFO of transitions and at most 64 pending log lines.
+// A wake-up is coalescible. State changes themselves are never coalesced.
+type runStream struct {
+	wake  chan struct{}
+	queue []RunEvent
 }
 
-func (rm *RunManager) broadcast(ev RunEvent) {
-	rm.subMu.Lock()
-	for _, ch := range rm.subs {
+func (rm *RunManager) subscribe() (*runStream, func()) {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	s := &runStream{wake: make(chan struct{}, 1)}
+	rm.subs[s] = struct{}{}
+	if rm.activeMeta != nil {
+		s.queue = append(s.queue, rm.eventLocked(""))
+		s.wake <- struct{}{}
+	}
+	return s, func() { rm.mu.Lock(); delete(rm.subs, s); rm.mu.Unlock() }
+}
+
+func (rm *RunManager) drain(s *runStream) []RunEvent {
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	out := s.queue
+	s.queue = nil
+	return out
+}
+
+func (rm *RunManager) eventLocked(line string) RunEvent {
+	m := rm.activeMeta
+	return RunEvent{ID: rm.sequence, RunID: m.RunID, Status: m.Status, CurrentStep: m.CurrentStep, TotalSteps: m.Steps, Error: m.Error, Line: line}
+}
+
+func (rm *RunManager) publishLocked(line string) {
+	rm.sequence++
+	ev := rm.eventLocked(line)
+	for sub := range rm.subs {
+		if line != "" && len(sub.queue) >= 64 {
+			continue
+		}
+		sub.queue = append(sub.queue, ev)
 		select {
-		case ch <- ev:
+		case sub.wake <- struct{}{}:
 		default:
 		}
 	}
-	rm.subMu.Unlock()
 }
 
-// StartRun validates req, optionally performs a clean-slate DB reset, snapshots the
-// topology JSON into data/runs/<runID>/, and launches scripts/egot_sim.py asynchronously.
-func (rm *RunManager) StartRun(req RunRequest) (*RunMeta, error) {
+type runState struct {
+	Simulated     bool     `json:"simulated"`
+	ID            uint64   `json:"id"`
+	Active        *RunMeta `json:"active"`
+	LastCompleted *RunMeta `json:"last_completed"`
+	Logs          []string `json:"logs,omitempty"`
+	ClockISO      string   `json:"clock_iso"`
+}
+
+func (rm *RunManager) state(withLogs bool) runState {
+	rm.mu.RLock()
+	defer rm.mu.RUnlock()
+	state := runState{ID: rm.sequence, LastCompleted: rm.lastCompleted}
+	if rm.activeMeta != nil {
+		m := *rm.activeMeta
+		state.Active = &m
+	}
+	if withLogs {
+		state.Logs = append([]string(nil), rm.activeLogs...)
+	}
+	return state
+}
+
+// reserve serializes startup with HTTP edits, direct topology transactions
+// and manual resets. Release the locks before slow preflight so StopRun and
+// the state endpoint remain responsive.
+func (rm *RunManager) reserve(meta *RunMeta, cancel context.CancelFunc) error {
+	cs := rm.configs
+	cs.operations.Lock()
+	defer cs.operations.Unlock()
+	cs.edits.Lock()
+	defer cs.edits.Unlock()
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if cs.frozen {
+		return ErrRunAlreadyActive
+	}
+	rm.mu.Lock()
+	defer rm.mu.Unlock()
+	cs.frozen = true
+	rm.activeMeta = meta
+	rm.activeCancel = cancel
+	rm.activeDone = make(chan struct{})
+	rm.activeLogs = nil
+	rm.publishLocked("")
+	return nil
+}
+
+func clientExecutable(root string) (string, error) {
+	bin := strings.TrimSpace(os.Getenv("EGOT_CLIENT_BIN"))
+	if bin == "" {
+		bin = filepath.Join(root, "bin", "egot-client")
+		if _, err := os.Stat(bin); os.IsNotExist(err) {
+			bin = "egot-client"
+		}
+	}
+	path, err := exec.LookPath(bin)
+	if err != nil {
+		return "", fmt.Errorf("locate egot-client (run make build-client): %w", err)
+	}
+	return filepath.Abs(path)
+}
+
+// StartRun reserves the fleet and completes all fallible preparation before reset.
+func (rm *RunManager) StartRun(req RunRequest) (_ *RunMeta, resultErr error) {
 	scenario := strings.ToLower(strings.TrimSpace(req.Scenario))
 	if scenario == "" {
 		scenario = "eim"
@@ -512,7 +595,59 @@ func (rm *RunManager) StartRun(req RunRequest) (*RunMeta, error) {
 	if !ValidScenarios[scenario] {
 		return nil, fmt.Errorf("unsupported scenario %q", req.Scenario)
 	}
-
+	if req.StepSeconds == 0 {
+		req.StepSeconds = 300
+	}
+	if req.MUPPostRate == 0 {
+		req.MUPPostRate = 3600
+	}
+	if req.Steps == 0 {
+		req.Steps = 4
+	}
+	if req.Workers == 0 {
+		req.Workers = 4
+	}
+	now := time.Now().UTC()
+	var suffix [6]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return nil, err
+	}
+	runID := fmt.Sprintf("%s-%s-%s", now.Format("20060102-150405"), scenario, hex.EncodeToString(suffix[:]))
+	m := RunMeta{
+		RunID: runID, Scenario: scenario, StartedAt: now, Status: "preparing",
+		StepSeconds: req.StepSeconds, MUPPostRate: req.MUPPostRate,
+		Steps: req.Steps, Workers: req.Workers, MockDSS: req.MockDSS, ResetDB: req.ResetDB,
+	}
+	preparing := m
+	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Hour)
+	if err := rm.reserve(&preparing, cancel); err != nil {
+		cancel()
+		return nil, err
+	}
+	var runDir string
+	var logFile *os.File
+	defer func() {
+		if resultErr != nil {
+			if logFile != nil {
+				_ = logFile.Close()
+			}
+			cancel()
+			rm.finishRun(runDir, "failed", resultErr)
+		}
+	}()
+	step, rate := req.StepSeconds, req.MUPPostRate
+	if step != 300 && step != 900 && (step <= 0 || step > 65535 || step%3600 != 0) {
+		return nil, errors.New("step must be 300, 900 or a whole number of hours up to 18 hours")
+	}
+	if rate <= 0 || uint64(rate) > math.MaxUint32 || rate > step && rate%step != 0 {
+		return nil, errors.New("MUP post rate must be positive and batches must span whole steps")
+	}
+	if req.Steps < 1 || req.Steps > 2000 || req.Workers < 1 || req.Workers > 512 {
+		return nil, errors.New("expected 1–2000 steps and 1–512 workers")
+	}
+	if req.PowerKW != nil && (math.IsNaN(*req.PowerKW) || math.IsInf(*req.PowerKW, 0)) {
+		return nil, errors.New("invalid target power")
+	}
 	absDSS, relDSS, err := rm.configs.ResolveFeederDSS(req.FeederDSS)
 	if err != nil {
 		return nil, err
@@ -521,54 +656,37 @@ func (rm *RunManager) StartRun(req RunRequest) (*RunMeta, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(topoDoc.DERs) == 0 {
-		return nil, errors.New("active topology has 0 DERs configured")
-	}
-
-	// Validate the exact document that will be snapshotted, before resetting state.
-	if err := rm.configs.ValidateManifest(topoDoc); err != nil {
+	if err := rm.configs.validateManifest(ctx, topoDoc); err != nil {
 		return nil, fmt.Errorf("invalid topology manifest: %w", err)
 	}
-	stepSec := req.StepSeconds
-	if stepSec <= 0 {
-		stepSec = 300
+	uv, err := uvExecutable()
+	if err != nil {
+		return nil, err
 	}
-	mupPostRate := req.MUPPostRate
-	if mupPostRate <= 0 {
-		mupPostRate = 3600
+	client, err := clientExecutable(rm.repoRoot)
+	if err != nil {
+		return nil, err
 	}
-	steps := req.Steps
-	if steps <= 0 {
-		steps = 4
+	scriptPath := filepath.Join(rm.repoRoot, "scripts", "egot_sim.py")
+	caAbs := rm.caPath
+	if !filepath.IsAbs(caAbs) {
+		caAbs = filepath.Join(rm.repoRoot, caAbs)
 	}
-	workers := req.Workers
-	if workers <= 0 {
-		workers = 4
-	}
-
-	rm.mu.Lock()
-	if rm.activeMeta != nil && rm.activeMeta.Status == "running" {
-		rm.mu.Unlock()
-		return nil, ErrRunAlreadyActive
-	}
-
-	if req.ResetDB && rm.resetFn != nil {
-		if rErr := rm.resetFn(); rErr != nil {
-			rm.mu.Unlock()
-			return nil, fmt.Errorf("pre-run DB reset: %w", rErr)
+	for _, file := range []string{scriptPath, caAbs, absDSS} {
+		if st, err := os.Stat(file); err != nil {
+			return nil, err
+		} else if !st.Mode().IsRegular() {
+			return nil, fmt.Errorf("expected regular file %s", file)
 		}
 	}
-
-	now := time.Now().UTC()
-	var suffix [2]byte
-	_, _ = rand.Read(suffix[:])
-	runID := fmt.Sprintf("%s-%s-%s", now.Format("20060102-150405"), scenario, hex.EncodeToString(suffix[:]))
-	runDir := filepath.Join(rm.runsDir, runID)
-	if err := os.MkdirAll(runDir, 0o755); err != nil {
-		rm.mu.Unlock()
+	if err := os.MkdirAll(rm.runsDir, 0755); err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(rm.runsDir, runID)
+	if err := os.Mkdir(dir, 0755); err != nil {
 		return nil, fmt.Errorf("create run dir: %w", err)
 	}
-
+	runDir = dir
 	// Snapshot topology JSON with absolute cert/key paths resolved relative to repoRoot
 	// so the snapshot remains self-consistent inside data/runs/<runID>/.
 	snapDoc := *topoDoc
@@ -585,169 +703,133 @@ func (rm *RunManager) StartRun(req RunRequest) (*RunMeta, error) {
 	snapPath := filepath.Join(runDir, "topology_snapshot.json")
 	snapBytes, err := json.MarshalIndent(snapDoc, "", "  ")
 	if err != nil {
-		rm.mu.Unlock()
 		return nil, fmt.Errorf("encode topology snapshot: %w", err)
 	}
 	if err := os.WriteFile(snapPath, append(snapBytes, '\n'), 0o644); err != nil {
-		rm.mu.Unlock()
 		return nil, fmt.Errorf("write topology snapshot: %w", err)
 	}
 
-	label := strings.TrimSpace(req.Label)
-	if label == "" {
-		label = fmt.Sprintf("%s on %s (%d×%ds)", strings.ToUpper(scenario), topoDoc.Feeder, steps, stepSec)
+	m.Feeder, m.FeederDSS, m.TopologyPath = topoDoc.Feeder, relDSS, relTopo
+	m.TopologySnapshot = "topology_snapshot.json"
+	m.Label = strings.TrimSpace(req.Label)
+	if m.Label == "" {
+		m.Label = fmt.Sprintf("%s on %s (%d×%ds)", strings.ToUpper(scenario), m.Feeder, m.Steps, step)
 	}
-
-	meta := &RunMeta{
-		RunID:            runID,
-		Label:            label,
-		Scenario:         scenario,
-		Feeder:           topoDoc.Feeder,
-		FeederDSS:        relDSS,
-		TopologyPath:     relTopo,
-		TopologySnapshot: "topology_snapshot.json",
-		StepSeconds:      stepSec,
-		MUPPostRate:      mupPostRate,
-		Steps:            steps,
-		CurrentStep:      0,
-		Workers:          workers,
-		MockDSS:          req.MockDSS,
-		ResetDB:          req.ResetDB,
-		Status:           "running",
-		StartedAt:        now,
+	logFile, err = os.Create(filepath.Join(runDir, "run.log"))
+	if err != nil {
+		return nil, err
 	}
-	_ = writeRunMeta(runDir, meta)
-
-	ctx, cancel := context.WithTimeout(context.Background(), 24*time.Hour)
-	rm.activeMeta = meta
-	rm.activeCancel = cancel
-	done := make(chan struct{})
-	rm.activeDone = done
-	rm.activeLogs = nil
-	metaCopy := *meta
-	rm.mu.Unlock()
-
-	go func() {
-		defer close(done)
-		defer cancel()
-		rm.executeProcess(ctx, runDir, absDSS, snapPath, req.PowerKW, meta)
-	}()
-	return &metaCopy, nil
-}
-
-// StopRun cancels the active simulation run if one is running.
-func (rm *RunManager) StopRun() bool {
-	rm.mu.Lock()
-	cancel, done := rm.activeCancel, rm.activeDone
-	running := rm.activeMeta != nil && rm.activeMeta.Status == "running"
-	rm.mu.Unlock()
-	if running && cancel != nil {
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-		}
-		return true
+	if err := writeRunMeta(runDir, &m); err != nil {
+		return nil, fmt.Errorf("prepare run metadata: %w", err)
 	}
-	return false
-}
-
-func (rm *RunManager) executeProcess(
-	ctx context.Context,
-	runDir string,
-	absDSS string,
-	snapPath string,
-	powerKW *float64,
-	meta *RunMeta,
-) {
-	scriptPath := filepath.Join(rm.repoRoot, "scripts", "egot_sim.py")
-	caAbs := rm.caPath
-	if !filepath.IsAbs(caAbs) {
-		caAbs = filepath.Join(rm.repoRoot, filepath.FromSlash(caAbs))
-	}
-
-	postRate := meta.MUPPostRate
-	if postRate <= 0 {
-		postRate = 3600
-	}
-
-	args := []string{
-		scriptPath,
-		"--mode", "live",
-		"--dss", absDSS,
-		"--server", rm.serverURL,
-		"--operator-url", rm.operatorURL,
-		"--ca", caAbs,
-		"--topology", snapPath,
-		"--scenario", meta.Scenario,
-		"--step-seconds", strconv.Itoa(meta.StepSeconds),
-		"--mup-post-rate", strconv.Itoa(postRate),
-		"--steps", strconv.Itoa(meta.Steps),
-		"--workers", strconv.Itoa(meta.Workers),
-		"--out-dir", runDir,
-	}
-	if meta.MockDSS {
+	args := []string{scriptPath, "--mode", "live", "--client-backend", "go", "--dss", absDSS, "--server", rm.serverURL,
+		"--operator-url", rm.operatorURL, "--ca", caAbs, "--topology", snapPath, "--scenario", scenario,
+		"--step-seconds", strconv.Itoa(step), "--mup-post-rate", strconv.Itoa(rate),
+		"--steps", strconv.Itoa(m.Steps), "--workers", strconv.Itoa(m.Workers), "--out-dir", runDir}
+	if m.MockDSS {
 		args = append(args, "--mock-dss")
 	}
-	if powerKW != nil {
-		args = append(args, "--power-kw", fmt.Sprintf("%.4f", *powerKW))
+	if req.PowerKW != nil {
+		args = append(args, "--power-kw", fmt.Sprintf("%.4f", *req.PowerKW))
 	}
+	rm.mu.Lock()
+	if preparing.Status == "preparing" {
+		preparing = m
+	}
+	rm.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if req.ResetDB && rm.resetFn != nil {
+		if err := rm.resetFn(); err != nil {
+			return nil, fmt.Errorf("pre-run DB reset: %w", err)
+		}
+	}
+	go func() {
+		defer cancel()
+		rm.executeProcess(ctx, runDir, uv, client, args, logFile, m)
+	}()
+	snapshot := m
+	return &snapshot, nil
+}
 
-	logFile, err := os.Create(filepath.Join(runDir, "run.log"))
-	if err != nil {
-		rm.finishRun(runDir, meta, "failed", err.Error())
-		return
+// StopRun distinguishes a pending request from confirmed process cleanup.
+func (rm *RunManager) StopRun() string { return rm.stopRun("") }
+
+func (rm *RunManager) stopRun(id string) string {
+	rm.mu.Lock()
+	if rm.activeMeta == nil {
+		rm.mu.Unlock()
+		return "idle"
 	}
-	var logErr error
+	if id != "" && rm.activeMeta.RunID != id {
+		rm.mu.Unlock()
+		return "stale"
+	}
+	done := rm.activeDone
+	if rm.activeMeta.Status != "cancellation_requested" {
+		rm.activeMeta.Status = "cancellation_requested"
+		rm.publishLocked("")
+		rm.activeCancel()
+	}
+	rm.mu.Unlock()
+	select {
+	case <-done:
+		return "terminated"
+	case <-time.After(5 * time.Second):
+		return "cancellation_requested"
+	}
+}
+
+func (rm *RunManager) executeProcess(ctx context.Context, runDir, uv, client string, args []string, logFile *os.File, m RunMeta) {
+	var logErr, metaErr error
+	ready := make(chan struct{})
 	writer := &lineWriter{emit: func(line string) {
+		<-ready
 		if logErr == nil {
 			_, logErr = fmt.Fprintln(logFile, line)
 		}
-		curStep := 0
-		if m := stepProgressRe.FindStringSubmatch(line); len(m) == 3 {
-			if v, err := strconv.Atoi(m[1]); err == nil {
-				curStep = v
-			}
+		if line == "" {
+			return
 		}
 		rm.mu.Lock()
-		if curStep > meta.CurrentStep {
-			meta.CurrentStep = curStep
+		defer rm.mu.Unlock()
+		if match := stepProgressRe.FindStringSubmatch(line); len(match) == 3 {
+			if n, err := strconv.Atoi(match[1]); err == nil && n > rm.activeMeta.CurrentStep {
+				rm.activeMeta.CurrentStep = n
+			}
 		}
 		if len(rm.activeLogs) >= 300 {
 			rm.activeLogs = rm.activeLogs[1:]
 		}
 		rm.activeLogs = append(rm.activeLogs, line)
-		stepSnap := meta.CurrentStep
-		totalSnap := meta.Steps
-		rm.mu.Unlock()
-
-		rm.broadcast(RunEvent{
-			RunID:       meta.RunID,
-			Status:      "running",
-			CurrentStep: stepSnap,
-			TotalSteps:  totalSnap,
-			Line:        line,
-		})
+		rm.publishLocked(line)
 	}}
-	bin, waitErr := uvExecutable()
-	if waitErr == nil {
-		waitErr = supervise(ctx, rm.repoRoot, bin, args, writer, writer, "", nil)
-	}
+	err := supervise(ctx, rm.repoRoot, uv, args, writer, writer, client, func() {
+		rm.mu.Lock()
+		if rm.activeMeta.Status == "preparing" {
+			rm.activeMeta.Status = "running"
+			metaErr = writeRunMeta(runDir, rm.activeMeta)
+			rm.publishLocked("")
+		}
+		rm.mu.Unlock()
+		close(ready)
+	})
 	if len(writer.line) > 0 {
 		writer.flush()
 	}
-	waitErr = errors.Join(waitErr, logErr, logFile.Close())
-
-	if ctx.Err() == context.Canceled {
-		rm.finishRun(runDir, meta, "cancelled", "cancelled by user")
+	err = errors.Join(err, logErr, metaErr, logFile.Close())
+	if err == nil {
+		rm.postProcessCompletedRun(ctx, runDir, &m)
+	}
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		rm.finishRun(runDir, "failed", err)
 		return
 	}
-	if waitErr != nil {
-		rm.finishRun(runDir, meta, "failed", waitErr.Error())
-		return
-	}
-	rm.postProcessCompletedRun(ctx, runDir, meta)
-	rm.finishRun(runDir, meta, "completed", "")
+	rm.finishRun(runDir, "completed", nil)
 }
 
 func (rm *RunManager) postProcessCompletedRun(ctx context.Context, runDir string, meta *RunMeta) {
@@ -774,28 +856,37 @@ func (rm *RunManager) postProcessCompletedRun(ctx context.Context, runDir string
 	}
 }
 
-func (rm *RunManager) finishRun(runDir string, meta *RunMeta, status, errMsg string) {
+func (rm *RunManager) finishRun(runDir, status string, cause error) {
+	rm.configs.mu.Lock()
+	defer rm.configs.mu.Unlock()
 	rm.mu.Lock()
-	meta.Status = status
-	meta.Error = errMsg
-	if status == "completed" {
-		meta.CurrentStep = meta.Steps
+	defer rm.mu.Unlock()
+	m := rm.activeMeta
+	if m.Status == "cancellation_requested" {
+		status = "cancelled"
+		cause = errors.New("terminated by user")
 	}
-	meta.FinishedAt = time.Now().UTC()
-	_ = writeRunMeta(runDir, meta)
-	stepSnap := meta.CurrentStep
-	totalSnap := meta.Steps
-	runID := meta.RunID
+	m.Status = status
+	if cause != nil {
+		m.Error = cause.Error()
+	}
+	if status == "completed" {
+		m.CurrentStep = m.Steps
+	}
+	m.FinishedAt = time.Now().UTC()
+	if runDir != "" {
+		if err := writeRunMeta(runDir, m); err != nil {
+			m.Status = "failed"
+			m.Error = errors.Join(cause, fmt.Errorf("save run metadata: %w", err)).Error()
+		}
+	}
+	rm.publishLocked("")
+	rm.lastCompleted = m
+	rm.activeMeta = nil
 	rm.activeCancel = nil
-	rm.mu.Unlock()
-
-	rm.broadcast(RunEvent{
-		RunID:       runID,
-		Status:      status,
-		CurrentStep: stepSnap,
-		TotalSteps:  totalSnap,
-		Error:       errMsg,
-	})
+	rm.configs.frozen = false
+	close(rm.activeDone)
+	rm.activeDone = nil
 }
 
 func writeRunMeta(runDir string, meta *RunMeta) error {

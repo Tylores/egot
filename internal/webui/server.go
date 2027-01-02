@@ -6,6 +6,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"io/fs"
@@ -207,13 +208,63 @@ func (wb *Workbench) parseTemplates() error {
 		if err != nil {
 			return fmt.Errorf("clone base template for %s: %w", name, err)
 		}
-		parsed, err := cloned.ParseFS(embeddedAssets, "templates/"+name+".html")
+		source, err := embeddedAssets.ReadFile("templates/" + name + ".html")
+		if err != nil {
+			return err
+		}
+		// Share the revision control across static editor forms and the
+		// canvas-generated delete form before contextual template escaping.
+		if name == "feeders" || name == "ders" {
+			field := []byte(`<input type="hidden" name="topology"`)
+			source = bytes.ReplaceAll(source, field, append([]byte(`<input type="hidden" name="topology_revision" value="{{$.TopologyRevision}}">`), field...))
+		}
+		parsed, err := cloned.Parse(string(source))
 		if err != nil {
 			return fmt.Errorf("parse page template %s.html: %w", name, err)
 		}
 		wb.pages[name] = parsed
 	}
 	return nil
+}
+
+// Serialize the revision check with the complete read/modify/write, including
+// graph extraction and certificate provisioning. Legacy programmatic clients
+// without a revision still get a serialized merge against the latest file.
+func (wb *Workbench) topologyEdit(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		cs := wb.Configs
+		cs.operations.Lock()
+		defer cs.operations.Unlock()
+		if cs.runReserved() {
+			http.Error(w, ErrRunAlreadyActive.Error(), http.StatusConflict)
+			return
+		}
+		if !strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "application/json") {
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, "invalid form", 400)
+				return
+			}
+			if !wb.checkRevision(w, r, r.FormValue("topology"), r.PostForm.Get("topology_revision")) {
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func (wb *Workbench) checkRevision(w http.ResponseWriter, r *http.Request, path, revision string) bool {
+	if revision == "" {
+		revision = strings.Trim(r.Header.Get("If-Match"), "\"")
+	}
+	if revision == "" {
+		return true
+	}
+	doc, _, err := wb.Configs.LoadTopology(path)
+	if err != nil || doc.revision != revision {
+		http.Error(w, "Topology changed since this editor was opened. Reload the editor and reapply your changes.", http.StatusConflict)
+		return false
+	}
+	return true
 }
 
 func (wb *Workbench) registerRoutes() {
@@ -251,18 +302,18 @@ func (wb *Workbench) registerRoutes() {
 	mux.HandleFunc("GET /ui/api/feeders/graph", wb.handleFeederGraphAPI)
 	mux.HandleFunc("POST /ui/api/smartds/download", wb.handleSmartDSDownload)
 
-	mux.HandleFunc("POST /ui/api/ders/distribute", wb.handleDERDistribute)
-	mux.HandleFunc("POST /ui/api/ders/upsert", wb.handleDERUpsert)
-	mux.HandleFunc("POST /ui/api/ders/delete", wb.handleDERDelete)
-	mux.HandleFunc("POST /ui/api/ders/regen-certs", wb.handleDERRegenCerts)
+	mux.HandleFunc("POST /ui/api/ders/distribute", wb.topologyEdit(wb.handleDERDistribute))
+	mux.HandleFunc("POST /ui/api/ders/upsert", wb.topologyEdit(wb.handleDERUpsert))
+	mux.HandleFunc("POST /ui/api/ders/delete", wb.topologyEdit(wb.handleDERDelete))
+	mux.HandleFunc("POST /ui/api/ders/regen-certs", wb.topologyEdit(wb.handleDERRegenCerts))
 	mux.HandleFunc("GET /ui/api/ders/cert-progress", func(w http.ResponseWriter, r *http.Request) {
 		done, total := wb.Configs.CertificateProgress()
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]int64{"done": done, "total": total})
 	})
-	mux.HandleFunc("POST /ui/api/ders/houses/upsert", wb.handleHouseUpsert)
-	mux.HandleFunc("POST /ui/api/ders/houses/delete", wb.handleHouseDelete)
+	mux.HandleFunc("POST /ui/api/ders/houses/upsert", wb.topologyEdit(wb.handleHouseUpsert))
+	mux.HandleFunc("POST /ui/api/ders/houses/delete", wb.topologyEdit(wb.handleHouseDelete))
 	mux.HandleFunc("POST /ui/api/ders/profile-preview", wb.handleHouseProfilePreviewAPI)
 
 	mux.HandleFunc("POST /ui/api/scenarios/save", wb.handleScenarioSave)
@@ -270,6 +321,7 @@ func (wb *Workbench) registerRoutes() {
 
 	mux.HandleFunc("POST /ui/api/runs/start", wb.handleRunStart)
 	mux.HandleFunc("POST /ui/api/runs/stop", wb.handleRunStop)
+	mux.HandleFunc("GET /ui/api/runs/state", wb.handleRunState)
 	mux.HandleFunc("GET /ui/api/runs/stream", wb.handleRunStreamSSE)
 	mux.HandleFunc("GET /ui/api/runs/{runID}/steps.csv", wb.handleRunExportCSV)
 	mux.HandleFunc("GET /ui/api/runs/{runID}/summary.json", wb.handleRunExportJSON)
@@ -394,6 +446,7 @@ type feedersPageData struct {
 	SelectedDSS        string
 	SavedRuns          []RunMeta
 	SelectedRunID      string
+	TopologyRevision   string
 	TopologyPath       string
 	TopologyDoc        *TopologyDoc
 	DERViews           []DERView
@@ -469,6 +522,7 @@ func (wb *Workbench) handleFeedersPage(w http.ResponseWriter, r *http.Request) {
 		SavedRuns:          savedRuns,
 		SelectedRunID:      selectedRunID,
 		TopologyPath:       topoRel,
+		TopologyRevision:   topoDoc.revision,
 		TopologyDoc:        topoDoc,
 		DERViews:           derViews,
 		Graph:              graph,
@@ -568,6 +622,7 @@ type dersPageData struct {
 	TopologyError string
 	basePageData
 	TopologyFiles      []string
+	TopologyRevision   string
 	TopologyPath       string
 	TopologyDoc        *TopologyDoc
 	DERViews           []DERView
@@ -676,6 +731,7 @@ func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
 		),
 		TopologyFiles:      files,
 		TopologyPath:       topoRel,
+		TopologyRevision:   topoDoc.revision,
 		TopologyDoc:        topoDoc,
 		DERViews:           shownViews,
 		TotalDERCount:      len(allViews),
@@ -699,6 +755,7 @@ func (wb *Workbench) handleDERsPage(w http.ResponseWriter, r *http.Request) {
 }
 
 type distributeRequestPayload struct {
+	Revision        string                            `json:"topology_revision"`
 	Topology        string                            `json:"topology,omitempty"`
 	FeederDSS       string                            `json:"feeder_dss,omitempty"`
 	Preset          string                            `json:"preset,omitempty"`
@@ -723,15 +780,6 @@ func (wb *Workbench) handleDERDistribute(w http.ResponseWriter, r *http.Request)
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	wantsJSON := strings.Contains(ct, "application/json") || strings.Contains(strings.ToLower(r.Header.Get("Accept")), "application/json")
 
-	if wb.Runs.IsRunning() {
-		if wantsJSON {
-			http.Error(w, "Cannot distribute DER fleet while a simulation run is active.", http.StatusConflict)
-			return
-		}
-		redirectWithFlash(w, r, "/ui/ders", "err", "Cannot distribute DER fleet while a simulation run is active.")
-		return
-	}
-
 	var topoRel string
 	var redir string
 	cfg := DefaultFleetDistributionConfig()
@@ -743,6 +791,9 @@ func (wb *Workbench) handleDERDistribute(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		topoRel = payload.Topology
+		if !wb.checkRevision(w, r, topoRel, payload.Revision) {
+			return
+		}
 		if payload.Preset != "" {
 			cfg = FleetPresetConfig(payload.Preset)
 		}
@@ -952,10 +1003,6 @@ func (wb *Workbench) handleDERUpsert(w http.ResponseWriter, r *http.Request) {
 	if redir == "" {
 		redir = "/ui/ders"
 	}
-	if wb.Runs.IsRunning() {
-		redirectWithFlash(w, r, redir, "err", "Cannot edit DER topology while a simulation run is active.")
-		return
-	}
 
 	topoRel := r.FormValue("topology")
 	derID := r.FormValue("der_id")
@@ -991,13 +1038,6 @@ func (wb *Workbench) handleDERDelete(w http.ResponseWriter, r *http.Request) {
 	topoRel := r.FormValue("topology")
 	derID := r.FormValue("der_id")
 	redir := strings.TrimSpace(r.FormValue("redirect"))
-	if wb.Runs.IsRunning() {
-		if redir == "" {
-			redir = "/ui/ders?topology=" + url.QueryEscape(topoRel)
-		}
-		redirectWithFlash(w, r, redir, "err", "Cannot remove DER while a run is active.")
-		return
-	}
 	savedRel, err := wb.Configs.DeleteDER(topoRel, derID)
 	if err != nil {
 		if redir == "" {
@@ -1018,10 +1058,6 @@ func (wb *Workbench) handleDERRegenCerts(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	topoRel := r.FormValue("topology")
-	if wb.Runs.IsRunning() {
-		redirectWithFlash(w, r, "/ui/ders?topology="+url.QueryEscape(topoRel), "err", "Cannot regenerate certs while a run is active.")
-		return
-	}
 	count, err := strconv.Atoi(r.FormValue("count"))
 	if err != nil || count <= 0 {
 		http.Error(w, "invalid certificate count", 400)
@@ -1091,10 +1127,6 @@ func (wb *Workbench) handleHouseUpsert(w http.ResponseWriter, r *http.Request) {
 	topoRel := r.FormValue("topology")
 	houseID := strings.TrimSpace(r.FormValue("house_id"))
 	redir := "/ui/ders?topology=" + url.QueryEscape(topoRel)
-	if wb.Runs.IsRunning() {
-		redirectWithFlash(w, r, redir, "err", "Cannot edit house DHW config while a simulation run is active.")
-		return
-	}
 
 	spec := parseHouseSpecFromForm(r)
 	if spec.DHWProfile.Enabled {
@@ -1126,10 +1158,6 @@ func (wb *Workbench) handleHouseDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	topoRel := r.FormValue("topology")
 	houseID := strings.TrimSpace(r.FormValue("house_id"))
-	if wb.Runs.IsRunning() {
-		redirectWithFlash(w, r, "/ui/ders?topology="+url.QueryEscape(topoRel), "err", "Cannot delete house while a run is active.")
-		return
-	}
 	savedRel, err := wb.Configs.DeleteHouse(topoRel, houseID)
 	if err != nil {
 		redirectWithFlash(w, r, "/ui/ders?topology="+url.QueryEscape(topoRel), "err", err.Error())
@@ -1323,15 +1351,18 @@ func (wb *Workbench) handleScenarioSave(w http.ResponseWriter, r *http.Request) 
 }
 
 func (wb *Workbench) handleSystemReset(w http.ResponseWriter, r *http.Request) {
-	if wb.Runs.IsRunning() {
-		redirectWithFlash(w, r, "/ui/scenarios", "err", "Cannot reset operational DB while a simulation run is active.")
+	cs := wb.Configs
+	cs.operations.Lock()
+	defer cs.operations.Unlock()
+	cs.edits.Lock()
+	defer cs.edits.Unlock()
+	if cs.runReserved() {
+		http.Error(w, "Cannot reset during a simulation.", http.StatusConflict)
 		return
 	}
-	if wb.opts.Operator != nil {
-		if err := wb.opts.Operator.ResetOperationalState(wb.opts.SSLDir); err != nil {
-			redirectWithFlash(w, r, "/ui/scenarios", "err", err.Error())
-			return
-		}
+	if err := wb.Runs.resetFn(); err != nil {
+		redirectWithFlash(w, r, "/ui/scenarios", "err", err.Error())
+		return
 	}
 	redirectWithFlash(w, r, "/ui/scenarios", "msg", "Clean-slate reset complete: operational kv cleared, SimClock reset, authorized_devices preserved, TariffProfile re-seeded.")
 }
@@ -1341,18 +1372,27 @@ func (wb *Workbench) handleRunStart(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid form", http.StatusBadRequest)
 		return
 	}
-	stepSec, _ := strconv.Atoi(r.FormValue("step_seconds"))
-	mupPostRate, _ := strconv.Atoi(r.FormValue("mup_post_rate"))
-	steps, _ := strconv.Atoi(r.FormValue("steps"))
-	workers, _ := strconv.Atoi(r.FormValue("workers"))
-
+	var stepSec, mupPostRate, steps, workers int
+	for key, ptr := range map[string]*int{"step_seconds": &stepSec, "mup_post_rate": &mupPostRate, "steps": &steps, "workers": &workers} {
+		if !r.PostForm.Has(key) {
+			continue
+		}
+		n, err := strconv.Atoi(r.PostForm.Get(key))
+		if err != nil || n <= 0 {
+			http.Error(w, "invalid "+key, 400)
+			return
+		}
+		*ptr = n
+	}
 	var pkw *float64
 	if rawP := strings.TrimSpace(r.FormValue("power_kw")); rawP != "" {
-		if v, err := strconv.ParseFloat(rawP, 64); err == nil {
-			pkw = &v
+		v, err := strconv.ParseFloat(rawP, 64)
+		if err != nil {
+			http.Error(w, "invalid power_kw", 400)
+			return
 		}
+		pkw = &v
 	}
-
 	req := RunRequest{
 		Label:        r.FormValue("label"),
 		Scenario:     r.FormValue("scenario"),
@@ -1367,6 +1407,20 @@ func (wb *Workbench) handleRunStart(w http.ResponseWriter, r *http.Request) {
 		PowerKW:      pkw,
 	}
 	meta, err := wb.Runs.StartRun(req)
+	if strings.Contains(r.Header.Get("Accept"), "application/json") {
+		if err != nil {
+			code := http.StatusBadRequest
+			if errors.Is(err, ErrRunAlreadyActive) {
+				code = http.StatusConflict
+			}
+			http.Error(w, err.Error(), code)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(meta)
+		return
+	}
 	if err != nil {
 		redirectWithFlash(w, r, "/ui/scenarios", "err", err.Error())
 		return
@@ -1375,56 +1429,76 @@ func (wb *Workbench) handleRunStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (wb *Workbench) handleRunStop(w http.ResponseWriter, r *http.Request) {
-	if wb.Runs.StopRun() {
-		redirectWithFlash(w, r, "/ui/scenarios", "msg", "Sent cancellation signal to active run.")
+	result := wb.Runs.stopRun(r.PostFormValue("run_id"))
+	if result == "stale" {
+		http.Error(w, "The active run changed. Refresh the run status before stopping.", http.StatusConflict)
 		return
 	}
-	redirectWithFlash(w, r, "/ui/scenarios", "err", "No active run to stop.")
+	if strings.Contains(r.Header.Get("Accept"), "application/json") {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": result})
+		return
+	}
+	switch result {
+	case "terminated":
+		redirectWithFlash(w, r, "/ui/scenarios", "msg", "Simulation terminated.")
+	case "cancellation_requested":
+		redirectWithFlash(w, r, "/ui/scenarios", "msg", "Cancellation requested. Waiting for process cleanup.")
+	default:
+		redirectWithFlash(w, r, "/ui/scenarios", "err", "No active run to stop.")
+	}
+}
+
+func (wb *Workbench) handleRunState(w http.ResponseWriter, r *http.Request) {
+	state := wb.Runs.state(r.URL.Query().Get("logs") != "0")
+	base := wb.newBaseData(r, "", "", "")
+	state.ClockISO, state.Simulated = base.ClockISO, base.ClockSimulated
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(state)
+}
+
+func startSSE(w http.ResponseWriter) bool {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	return writeSSE(w, ": connected\n\n")
+}
+
+func writeSSE(w http.ResponseWriter, format string, args ...any) bool {
+	rc := http.NewResponseController(w)
+	if err := rc.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return false
+	}
+	defer rc.SetWriteDeadline(time.Time{})
+	if _, err := fmt.Fprintf(w, format, args...); err != nil {
+		return false
+	}
+	return rc.Flush() == nil
 }
 
 func (wb *Workbench) handleRunStreamSSE(w http.ResponseWriter, r *http.Request) {
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+	stream, cancel := wb.Runs.subscribe()
+	defer cancel()
+	if !startSSE(w) {
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
-	ch, cancel := wb.Runs.Subscribe()
-	defer cancel()
-	flusher.Flush()
-
-	// Send initial active state snapshot immediately if running.
-	if active, _ := wb.Runs.ActiveRun(); active != nil {
-		b, _ := json.Marshal(RunEvent{
-			RunID:       active.RunID,
-			Status:      active.Status,
-			CurrentStep: active.CurrentStep,
-			TotalSteps:  active.Steps,
-		})
-		_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
-		flusher.Flush()
-	}
-
 	heartbeat := time.NewTicker(15 * time.Second)
 	defer heartbeat.Stop()
-
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-heartbeat.C:
-			_, _ = fmt.Fprint(w, ": ping\n\n")
-			flusher.Flush()
-		case ev, open := <-ch:
-			if !open {
+			if !writeSSE(w, ": ping\n\n") {
 				return
 			}
-			b, _ := json.Marshal(ev)
-			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
-			flusher.Flush()
+		case <-stream.wake:
+			for _, ev := range wb.Runs.drain(stream) {
+				b, err := json.Marshal(ev)
+				if err != nil || !writeSSE(w, "id: %d\ndata: %s\n\n", ev.ID, b) {
+					return
+				}
+			}
 		}
 	}
 }
